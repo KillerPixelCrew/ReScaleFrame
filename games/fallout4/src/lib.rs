@@ -44,12 +44,10 @@ mod resolution;
 mod screen;
 mod session;
 
-// The adapter DLL gets the common helpers from their CMake archive; unit tests link the crate
-// directly. The Steam chain is embedded in this archive.
+// The adapter DLL gets the common helpers from their CMake archive. Unit tests link the crate
+// directly.
 #[cfg(all(test, windows))]
 use rsf_runtime_common as _;
-#[cfg(windows)]
-use rsf_steam as _;
 
 use crate::sys::{
     rsf_d3d11_creation_scope, rsf_d3d11_host_setup, rsf_d3d11_native_chain,

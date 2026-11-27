@@ -627,24 +627,18 @@ fn prepare(host: &rsf_game_host_services, cold_owner: impl FnOnce() -> bool) -> 
     true
 }
 
-/// Prepares the Steam overlay's D3D11 chain hooks. Exported for games/fallout4/src/creation.rs,
-/// which declares it over the C ABI with its own bindings; Skyrim calls it by path. Both embed
-/// this crate in their archive.
+/// Prepares the Steam overlay's D3D11 chain hooks.
 ///
 /// # Safety
 ///
-/// MinHook must already be initialized and `host` is null or a live host services record. The
-/// callback is borrowed for the duration of the call and must return without unwinding. The
-/// dispatch service's opaque user stays valid for hooks.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rsf_steam_d3d11_chain_prepare(
-    host: *const rsf_game_host_services,
-    cold_owner: Option<ColdOwner>,
-) -> bool {
-    // The ABI prefix must be readable; the full host is borrowed only after validation.
+/// MinHook must already be initialized. The callback is borrowed for the duration of the call
+/// and must return without unwinding. The dispatch service's opaque user stays valid for hooks.
+pub unsafe fn prepare_d3d11_chain(host: &rsf_game_host_services, cold_owner: ColdOwner) -> bool {
     if unsafe { validate(host) } != RSF_OK {
         return false;
     }
-    let cold_owner = || cold_owner.is_some_and(|cold| unsafe { cold() });
-    catch_unwind(AssertUnwindSafe(|| prepare(unsafe { &*host }, cold_owner))).unwrap_or(false)
+    catch_unwind(AssertUnwindSafe(|| {
+        prepare(host, || unsafe { cold_owner() })
+    }))
+    .unwrap_or(false)
 }

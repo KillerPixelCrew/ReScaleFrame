@@ -202,14 +202,11 @@ fn guard(platform: &Platform) -> Result<usize, &'static CStr> {
     creation_caller(platform)
 }
 
-#[cfg(not(test))]
-use rsf_steam::rsf_steam_d3d11_chain_prepare;
-
 fn prepare_steam(host: &rsf_game_host_services) -> bool {
     // Observer preparation initialized MinHook. Steam borrows the callback and retains the
     // process-lived Runtime dispatch used by this session.
     #[cfg(not(test))]
-    return unsafe { rsf_steam_d3d11_chain_prepare(host, Some(cold_owner)) };
+    return unsafe { rsf_steam::prepare_d3d11_chain(host, cold_owner) };
     #[cfg(test)]
     {
         let _ = host;

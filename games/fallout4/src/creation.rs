@@ -83,10 +83,6 @@ static ENTERED: AtomicU32 = AtomicU32::new(0);
 static ORIGINAL: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 unsafe extern "C" {
-    fn rsf_steam_d3d11_chain_prepare(
-        host: *const rsf_game_host_services,
-        cold_owner: Option<unsafe extern "C" fn() -> bool>,
-    ) -> bool;
     fn rsf_fallout4_call_creation(
         original: *mut c_void,
         call: *const rsf_fallout4_create_call,
@@ -432,5 +428,5 @@ pub(crate) unsafe extern "C" fn rsf_fallout4_accept_window(
 
 fn prepare_steam_chain(host: &rsf_game_host_services) -> bool {
     // The linked Steam owner borrows this host and the callback synchronously.
-    unsafe { rsf_steam_d3d11_chain_prepare(host, Some(cold_owner)) }
+    unsafe { rsf_steam::prepare_d3d11_chain(host, cold_owner) }
 }
