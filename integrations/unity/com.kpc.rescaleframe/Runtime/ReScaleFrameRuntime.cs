@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
+using ReScaleFrame.Engine;
 using UnityEngine;
 using UnityEngine.LowLevel;
 using UnityEngine.PlayerLoop;
@@ -23,7 +24,7 @@ namespace ReScaleFrame
         private static Native.Settings rejected;
         private static ReScaleFrameOptions active;
         private static RenderTexture editorTarget, composedCopy;
-        private static Native.Packet completedFrame;
+        private static Packet completedFrame;
         private static ulong submittedFrame;
         private static bool previewVisible;
         private static double fpsEpoch;
@@ -87,10 +88,10 @@ namespace ReScaleFrame
             if (Native.HasPreviewApi) Native.rsfu_preview_region(Mathf.RoundToInt(pixels.x), Mathf.RoundToInt(pixels.y),
                 Mathf.RoundToInt(pixels.width), Mathf.RoundToInt(pixels.height), previewVisible ? 1u : 0u);
         }
-        internal static void CompletedFrame(Native.Packet packet) { completedFrame = packet; }
+        internal static void CompletedFrame(Packet packet) { completedFrame = packet; }
         internal static void PresentCompletedFrame() {
             if (!ready || completedFrame.Frame != Native.FrameId || submittedFrame == completedFrame.Frame) return;
-            var packet = completedFrame; packet.Flags = 2 | 4;
+            var packet = completedFrame; packet.Flags = PacketFlags.Probe | PacketFlags.Window;
             packet.Color = packet.Depth = packet.Motion = packet.Output = IntPtr.Zero;
             var commands = CommandBufferPool.Get("ReScaleFrame completed frame");
             if (Application.isEditor) {

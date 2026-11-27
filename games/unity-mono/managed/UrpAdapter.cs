@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Reflection;
 using HarmonyLib;
+using ReScaleFrame.Engine;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
@@ -244,11 +245,11 @@ namespace ReScaleFrame.Unity
             bool reset = state.Frame != Time.frameCount - 1 || state.Generation != config.Generation;
             Matrix4x4 previous = reset ? vp : state.PreviousVp;
             var packet = new Packet {
-                Size = Native.PacketSize, Version = Native.BridgeVersion, Session = Native.Api.Session,
+                Size = Native.PacketSize, Version = UnityBridgeAbi.BridgeVersion, Session = Native.Api.Session,
                 Frame = (ulong)(uint)Time.frameCount + 1, View = (ulong)(uint)camera.GetInstanceID(),
                 Generation = config.Generation, Flags = probe ? PacketFlags.Probe : reset ? PacketFlags.Reset : 0u,
                 Camera = new CameraFrame {
-                    Size = Native.CameraFrameSize, Version = Native.CameraFrameVersion,
+                    Size = Native.CameraFrameSize, Version = UnityBridgeAbi.CameraFrameVersion,
                     Projection = projection, InverseProjection = projection.inverse,
                     ViewToWorld = view.inverse, WorldToView = view, ClipToPrevious = previous * vp.inverse,
                     Jitter = rasterJitter, PreviousJitter = reset ? rasterJitter : state.PreviousJitter,

@@ -3,6 +3,7 @@ using System;
 using System.Runtime.InteropServices;
 using System.Runtime.CompilerServices;
 using HarmonyLib;
+using ReScaleFrame.Engine;
 using ReScaleFrame.Unity;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.RenderGraphModule;
@@ -86,7 +87,7 @@ internal static class Program
         try
         {
             if (Marshal.SizeOf<CameraFrame>() != 384 || Marshal.SizeOf<Packet>() != 520 ||
-                Marshal.SizeOf<Api>() != 72 || Marshal.SizeOf<Native.CpuFact>() != 64 || Marshal.SizeOf<Configuration>() != 40 ||
+                Marshal.SizeOf<Api>() != 72 || Marshal.SizeOf<CpuFact>() != 64 || Marshal.SizeOf<Configuration>() != 40 ||
                 Marshal.OffsetOf<Packet>(nameof(Packet.Camera)).ToInt32() != 72)
                 throw new InvalidOperationException("Managed/native packet layout differs.");
             InputLoopContract();
