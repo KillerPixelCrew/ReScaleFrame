@@ -4,7 +4,10 @@ use rsf_game_sys::{RSF_GAME_CPU_SOURCE_PRODUCED, RSF_GAME_CPU_SOURCE_SAMPLED};
 use std::ptr;
 
 #[unsafe(no_mangle)]
-extern "C" fn rsf_skyrim_input_fixture(read: ReadNative) -> i32 {
+extern "C" fn rsf_skyrim_input_fixture() -> i32 {
+    unsafe extern "C" {
+        fn rsf_skyrim_guarded_read(address: usize, output: *mut c_void, size: usize) -> bool;
+    }
     let mut failures = 0;
     let mut check = |passed: bool, label: &str| {
         if !passed {
@@ -13,7 +16,7 @@ extern "C" fn rsf_skyrim_input_fixture(read: ReadNative) -> i32 {
         }
     };
     render_scope(&mut check);
-    input_headers(read, &mut check);
+    input_headers(rsf_skyrim_guarded_read, &mut check);
     i32::from(failures != 0)
 }
 

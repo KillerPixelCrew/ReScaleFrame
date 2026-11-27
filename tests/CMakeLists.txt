@@ -371,10 +371,10 @@ rsf_add_fixture_test(rsf_auxiliary_sr NAME auxiliary_sr_device ENTRY rsf_auxilia
 
 rsf_add_rust_static(rsf_skyrim_se_fixture_rust rsf_rust_skyrim_se_fixture rsf-skyrim-se rsf_skyrim_se --features fixtures)
 target_link_libraries(rsf_skyrim_se_fixture_rust INTERFACE rsf_skyrim_se_native)
-add_executable(rsf_skyrim_input skyrim_input_main.c ../games/skyrim-se/src/guarded_read.c)
-set_target_properties(rsf_skyrim_input PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON LINKER_LANGUAGE CXX)
-target_link_libraries(rsf_skyrim_input PRIVATE rsf_skyrim_se_fixture_rust ReScaleFrame::GameSDK rsf_steam_native minhook rsf_build_options)
-add_test(NAME skyrim_input_contract COMMAND rsf_skyrim_input)
+rsf_add_fixture_test(rsf_skyrim_input NAME skyrim_input_contract ENTRY rsf_skyrim_input_fixture
+    SOURCES ../games/skyrim-se/src/guarded_read.c
+    LIBS rsf_skyrim_se_fixture_rust ReScaleFrame::GameSDK rsf_steam_native minhook CXX)
+set_target_properties(rsf_skyrim_input PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
 
 rsf_add_fixture_test(rsf_native_cpu_reservation_test NAME native_cpu_reservation_contract
     ENTRY rsf_cpu_reservation_fixture LIBS rsf_game_sdk_cpu_rust rsf_native_cpu)
