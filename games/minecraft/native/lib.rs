@@ -33,8 +33,8 @@ fn supplementary_runtime_directory_keeps_both_encodings() {
     assert!(runtime_directory(&[0xd800]).is_none());
 }
 
-#[unsafe(no_mangle)]
-extern "C" fn rsf_minecraft_observer_install(
+#[doc(hidden)]
+pub fn install_observer(
     parent: *mut c_void,
     child: *mut c_void,
     sink: Option<observer::Sink>,
@@ -42,7 +42,7 @@ extern "C" fn rsf_minecraft_observer_install(
     observer::install(parent, child, sink)
 }
 
-#[unsafe(no_mangle)]
-extern "C" fn rsf_minecraft_observer_close() {
+#[doc(hidden)]
+pub fn close_observer() {
     observer::close();
 }

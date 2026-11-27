@@ -45,15 +45,6 @@ const SCENARIOS: [(u32, u32, u32, u32); 13] = [
 static PROBE: AtomicU32 = AtomicU32::new(0);
 static DEQUEUED: AtomicU32 = AtomicU32::new(0);
 
-unsafe extern "C" {
-    fn rsf_minecraft_observer_install(
-        parent: *mut c_void,
-        child: *mut c_void,
-        sink: Option<unsafe extern "C" fn(u32)>,
-    ) -> bool;
-    fn rsf_minecraft_observer_close();
-}
-
 unsafe extern "C" fn observe(message: u32) {
     if message == PROBE.load(Relaxed) {
         DEQUEUED.fetch_add(1, Relaxed);
@@ -72,7 +63,7 @@ impl Drop for Child {
 struct Observer;
 impl Drop for Observer {
     fn drop(&mut self) {
-        unsafe { rsf_minecraft_observer_close() };
+        rsf_minecraft::close_observer();
     }
 }
 
@@ -122,7 +113,7 @@ pub(super) fn run(window: &Window) -> Result<(), FixtureError> {
     let mut child = Child(HWND(unsafe { rsf_gl_window_create(window.hwnd.0) }));
     require(!child.0.0.is_null(), "create child on event thread")?;
     require(
-        unsafe { rsf_minecraft_observer_install(window.hwnd.0, child.0.0, Some(observe)) },
+        rsf_minecraft::install_observer(window.hwnd.0, child.0.0, Some(observe)),
         "observe event owner's dequeued input",
     )?;
     let observer = Observer;
