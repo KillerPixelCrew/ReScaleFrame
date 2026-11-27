@@ -575,19 +575,6 @@ pub(crate) unsafe fn read_sharpening(ini: PCWSTR, section: PCWSTR) -> Sharpening
     sharpening_policy::sanitize(options)
 }
 
-/// Reads only the DLSS preset key for hosts that own their other SR settings.
-///
-/// # Safety
-/// `ini` and `section` are terminated UTF-16 strings.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn rsf_settings_store_read_dlss_preset(
-    ini: PCWSTR,
-    section: PCWSTR,
-    fallback: u32,
-) -> u32 {
-    File::new(ini, section).map_or(fallback, |file| file.integer(DLSS_PRESET, fallback))
-}
-
 /// Persists only the DLSS preset key for hosts that own their other SR settings. The caller has
 /// validated `preset`.
 ///
@@ -1030,9 +1017,7 @@ mod tests {
         let ini = TemporaryIni::new("settings-store", "preset");
         let section = wide("Rendering");
         let file = File::new(ini.wide().as_ptr(), section.as_ptr()).unwrap();
-        let read_preset = || unsafe {
-            rsf_settings_store_read_dlss_preset(ini.wide().as_ptr(), section.as_ptr(), 4)
-        };
+        let read_preset = || file.integer(DLSS_PRESET, 4);
         assert_eq!(read_preset(), 4);
         // Callback hosts saved the key as DlssPreset; profile keys match case-insensitively.
         assert!(file.write(&wide("DlssPreset"), wide("2").as_ptr()));

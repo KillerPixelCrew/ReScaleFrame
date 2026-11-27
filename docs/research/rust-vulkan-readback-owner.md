@@ -27,11 +27,10 @@ still drives the standalone snapshot submission and reaches this owner only
 through `complete_group`, `discard_group` and `flush`. Its exact group proof is
 unchanged.
 
-The Rust entry points are internal `rsf_core_capture_vk_*` symbols in the
-existing static Rust archive. They are not DLL exports. Every target that
-includes the header already linked that archive through
-`ReScaleFrame::FrameDump`, `ReScaleFrame::NativeVulkan` or
-`rsf_orchestrator_core`.
+The original port kept internal link symbols in the orchestrator's static archive. Godot now
+reaches the Vulkan host through its public Runtime API, and the Vulkan readback fixture is compiled
+inside the orchestrator through `tests/graphics_fixture.rs`. The readback calls are direct Rust
+calls within that crate.
 
 ## Retained behaviour
 

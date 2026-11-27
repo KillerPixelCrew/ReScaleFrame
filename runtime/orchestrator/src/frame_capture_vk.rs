@@ -261,6 +261,32 @@ impl Owner {
         }
     }
 
+    pub(super) fn pending(&self) -> u64 {
+        self.lock().pending.len() as u64
+    }
+
+    pub(super) fn poll(&self, frame: u64) -> bool {
+        self.wants(&mut self.lock(), frame)
+    }
+
+    pub(super) fn retire(&self, commands: usize) {
+        if commands != 0 {
+            self.flush(&mut self.lock(), false, commands);
+        }
+    }
+
+    pub(super) fn flush_all(&self) -> bool {
+        self.flush(&mut self.lock(), false, 0)
+    }
+
+    pub(super) fn discard_all(&self) {
+        let pending = std::mem::take(&mut self.lock().pending);
+        for value in &pending {
+            self.fail(value, STAGING_FAILED);
+            self.release(value);
+        }
+    }
+
     // Group-based owners can publish after their own fence is certified.
     fn wants(&self, state: &mut State, frame: u64) -> bool {
         if !self.command_completion {
@@ -270,7 +296,7 @@ impl Owner {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn record(
+    pub(super) fn record(
         &self,
         commands: usize,
         image: &Image,
@@ -615,11 +641,7 @@ fn publish_legacy(
 impl Drop for Owner {
     fn drop(&mut self) {
         // Owners drain referencing submissions before destruction.
-        let pending = std::mem::take(&mut self.lock().pending);
-        for value in &pending {
-            self.fail(value, STAGING_FAILED);
-            self.release(value);
-        }
+        self.discard_all();
     }
 }
 
@@ -658,8 +680,7 @@ impl Owner {
 }
 
 #[cfg(windows)]
-#[unsafe(no_mangle)]
-pub(super) extern "C" fn rsf_core_capture_vk_create(command_completion: u32) -> *mut Owner {
+pub(super) fn rsf_core_capture_vk_create(command_completion: u32) -> *mut Owner {
     crate::allocate_handle(Owner::new_native(command_completion != 0))
 }
 
@@ -667,8 +688,7 @@ pub(super) extern "C" fn rsf_core_capture_vk_create(command_completion: u32) -> 
 const _: () = assert!(size_of::<ash::vk::PhysicalDeviceMemoryProperties>() == 520);
 
 #[cfg(windows)]
-#[unsafe(no_mangle)]
-pub(super) unsafe extern "C" fn rsf_core_capture_vk_initialize(
+pub(super) unsafe fn rsf_core_capture_vk_initialize(
     owner: *mut Owner,
     device: Handle,
     proc: crate::sys::rsf_vk_get_proc,
@@ -680,27 +700,25 @@ pub(super) unsafe extern "C" fn rsf_core_capture_vk_initialize(
     )
 }
 
-#[unsafe(no_mangle)]
-pub(super) unsafe extern "C" fn rsf_core_capture_vk_destroy(owner: *mut Owner) {
+pub(super) unsafe fn rsf_core_capture_vk_destroy(owner: *mut Owner) {
     if !owner.is_null() {
         drop(unsafe { Box::from_raw(owner) });
     }
 }
 
-pub(super) unsafe extern "C" fn rsf_core_capture_vk_enabled(owner: *const Owner) -> i32 {
+pub(super) unsafe fn rsf_core_capture_vk_enabled(owner: *const Owner) -> i32 {
     i32::from(unsafe { self::owner(owner) }.is_some_and(|owner| owner.lock().legacy.enabled()))
 }
 
-pub(super) unsafe extern "C" fn rsf_core_capture_vk_ready(owner: *const Owner) -> i32 {
+pub(super) unsafe fn rsf_core_capture_vk_ready(owner: *const Owner) -> i32 {
     i32::from(unsafe { self::owner(owner) }.is_some_and(|owner| owner.lock().device != 0))
 }
 
-#[unsafe(no_mangle)]
-pub(super) unsafe extern "C" fn rsf_core_capture_vk_pending(owner: *const Owner) -> u64 {
-    unsafe { self::owner(owner) }.map_or(0, |owner| owner.lock().pending.len() as u64)
+pub(super) unsafe fn rsf_core_capture_vk_pending(owner: *const Owner) -> u64 {
+    unsafe { self::owner(owner) }.map_or(0, Owner::pending)
 }
 
-pub(super) unsafe extern "C" fn rsf_core_capture_vk_provider(
+pub(super) unsafe fn rsf_core_capture_vk_provider(
     owner: *const Owner,
     version: u64,
     backend: u32,
@@ -715,17 +733,12 @@ pub(super) unsafe extern "C" fn rsf_core_capture_vk_provider(
     }
 }
 
-#[unsafe(no_mangle)]
-pub(super) unsafe extern "C" fn rsf_core_capture_vk_wants(owner: *const Owner, frame: u64) -> i32 {
-    unsafe { self::owner(owner) }.map_or(0, |owner| {
-        let mut state = owner.lock();
-        i32::from(owner.wants(&mut state, frame))
-    })
+pub(super) unsafe fn rsf_core_capture_vk_wants(owner: *const Owner, frame: u64) -> i32 {
+    i32::from(unsafe { self::owner(owner) }.is_some_and(|owner| owner.poll(frame)))
 }
 
-#[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
-pub(super) unsafe extern "C" fn rsf_core_capture_vk_record(
+pub(super) unsafe fn rsf_core_capture_vk_record(
     owner: *const Owner,
     commands: Handle,
     image: *const Image,
@@ -760,44 +773,25 @@ pub(super) unsafe extern "C" fn rsf_core_capture_vk_record(
     i32::from(recorded)
 }
 
-pub(super) unsafe extern "C" fn rsf_core_capture_vk_complete_group(
-    owner: *const Owner,
-    group: u64,
-) {
+pub(super) unsafe fn rsf_core_capture_vk_complete_group(owner: *const Owner, group: u64) {
     if let Some(owner) = unsafe { self::owner(owner) } {
         owner.complete_group(group);
     }
 }
 
-pub(super) unsafe extern "C" fn rsf_core_capture_vk_discard_group(owner: *const Owner, group: u64) {
+pub(super) unsafe fn rsf_core_capture_vk_discard_group(owner: *const Owner, group: u64) {
     if let Some(owner) = unsafe { self::owner(owner) } {
         owner.discard_group(group);
     }
 }
 
-#[unsafe(no_mangle)]
-pub(super) unsafe extern "C" fn rsf_core_capture_vk_retire(owner: *const Owner, commands: Handle) {
-    if let Some(owner) = unsafe { self::owner(owner) }
-        && !commands.is_null()
-    {
-        let mut state = owner.lock();
-        let _ = owner.flush(&mut state, false, commands as usize);
-    }
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rsf_core_capture_vk_discard_all(owner: *const Owner) {
+pub(super) unsafe fn rsf_core_capture_vk_retire(owner: *const Owner, commands: Handle) {
     if let Some(owner) = unsafe { self::owner(owner) } {
-        let pending = std::mem::take(&mut owner.lock().pending);
-        for value in &pending {
-            owner.fail(value, STAGING_FAILED);
-            owner.release(value);
-        }
+        owner.retire(commands as usize);
     }
 }
 
-#[unsafe(no_mangle)]
-pub(super) unsafe extern "C" fn rsf_core_capture_vk_flush(
+pub(super) unsafe fn rsf_core_capture_vk_flush(
     owner: *const Owner,
     ready_only: u32,
     commands: Handle,

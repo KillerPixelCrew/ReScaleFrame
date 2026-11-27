@@ -4,45 +4,20 @@
 //! the Vulkan SR providers (`SR_BUILT`), which is every build with the Vulkan frame dump: both need
 //! the Vulkan headers.
 use super::*;
+use crate::frame_capture_vk::{
+    Owner as StageCapture, rsf_core_capture_vk_create, rsf_core_capture_vk_destroy,
+};
 use ash::vk::Handle as _;
 use rsf_game_sys::{RSF_FRAME_FLAG_NO_FG, RSF_FRAME_FLAG_NO_SR};
-use std::ffi::c_char;
 
 const TRANSFER_SRC: vk::ImageUsageFlags = vk::ImageUsageFlags::TRANSFER_SRC;
 const SWAPCHAIN_IMAGES: usize = 16;
 
-// frame_capture_vk.rs's stage owner, as an untyped handle.
-unsafe extern "C" {
-    fn rsf_core_capture_vk_create(command_completion: u32) -> Handle;
-    fn rsf_core_capture_vk_initialize(
-        owner: Handle,
-        device: Handle,
-        proc: Option<VkProc>,
-        memory: *const vk::PhysicalDeviceMemoryProperties,
-    ) -> i32;
-    fn rsf_core_capture_vk_wants(owner: Handle, frame: u64) -> i32;
-    fn rsf_core_capture_vk_record(
-        owner: Handle,
-        commands: Handle,
-        image: *const rsf_srvk_image,
-        identity: *const rsf_frame_record,
-        role: *const c_char,
-        reset: u32,
-        core_source: u32,
-        ticket: *mut u64,
-        group: u64,
-    ) -> i32;
-    fn rsf_core_capture_vk_retire(owner: Handle, commands: Handle);
-    fn rsf_core_capture_vk_flush(owner: Handle, ready_only: u32, commands: Handle) -> i32;
-    fn rsf_core_capture_vk_discard_all(owner: Handle);
-    fn rsf_core_capture_vk_destroy(owner: Handle);
-    fn rsf_core_capture_vk_pending(owner: Handle) -> u64;
-}
-
 #[derive(Default)]
 pub(super) struct Capture {
     owner: *mut rsf_input_dump_vk,
-    stages: Handle,
+    // Retained until stop confirms no recordings still borrow this owner.
+    stages: *mut StageCapture,
     setup: rsf_input_dump_vk_setup,
     format: u32,
     width: u32,
@@ -135,16 +110,11 @@ impl Capture {
                 let mut memory = vk::PhysicalDeviceMemoryProperties::default();
                 unsafe { properties(handle(setup.graphics.physical_device), &mut memory) };
                 if self.stages.is_null() {
-                    self.stages = unsafe { rsf_core_capture_vk_create(0) };
+                    self.stages = rsf_core_capture_vk_create(0);
                 }
-                let _ = unsafe {
-                    rsf_core_capture_vk_initialize(
-                        self.stages,
-                        setup.graphics.device,
-                        setup.graphics.device_proc,
-                        &memory,
-                    )
-                };
+                if let Some(stages) = unsafe { self.stages.as_mut() } {
+                    stages.initialize(setup.graphics.device, setup.graphics.device_proc, &memory);
+                }
             }
         }
     }
@@ -161,10 +131,12 @@ impl Capture {
         if stopped != backend_result::OK {
             return stopped;
         }
-        if joined == backend_result::OK {
-            let _ = unsafe { rsf_core_capture_vk_flush(self.stages, 0, ptr::null_mut()) };
-        } else {
-            unsafe { rsf_core_capture_vk_discard_all(self.stages) };
+        if let Some(stages) = unsafe { self.stages.as_ref() } {
+            if joined == backend_result::OK {
+                stages.flush_all();
+            } else {
+                stages.discard_all();
+            }
         }
         self.owner = ptr::null_mut();
         self.chain = vk::SwapchainKHR::null();
@@ -175,7 +147,9 @@ impl Capture {
 
     pub(super) fn stop(&mut self) {
         // Leave any still-borrowed recordings with their owner.
-        if self.owner.is_null() && unsafe { rsf_core_capture_vk_pending(self.stages) } == 0 {
+        if self.owner.is_null()
+            && unsafe { self.stages.as_ref() }.is_none_or(|stages| stages.pending() == 0)
+        {
             unsafe {
                 rsf_core_capture_vk_destroy(std::mem::replace(&mut self.stages, ptr::null_mut()))
             };
@@ -183,7 +157,9 @@ impl Capture {
     }
 
     pub(super) fn retire(&self, commands: Handle) {
-        unsafe { rsf_core_capture_vk_retire(self.stages, commands) };
+        if let Some(stages) = unsafe { self.stages.as_ref() } {
+            stages.retire(commands as usize);
+        }
     }
 
     pub(super) fn render(
@@ -198,25 +174,27 @@ impl Capture {
             let _ = unsafe { rsf_input_dump_begin_record(&record, backend) };
         }
         // Poll previously captured snapshots even after the selected frame.
-        let _ = unsafe { rsf_core_capture_vk_wants(self.stages, record.frame_id) };
+        let stages = unsafe { self.stages.as_ref() };
+        if let Some(stages) = stages {
+            stages.poll(record.frame_id);
+        }
         if unsafe { rsf_input_dump_wants(&record) } == 0 {
             return;
         }
         unsafe { rsf_input_dump_pass_metadata(&packet.pass) };
-        if packet.pass.role == RSF_GAME_RENDER_FINAL_SCENE {
-            let _ = unsafe {
-                rsf_core_capture_vk_record(
-                    self.stages,
-                    commands,
-                    &image(packet, &packet.color, SHADER_READ),
-                    &record,
-                    c"hudless_color".as_ptr(),
-                    record.flags,
-                    1,
-                    &mut 0,
-                    0,
-                )
-            };
+        if packet.pass.role == RSF_GAME_RENDER_FINAL_SCENE
+            && let Some(stages) = stages
+        {
+            stages.record(
+                commands as usize,
+                &image(packet, &packet.color, SHADER_READ),
+                &record,
+                c"hudless_color",
+                record.flags,
+                true,
+                &mut 0,
+                0,
+            );
         }
     }
 
