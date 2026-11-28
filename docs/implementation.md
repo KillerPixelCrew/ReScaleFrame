@@ -241,8 +241,16 @@ Built and unit-tested, not game-tested. [Research](research/rdr2-renderer.md#ove
 DLSS SR on a shared D3D12 Streamline host falls back to the host's newest live frame token when the SR frame has
 none, and names that and the no-token refusal once (core, every D3D12 game). The RDR2 adapter publishes its window
 pass at RAGE's PRESENT_START marker again, before Present, and names withheld windows. FG rows name the first
-missing admission fact (`missing=`). Without ScriptHook the log states that SR quality applies at the next start.
+missing admission fact (`missing=`).
 Checks: `cargo test -p rsf-orchestrator --lib` (447 passed), `cargo test -p rsf-rdr2`, Clippy and rustfmt on both.
+
+Follow-up the same day, built and unit-tested, not game-tested: SR quality and the selected backend's own plan
+change the render size while the game runs, with only the ASI loader. The plugin's frame hook drives the ASI's
+settings owner, which takes the settings manager's own lock (new discovered site "settings tick"); the core's
+plan replaces the engine's DLSS and FSR2 dimension tables. ScriptHook keeps only the input guard.
+[Research](research/rdr2-renderer.md#live-sr-quality-and-backend-plans-without-scripthook-28-november-2026).
+`cargo test -p rsf-rdr2` with `RSF_RDR2_DUMP` (43 passed, every site resolved in the dump), orchestrator lib
+(447 passed), Clippy and rustfmt. CMake was not built.
 
 ## Overlay parity across games, 25 November 2026
 

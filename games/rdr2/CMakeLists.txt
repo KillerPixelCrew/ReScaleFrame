@@ -23,11 +23,14 @@ set_target_properties(rsf_game_rdr2 PROPERTIES OUTPUT_NAME "ReScaleFrame.Game.RD
 # archive. asi_entry.c provides the CRT entry and binds the ASI-only C services.
 # asi.def exports the resolved site table the game plugin takes instead of scanning hooked code.
 add_library(rsf_asi_rdr2 SHARED src/asi.def src/asi_entry.c src/social_club_guard.c)
-if(MSVC)
-    target_link_options(rsf_asi_rdr2 PRIVATE "LINKER:/INCLUDE:rsf_rdr2_asi_sites")
-elseif(MINGW)
-    target_link_options(rsf_asi_rdr2 PRIVATE "LINKER:--undefined=rsf_rdr2_asi_sites")
-endif()
+# It also exports the per-frame settings tick and the SR plan the game plugin's hooks call.
+foreach(export rsf_rdr2_asi_sites rsf_rdr2_asi_frame rsf_rdr2_asi_render_plan)
+    if(MSVC)
+        target_link_options(rsf_asi_rdr2 PRIVATE "LINKER:/INCLUDE:${export}")
+    elseif(MINGW)
+        target_link_options(rsf_asi_rdr2 PRIVATE "LINKER:--undefined=${export}")
+    endif()
+endforeach()
 target_include_directories(rsf_asi_rdr2 PRIVATE ../../runtime/orchestrator/include)
 target_link_libraries(rsf_asi_rdr2 PRIVATE rsf_rdr2_rust
     ReScaleFrame::GameSDK ReScaleFrame::RuntimeCommon ReScaleFrame::Contract ReScaleFrame::LoaderDiagnostics

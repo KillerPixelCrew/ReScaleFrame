@@ -19,8 +19,9 @@ use rsf_game_sys::{
     RSF_GAME_RENDER_FEEDBACK_CAMERA_UNAVAILABLE, RSF_GAME_RENDER_FEEDBACK_HOST_REFUSED,
     RSF_GAME_RENDER_FEEDBACK_INPUT_UNSUPPORTED, RSF_GAME_RENDER_FEEDBACK_OUTPUT_UNSUPPORTED,
     RSF_GAME_RENDER_FEEDBACK_PRESENT_UNAVAILABLE, RSF_GAME_RENDER_FEEDBACK_SUBRECT_UNSUPPORTED,
-    RSF_GAME_RENDER_NO_FG, RSF_GAME_RENDER_PRIMARY, RSF_GAME_RENDER_RESET, RSF_GAME_RENDER_SR,
-    rsf_game_host_services, rsf_game_render_pass, rsf_game_renderer_status,
+    RSF_GAME_RENDER_NO_FG, RSF_GAME_RENDER_PRIMARY, RSF_GAME_RENDER_RECONFIGURE,
+    RSF_GAME_RENDER_RESET, RSF_GAME_RENDER_SR, rsf_game_host_services, rsf_game_render_config,
+    rsf_game_render_pass, rsf_game_renderer_status,
 };
 use rsf_game_sys::{RSF_SCREEN_FLIGHT, RSF_SCREEN_UNKNOWN};
 use std::collections::BTreeMap;
@@ -334,6 +335,12 @@ fn process(ctx: &Context, request: &Request, d: &Evaluation, history: &mut Histo
             "RDR2 SR native fallback: output format/extent unsupported.",
         );
     };
+    plan_render(
+        host,
+        request.list,
+        d.exposure,
+        [output.width as u32, output.height],
+    );
     let reset =
         d.reset != 0 || history.generation != generation || history.frame.wrapping_add(1) != frame;
     let input = CameraInputs {
@@ -388,6 +395,90 @@ fn process(ctx: &Context, request: &Request, d: &Evaluation, history: &mut Histo
         scene::upscale(request.list as usize, &pass);
     }
     accepted
+}
+
+const PLAN_RETRY_MS: u64 = 1000;
+const PLAN_RETRY_LIMIT_MS: u64 = 8000;
+
+/// When to ask the core for a plan again while it has none for the output: soon after a change,
+/// then less often while SR stays off or the provider refuses.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PlanRetry {
+    next: u64,
+    delay: u64,
+}
+
+impl PlanRetry {
+    pub(crate) const fn new() -> Self {
+        Self {
+            next: 0,
+            delay: PLAN_RETRY_MS,
+        }
+    }
+
+    pub(crate) fn due(&mut self, now: u64) -> bool {
+        if now < self.next {
+            return false;
+        }
+        self.next = now + self.delay;
+        self.delay = (self.delay * 2).min(PLAN_RETRY_LIMIT_MS);
+        true
+    }
+
+    pub(crate) fn planned(&mut self) {
+        *self = Self::new();
+    }
+}
+
+static PLAN_RETRY: Mutex<PlanRetry> = Mutex::new(PlanRetry::new());
+
+fn now_ms() -> u64 {
+    let (now, frequency) = platform::qpc();
+    if frequency == 0 {
+        return 0;
+    }
+    (u128::from(now) * 1000 / u128::from(frequency)) as u64
+}
+
+/// The render extent the core plans for the selected backend and quality at `output`, published
+/// to the engine settings owner, whose dimension hooks make the engine render at it. The plan is
+/// requested with a RECONFIGURE pass before this frame's evaluation, while the host's earlier
+/// recordings are submitted; the engine's evaluation that follows keeps its current extent.
+fn plan_render(host: &Host, list: *mut c_void, exposure: *mut c_void, output: [u32; 2]) {
+    let Some(config) = host.0.render_config else {
+        return;
+    };
+    let read = || {
+        let mut plan = rsf_game_render_config::request();
+        (unsafe { config(host.0.user, &mut plan) } != 0)
+            .then_some(plan)
+            .and_then(|plan| plan.checked_render_extent(output))
+    };
+    let mut planned = read();
+    if planned.is_none()
+        && let Some(process_upscale) = host.0.process_upscale
+        && lock(&PLAN_RETRY).due(now_ms())
+    {
+        // Null resources, zero keys: a RECONFIGURE pass carries only the output extent and the
+        // facts the provider is created with.
+        let mut pass: rsf_game_render_pass = unsafe { std::mem::zeroed() };
+        pass.struct_size = size_of::<rsf_game_render_pass>() as u32;
+        pass.role = RSF_GAME_RENDER_SR;
+        pass.session_id = host.session();
+        pass.flags = RSF_GAME_RENDER_RECONFIGURE | RSF_GAME_RENDER_NO_FG;
+        pass.exposure = exposure;
+        pass.camera.output_width = output[0];
+        pass.camera.output_height = output[1];
+        // `sample` admits only depth-inverted NGX features.
+        pass.camera.depth_inverted = 1;
+        unsafe { process_upscale(host.0.user, list, &pass) };
+        planned = read();
+    }
+    if planned.is_some() {
+        lock(&PLAN_RETRY).planned();
+    }
+    #[cfg(windows)]
+    crate::engine_settings::plugin_plan(output, planned);
 }
 
 /// `identity` is (worker view, native frame, reset, source frame).

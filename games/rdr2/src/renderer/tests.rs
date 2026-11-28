@@ -174,3 +174,85 @@ fn transitions_hand_the_host_readable_inputs_and_a_copy_target() {
             .all(|(index, &state)| index == 3 || state == d3d::NON_PIXEL_SHADER_RESOURCE)
     );
 }
+
+#[test]
+fn plan_requests_back_off_while_the_core_has_no_plan() {
+    let mut retry = PlanRetry::new();
+    assert!(retry.due(0));
+    assert!(!retry.due(999));
+    assert!(retry.due(1000));
+    // 1 s, then 2 s, 4 s and 8 s at most.
+    assert!(!retry.due(2999));
+    assert!(retry.due(3000));
+    assert!(retry.due(7000));
+    assert!(retry.due(15_000));
+    assert!(!retry.due(22_999));
+    assert!(retry.due(23_000));
+    retry.planned();
+    assert_eq!(retry, PlanRetry::new());
+}
+
+mod plan {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicU32};
+
+    static PLANNED: AtomicBool = AtomicBool::new(false);
+    static PLANS_ON_REQUEST: AtomicBool = AtomicBool::new(true);
+    static REQUESTS: AtomicU32 = AtomicU32::new(0);
+
+    unsafe extern "C" fn config(_: *mut c_void, out: *mut rsf_game_render_config) -> i32 {
+        let plan = if PLANNED.load(Ordering::SeqCst) {
+            // XeSS Balanced at 2560x1600.
+            rsf_game_render_config::plan(true, 5, [2560, 1600], [1506, 941])
+        } else {
+            rsf_game_render_config::plan(false, 0, [2560, 1600], [2560, 1600])
+        };
+        unsafe { out.write(plan) };
+        1
+    }
+
+    unsafe extern "C" fn upscale(
+        _: *mut c_void,
+        list: *mut c_void,
+        pass: *const rsf_game_render_pass,
+    ) -> i32 {
+        let pass = unsafe { &*pass };
+        assert_eq!(list, 0x77 as *mut c_void);
+        assert_eq!(
+            pass.flags,
+            RSF_GAME_RENDER_RECONFIGURE | RSF_GAME_RENDER_NO_FG
+        );
+        assert_eq!((pass.role, pass.session_id), (RSF_GAME_RENDER_SR, 9));
+        assert_eq!(
+            (pass.camera.output_width, pass.camera.output_height),
+            (2560, 1600)
+        );
+        assert_eq!(pass.camera.depth_inverted, 1);
+        assert_eq!(pass.exposure, 0x88 as *mut c_void);
+        assert!(pass.color_input.is_null() && pass.depth.is_null() && pass.motion.is_null());
+        REQUESTS.fetch_add(1, Ordering::SeqCst);
+        PLANNED.store(PLANS_ON_REQUEST.load(Ordering::SeqCst), Ordering::SeqCst);
+        crate::NOT_READY
+    }
+
+    #[test]
+    fn a_missing_plan_is_requested_with_a_reconfigure_pass_before_evaluation() {
+        let mut host = host();
+        host.0.render_config = Some(config);
+        host.0.process_upscale = Some(upscale);
+        let list = 0x77 as *mut c_void;
+        let exposure = 0x88 as *mut c_void;
+        plan_render(&host, list, exposure, [2560, 1600]);
+        assert_eq!(REQUESTS.load(Ordering::SeqCst), 1);
+        // A valid plan is read and published without another request.
+        plan_render(&host, list, exposure, [2560, 1600]);
+        assert_eq!(REQUESTS.load(Ordering::SeqCst), 1);
+        // A settings change invalidates it; a refused plan is not requested every frame.
+        PLANNED.store(false, Ordering::SeqCst);
+        PLANS_ON_REQUEST.store(false, Ordering::SeqCst);
+        plan_render(&host, list, exposure, [2560, 1600]);
+        plan_render(&host, list, exposure, [2560, 1600]);
+        assert_eq!(REQUESTS.load(Ordering::SeqCst), 2);
+        lock(&PLAN_RETRY).planned();
+    }
+}

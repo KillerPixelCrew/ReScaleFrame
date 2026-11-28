@@ -23,8 +23,9 @@
         "Performance",
         "Ultra Performance"
       ],
-      "application": "ScriptHook game fiber writes the pending graphics owner (manager+b8) and requests native state9 graphics reconfiguration; native Apply copies pending into active manager+8.",
+      "application": "Each game frame the plugin's latency-sleep hook (called by the frame function +160eec) calls the ASI, which polls the saved quality every 250 ms and, inside the manager's own CRITICAL_SECTION (manager+3b8, TryEnter, the lock the settings tick +2c8976c holds), writes the pending graphics owner (manager+b8) and requests native state9 graphics reconfiguration; native Apply copies pending into active manager+8. ScriptHook is not needed. The core's SR plan for the selected backend replaces the DLSS optimal table and FSR2 dimensions once it has been published unchanged for 500 ms. Code-derived from the decrypted dump; live acceptance pending (2026-11-28).",
       "guarded_sites": {
+        "settings_tick": "0x2c8976c",
         "manager": "0x2cf31f8",
         "active_graphics": "0x2c76114",
         "pending_group_lookup": "0x2c736f4",

@@ -198,6 +198,11 @@ fn input_thread(frame: u64) {
 
 unsafe extern "C" fn sleep() -> bool {
     let _scope = Scope::enter(&READERS);
+    // The game's frame function (+160eec) calls this sleep once per frame, right after its
+    // SIMULATION_START marker and before its updates: the engine settings owner follows RSF's
+    // quality and plan here, on the game's own frame thread.
+    #[cfg(windows)]
+    crate::engine_settings::plugin_frame();
     let image = IMAGE.load(Ordering::SeqCst);
     // Same producer as the game's INPUT_SAMPLE caller at abcfea: direct counter + 1.
     if let Some(current) = read_value::<u32>(image.wrapping_add(rva(Site::FrameCounter))) {

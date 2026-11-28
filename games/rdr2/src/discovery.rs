@@ -48,6 +48,7 @@ pub(crate) enum Site {
     Manager,
     Owner,
     Find,
+    SettingsTick,
     ApiRead1,
     ApiRead2,
     ApiRead3,
@@ -223,6 +224,13 @@ const SIGNATURES: &[Signature] = &[
         "settings find",
         "40 53 48 83 EC 30 48 83 7A 08 00 49 8B C0 76 3A",
     ),
+    // The manager's per-frame stage machine. It runs inside the manager's own critical section,
+    // so the pattern fixes that lock at +3b8 (`lea rsi,[rcx+3b8]` before EnterCriticalSection) and
+    // the stage at +2c8. It is verified, never hooked.
+    at(
+        "settings tick",
+        "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 30 48 8D B1 B8 03 00 00 48 8B D9 48 8B CE E8 ?? ?? ?? ?? 8B 8B C8 02 00 00 83 F9 06",
+    ),
     // The four reads of the API parameter, each `mov r64, [rip+parameter]`.
     at(
         "API read in settings load",
@@ -344,6 +352,7 @@ const RECORDED: &[usize] = &[
     0x2cf_31f8,
     0x2c7_6114,
     0x2c7_36f4,
+    0x2c8_976c,
     0x2c6_5575,
     0x26b_8ebb,
     0x22_a5f8,
@@ -431,7 +440,8 @@ static DISCOVERY: OnceLock<Result<[usize; SITES], String>> = OnceLock::new();
 
 /// The ASI's file name, fixed by its CMake output name.
 #[cfg(windows)]
-const ASI_MODULE: windows_sys::core::PCWSTR = windows_sys::core::w!("ReScaleFrame.RDR2.asi");
+pub(crate) const ASI_MODULE: windows_sys::core::PCWSTR =
+    windows_sys::core::w!("ReScaleFrame.RDR2.asi");
 
 #[cfg(windows)]
 type AsiSites = unsafe extern "C" fn(*mut usize, usize) -> usize;

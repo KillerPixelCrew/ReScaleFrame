@@ -130,6 +130,89 @@ fn failed_dxgi_query_can_retry_the_same_index() {
     );
 }
 
+const OUTPUT: [u32; 2] = [2560, 1600];
+/// The engine's Balanced table at 2560x1600, measured, and XeSS Balanced (1/1.7).
+const ENGINE_BALANCED: [u32; 2] = [1485, 928];
+const XESS_BALANCED: Plan = Plan {
+    output: OUTPUT,
+    render: [1506, 941],
+};
+
+#[test]
+fn a_settled_plan_that_the_engine_does_not_use_reallocates_once() {
+    let mut plans = Plans::new();
+    plans.publish(Some(XESS_BALANCED), 1000);
+    // Not yet settled: a plan read before the core saw a settings change must not resize.
+    assert!(!plans.settle(1000 + PLAN_SETTLE_MS - 1, (ENGINE_BALANCED, OUTPUT)));
+    assert_eq!(plans.for_output(OUTPUT), None);
+    // Settled: offered until the reconfiguration is actually requested.
+    assert!(plans.settle(1000 + PLAN_SETTLE_MS, (ENGINE_BALANCED, OUTPUT)));
+    assert_eq!(plans.for_output(OUTPUT), None);
+    assert!(plans.settle(1000 + PLAN_SETTLE_MS + 250, (ENGINE_BALANCED, OUTPUT)));
+    plans.accept();
+    assert_eq!(plans.for_output(OUTPUT), Some(XESS_BALANCED.render));
+    // Republishing the accepted plan, or the engine now rendering at it, asks nothing more.
+    plans.publish(Some(XESS_BALANCED), 2000);
+    assert!(!plans.settle(9000, (XESS_BALANCED.render, OUTPUT)));
+    // Another output extent keeps the engine's own table.
+    assert_eq!(plans.for_output([1920, 1080]), None);
+}
+
+#[test]
+fn a_plan_the_engine_already_uses_or_cannot_use_needs_no_reset() {
+    let mut plans = Plans::new();
+    let dlss = Plan {
+        output: OUTPUT,
+        render: ENGINE_BALANCED,
+    };
+    plans.publish(Some(dlss), 0);
+    assert!(!plans.settle(PLAN_SETTLE_MS, (ENGINE_BALANCED, OUTPUT)));
+    assert_eq!(plans.for_output(OUTPUT), Some(ENGINE_BALANCED));
+    // A plan for an output the engine no longer has resets nothing.
+    plans.publish(Some(XESS_BALANCED), 1000);
+    assert!(!plans.settle(1000 + PLAN_SETTLE_MS, (ENGINE_BALANCED, [1920, 1080])));
+}
+
+#[test]
+fn a_withdrawn_plan_returns_the_engine_to_its_table() {
+    let mut plans = Plans::new();
+    plans.publish(Some(XESS_BALANCED), 0);
+    assert!(plans.settle(PLAN_SETTLE_MS, (ENGINE_BALANCED, OUTPUT)));
+    plans.accept();
+    // SR turned off: the core plans nothing, and the engine was rendering at the plan.
+    plans.publish(None, 1000);
+    assert!(plans.settle(1000 + PLAN_SETTLE_MS, (XESS_BALANCED.render, OUTPUT)));
+    plans.accept();
+    assert_eq!(plans.for_output(OUTPUT), None);
+    // A quality change drops every plan until the core plans the new quality.
+    plans.publish(Some(XESS_BALANCED), 5000);
+    plans.withdraw();
+    assert_eq!(plans, Plans::new());
+}
+
+#[test]
+fn frame_requests_wait_for_the_stage_machine() {
+    for stage in [0, 1, 2, 4, 5, 6, 8, 9] {
+        assert!(busy(stage));
+        assert_eq!(request(stage, false, true, true), Request::Wait);
+    }
+    for stage in [3, 7, 10, 11] {
+        assert!(!busy(stage));
+        assert_eq!(request(stage, false, false, false), Request::Pin);
+        assert_eq!(request(stage, true, false, false), Request::Wait);
+        assert_eq!(request(stage, true, true, false), Request::Reconfigure);
+        assert_eq!(request(stage, true, false, true), Request::Reconfigure);
+    }
+}
+
+#[test]
+fn dimension_pairs_are_little_endian_width_then_height() {
+    assert_eq!(
+        pair_bytes([1506, 941]),
+        [0xe2, 0x05, 0, 0, 0xad, 0x03, 0, 0]
+    );
+}
+
 #[test]
 fn pin_writes_the_measured_collection_offsets() {
     // Keep this layout fixture independent of the Rust offset constants.

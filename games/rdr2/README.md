@@ -67,7 +67,8 @@ The ASI (`rsf_asi_rdr2`) links the same crate for its startup slice: `asi.rs` ow
 admission, the `[RDR2]` configuration gates read under the loader lock, the ForceD3D12 parameter
 write, the D3D12 trace guard and the order in which the startup owners are armed, and
 `engine_settings.rs` owns the settings-collection carrier, refresh-rate storage and the
-ScriptHook quality request. Rust owns the Win32 startup leaves, ASI and research-attach
+per-frame quality and SR-plan request, which the game plugin's frame hook calls through the ASI's
+`rsf_rdr2_asi_frame` and `rsf_rdr2_asi_render_plan` exports. Rust owns the Win32 startup leaves, ASI and research-attach
 workers, settings probe, DXGI adapter discovery and diagnostic adapters. `src/asi_entry.c`
 binds the linked capture and diagnostic services through `asi_platform.h`. The Social Club
 diagnostic calls the borrowed swapchain through the SEH leaf in `social_club_guard.c`.
@@ -118,9 +119,10 @@ records the plan, the evidence so far and the open questions.
 
 `[RDR2] SR=0` retains native evaluation; `SR=1` enables replacement. `SRBackend=1/3/4/5/7`
 selects DLSS/FSR3/FSR4/XeSS/Auto (the default, resolved by the orchestrator from the owning adapter), and `DLSSPreset` uses the shared preset IDs. These settings are
-polled once per second. Omit `SRQuality` to follow the game's active render ratio. Its override
-currently changes vendor mode only; changing the engine's render-resolution producer and
-replacing the native options rows are pending. Context changes wait for submitted GPU work
+polled once per second. `SRQuality` and the overlay's quality change the engine's render size while
+the game runs, without ScriptHook, through the engine's own graphics reconfiguration; the selected
+backend's own plan (for example XeSS's Balanced ratio rather than DLSS's) replaces the engine's
+dimension table. Replacing the native options rows is not planned. Context changes wait for submitted GPU work
 and refuse while their recordings are still unsubmitted. The process owns installed hooks
 and runtime contexts until exit. Recognition and GPU-fixture checks do not imply game acceptance.
 

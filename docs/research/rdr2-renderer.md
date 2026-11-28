@@ -1,5 +1,75 @@
 # Red Dead Redemption 2 renderer research
 
+## Live SR quality and backend plans without ScriptHook, 28 November 2026
+
+Question: the render size stayed 1485x928 because the input carrier is pinned to `SRQuality` at
+start and a live change was driven only from ScriptHook's game fiber, which the user does not
+have. How does the game itself apply a graphics change at run time, and which of our hooks can
+drive it? Method: targeted Capstone disassembly of the decrypted dump
+`dumps/rdr2-20261025-dx12/RDR2.exe.dump` (RVA equal to file offset, SizeOfImage 0x7397600, imports
+resolved in its sidecar) around the known sites, plus the user's run log for thread identity.
+The REA MCP server was disconnected in this session; a Ghidra import of the whole image was not
+run because the brief excludes multi-GB jobs. Static evidence only; no game run.
+
+Observed in the game's code:
+
+- The settings manager's per-frame tick `+2c8976c` (unique pattern, now site "settings tick")
+  enters `EnterCriticalSection(manager+3b8)` (helper `+25a1658`, import slot `0x6032208`) and
+  leaves through `+25a5694` (`LeaveCriticalSection`, `0x6032210`). Inside it dispatches on the
+  stage at `manager+2c8`: stage 8 calls the reconfiguration `+2c7e8f4` when `+2c7a3f0` reports
+  idle; 7 and 9 wait; 10 is the running state; 1 to 6 are load/save/apply steps.
+- `+2c7e8f4` sets stage 9, calls manager virtual `+20` and `+60` (the renderer reset request),
+  then `+2c69c68(5)`. It returns at once when the stage is already 9.
+- The game's own apply of pending settings `+2c66508` refuses stages in bitmask `0x177`
+  (0, 1, 2, 4, 5, 6, 8), compares active (`+8`) with pending (`+b8`), and sets stage 8 when
+  `+2c7cda8` says the change needs a graphics restart. Two menu handlers (`+23201c`,
+  `+23b830`) call it with the global manager and without taking the lock.
+- The game's frame function `+160eec` calls the SIMULATION_START marker (`+16544c`, marker 0),
+  then the Reflex sleep `+2687fb4` (our latency-sleep hook), then its updates. The run log
+  records marker 0 on the game's update thread (42452), not the present thread (15668) or the
+  device thread (38420).
+- Re-verified for the previous fix: `rdr2_Present_D3D12` (`+26df760`) calls `marker(4)` at
+  `+26df937`, `IDXGISwapChain::Present` (vtable `+40`) at `+26df94c`, then `marker(5)` and
+  `marker(3)`.
+
+What ScriptHook supplied: only a periodic caller on a game thread. Its fiber called the same
+pin-pending and `+2c7e8f4` sequence the adapter still uses, without the lock. Which thread the
+manager tick and the menu run on is not established; the adapter does not need it. It takes the
+manager's own lock with `TryEnterCriticalSection` (never waiting, so a tick blocked on the
+renderer cannot deadlock our caller), skips a section the engine has not initialized (zero
+DebugInfo, which the tick also checks), and acts only outside the stages the game's apply
+refuses and stage 9.
+
+Implementation: the game plugin's latency-sleep hook calls the ASI's `rsf_rdr2_asi_frame`
+export once per game frame. The ASI owns the engine-settings hooks but shares the archive with
+separate statics, so the call crosses modules by export, as `rsf_rdr2_asi_sites` does. Every
+250 ms it reads the Runtime's saved settings (`rsf_render_settings_get`). On a quality change it
+pins the pending owner and requests the reconfiguration under the lock. The ScriptHook fiber no
+longer polls quality; it keeps only the input guard.
+
+Backend plans: before each SR evaluation the plugin reads the core's `render_config`. When the core
+has no plan for the output (first frame, or after a backend or quality change), it sends a
+RECONFIGURE pass (backoff 1 s up to 8 s) and publishes the result through
+`rsf_rdr2_asi_render_plan`. A plan published unchanged for 500 ms is accepted when the
+reconfiguration is requested. From then on the DLSS optimal-table hook (`+26f5270`) writes the
+plan into every optimal/minimum/maximum pair, which allocation and NGX feature creation read,
+as Native's 1:1 already did. The FSR2 dimension hook (`+26ecc3c`) does the same. A withdrawn plan
+(SR off) returns the engine to its table; a quality change drops the plan until the core plans
+the new quality. The settle window keeps a plan read in the frame before the core noticed a
+settings change from resizing the game. A plan-only RECONFIGURE pass no longer changes the
+host's on-change "SR host dispatch" line.
+
+Assumed, to check in a game run: that the engine's reset re-reads the optimal table (shown for
+Native, inferred for other extents), and that NGX accepts a non-table extent such as XeSS's in
+its Balanced mode. With XeSS Balanced selected a run must show `Native renderer render plan
+backend=5 quality=2 WxH -> 2560x1600` (about 1506x941 at XeSS's 1.7 ratio; the exact extent is
+XeSS's), then `RDR2 quality request=2 plan=WxH: ... native graphics
+reconfiguration requested`, then `RDR2 renderer dimensions refreshed: ... input=WxH` and
+`Native renderer SR context backend=5 quality=2 input=WxH`. An overlay quality change must
+log a `quality request` with `plan=engine table` within about a second. Without the settings tick
+site the log names that refusal once (`RDR2 SR quality and backend plans cannot change while the
+game runs: ...`).
+
 ## Overlay present, neither SR nor FG active, 28 November 2026
 
 Question: the user's run showed the RSF overlay but no visible SR or FG. Evidence is the last
@@ -30,8 +100,8 @@ RAGE Balanced mode 1, for RSF quality 2), and 1485x928 is Balanced at 2560x1600.
 changes need ScriptHook's game fiber (`script_input.rs`), which was absent; the adapter said only
 that the input guard was unavailable. The same Balanced input upscaled by another vendor looks
 close to the game's own DLSS, which matches the report. Correction: that log line now states that
-quality changes apply at the next start and the quality in use. Applying quality live without
-ScriptHook needs a verified game-thread caller for the engine's reconfiguration; not attempted.
+quality changes apply at the next start and the quality in use. Superseded the same day: quality
+and backend plans now apply live without ScriptHook (section above).
 
 **No window pass ever reached FG (confirmed from log; the marker order is inferred).** Every
 `Native renderer FG` row has source 0 and view 0, so the presented buffer's window slot was

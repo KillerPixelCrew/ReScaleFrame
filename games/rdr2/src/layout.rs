@@ -175,6 +175,10 @@ pub(crate) mod asi {
         pub(crate) const PENDING_SCRATCH: usize = 0xb8;
         pub(crate) const GRAPHICS_ID: u32 = 0x8c46_3422;
         pub(crate) const STAGE: usize = 0x2c8;
+        /// The CRITICAL_SECTION the manager's own per-frame tick holds around its stage machine
+        /// (fixed by the "settings tick" pattern). Its first field, DebugInfo, is zero until the
+        /// section is initialized (the tick then skips locking); RSF then leaves the manager alone.
+        pub(crate) const LOCK: usize = 0x3b8;
         /// Active capability list of DLSS modes and its count.
         pub(crate) const DLSS_CHOICES: usize = 0x410;
         pub(crate) const DLSS_CHOICE_COUNT: usize = 0x42c;

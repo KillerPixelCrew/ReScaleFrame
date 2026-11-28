@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: MIT
-//! Optional ScriptHook input guard and engine settings poll on the registered game fiber.
-use crate::OK;
-use crate::engine_settings::quality_tick;
+//! Optional ScriptHook input guard on the registered game fiber. SR quality does not depend on it:
+//! the game plugin's frame hook drives the engine settings owner.
 use crate::runtime_worker::{append_path, log};
-use crate::sys::{RSF_RENDER_FRONTEND_ABI_VERSION, rsf_render_settings};
 use rsf_game_sys::win32::typed_export;
 use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::HMODULE;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryW};
-use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F7};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
@@ -20,7 +17,6 @@ const LEFT_STICK: u64 = 0x43cd_a5b0;
 const RIGHT_STICK: u64 = 0x7da4_8d2a;
 
 type Register = unsafe extern "C" fn(HMODULE, extern "C" fn());
-type GetSettings = unsafe extern "C" fn(*mut rsf_render_settings) -> i32;
 
 #[derive(Clone, Copy)]
 pub(crate) struct ScriptHook {
@@ -35,7 +31,6 @@ struct Input {
     script_hook: ScriptHook,
     visible: unsafe extern "C" fn() -> u32,
     toggle: unsafe extern "C" fn(),
-    settings_get: Option<GetSettings>,
 }
 
 static INPUT: OnceLock<Input> = OnceLock::new();
@@ -93,20 +88,7 @@ extern "C" fn script() {
     let Some(input) = INPUT.get() else { return };
     let mut previous_key = false;
     let mut previous_chord = false;
-    let mut settings_tick = 0;
     loop {
-        let now = unsafe { GetTickCount64() };
-        if let Some(settings_get) = input.settings_get
-            && now >= settings_tick
-        {
-            settings_tick = now.wrapping_add(250);
-            let mut preferences: rsf_render_settings = unsafe { std::mem::zeroed() };
-            preferences.struct_size = size_of::<rsf_render_settings>() as u32;
-            preferences.abi_version = RSF_RENDER_FRONTEND_ABI_VERSION;
-            if unsafe { settings_get(&mut preferences) } == OK {
-                unsafe { quality_tick(preferences.sr_quality) };
-            }
-        }
         if foreground_owned() {
             let key = unsafe { GetAsyncKeyState(i32::from(VK_F7)) } < 0;
             let chord = input.invoke(CONTROL_PRESSED, &[0, LEFT_STICK]) != 0
@@ -134,7 +116,6 @@ fn bindings(library: HMODULE, runtime: HMODULE) -> Option<Input> {
             script_hook: ScriptHook::resolve(library)?,
             visible: typed_export(runtime, c"rsf_render_overlay_visible")?,
             toggle: typed_export(runtime, c"rsf_render_overlay_toggle")?,
-            settings_get: typed_export(runtime, c"rsf_render_settings_get"),
         })
     }
 }
