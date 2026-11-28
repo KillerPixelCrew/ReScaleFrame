@@ -8,6 +8,7 @@ struct State {
     closes: u32,
     reset_seen: u32,
     announcements: u32,
+    reported_reset: Option<bool>,
     fail_open: bool,
     empty_open: bool,
     fail_plan: bool,
@@ -20,8 +21,12 @@ fn state<T>(action: impl FnOnce(&mut State) -> T) -> T {
 }
 
 unsafe extern "C" fn log(_: *mut c_void, message: *const c_char) {
-    if unsafe { CStr::from_ptr(message) } == c"fixture" {
+    let message = unsafe { CStr::from_ptr(message) };
+    if message == c"fixture" {
         state(|s| s.announcements += 1);
+    } else if message.to_bytes().starts_with(b"SR provider history ") {
+        let reset = message.to_string_lossy().contains(" reset=1 ");
+        state(|s| s.reported_reset = Some(reset));
     }
 }
 unsafe extern "C" fn probe(_: *const rsf_backend_probe_desc, _: *mut rsf_backend_caps) -> i32 {
@@ -234,10 +239,18 @@ extern "C" fn rsf_sr_session_fixture() -> i32 {
     check(run(frame!()) == INVALID_ARGUMENT, "out-of-range sharpening");
     frame.sharpness = 0.0;
     check(run(frame!()) == 0 && reset(), "first frame reset");
+    check(
+        state(|s| s.reported_reset) == Some(true),
+        "reported first reset",
+    );
     record.frame_id += 1;
     check(
         run(frame!()) == 0 && !reset(),
         "contiguous frame keeps history",
+    );
+    check(
+        state(|s| s.reported_reset) == Some(false),
+        "reported continued history",
     );
     record.output_width = 127;
     check(
@@ -291,4 +304,9 @@ extern "C" fn rsf_sr_session_fixture() -> i32 {
         "wrong ABI",
     );
     i32::from(!passed)
+}
+
+#[test]
+fn provider_history_and_switches() {
+    assert_eq!(rsf_sr_session_fixture(), 0);
 }

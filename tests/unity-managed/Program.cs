@@ -94,8 +94,20 @@ internal static class Program
             var flipped = UrpAdapter.SourceRect(0.75f, 0.5f, true);
             if (flipped.x != 0.75f || flipped.y != -0.5f || flipped.w != 0.5f)
                 throw new InvalidOperationException("The flipped active rectangle must end at its own last row.");
+            var camera = new CameraFrame { RenderWidth = 853, RenderHeight = 533, Jitter = new UnityEngine.Vector2(0.25f, -0.375f) };
+            foreach (bool sourceUp in new[] { false, true })
+            foreach (bool outputUp in new[] { false, true }) {
+                var rect = UrpAdapter.SceneSampleRect(camera, 854, 534, sourceUp, outputUp);
+                const float u = 0.7f, v = 0.3f;
+                float srcX = (u * rect.x + rect.z) * 854;
+                float srcY = ((outputUp ? 1 - v : v) * rect.y + rect.w) * 534;
+                float displayY = sourceUp ? 533 - srcY : srcY;
+                if (Math.Abs(srcX - (u * 853 + 0.25f)) > 0.0001f ||
+                    Math.Abs(displayY - (v * 533 - 0.375f)) > 0.0001f)
+                    throw new InvalidOperationException("DoF depth samples must follow colour's active rectangle and raster jitter.");
+            }
             var methods = UrpAdapter.Contracts();
-            if (methods.Length != 13) throw new InvalidOperationException("Incomplete URP contract.");
+            if (methods.Length != 14) throw new InvalidOperationException("Incomplete URP contract.");
             foreach (var method in methods) Console.WriteLine("Matched " + method.DeclaringType.FullName + "." + method.Name);
             ImportedBackbufferSnapshot();
             // Invalid graph targets cannot queue a native capture callback. Imported targets
@@ -129,6 +141,12 @@ internal static class Program
             // Exercise the deployed fat Harmony assembly in Mono, not the CoreCLR reference facade.
             const string owner = "org.killerpixelcrew.rescaleframe.contract-test";
             var harmony = new Harmony(owner);
+            var dof = Array.Find(methods, method => method.Name == "RenderDoF") ??
+                throw new MissingMethodException("URP RenderDoF");
+            harmony.Patch(dof, prefix: new HarmonyMethod(typeof(UrpAdapter), "PrepareDofDepth"),
+                finalizer: new HarmonyMethod(typeof(UrpAdapter), "RestoreDofDepth"));
+            if (!Harmony.GetPatchInfo(dof).Owners.Contains(owner))
+                throw new InvalidOperationException("DoF recorder patch did not bind.");
             harmony.Patch(typeof(Program).GetMethod(nameof(Original), System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static),
                 postfix: new HarmonyMethod(typeof(Program), nameof(Result)));
             if (Original(3) != 8) throw new InvalidOperationException("Harmony patch did not execute.");

@@ -21,6 +21,7 @@ namespace ReScaleFrame.Unity
             internal int Frame = -1;
             internal uint Generation;
             internal int ReconstructedFrame = -1;
+            internal CameraFrame SceneCamera;
         }
         private sealed class PassData
         {
@@ -32,12 +33,13 @@ namespace ReScaleFrame.Unity
         {
             UpdateResolution, InitializeStackedCamera, InitializeAdditionalCamera, JitterMatrix, RenderStp,
             PostProcessing, CreateCameraData, AfterRendering, AdaptivePerformance, ScreenSpaceUi,
-            RecordRenderGraph, RenderPassInputs, CharacterMotion, Count
+            RecordRenderGraph, RenderPassInputs, CharacterMotion, DepthOfField, Count
         }
         private static readonly Dictionary<int, ViewState> views = new Dictionary<int, ViewState>();
         private static FieldInfo filter, scaling, antialiasing;
         private static AccessTools.FieldRef<UniversalCameraData, Matrix4x4> rawProjection;
         private static MethodInfo updateResolution;
+        private static Action<UniversalResourceData, TextureHandle> setDepth;
         private static Func<ScriptableRenderer, object> frameDataGetter;
         private static Func<UniversalCameraData, bool> hdrOutputGetter;
         private static int overlayFrame = -1;
@@ -54,6 +56,7 @@ namespace ReScaleFrame.Unity
         private static uint failures;
         private static uint jitterReports;
         private static uint lastOriginGeneration = uint.MaxValue;
+        private static uint lastDofGeneration = uint.MaxValue;
         [ThreadStatic] private static bool inputScope;
 
         internal static void Install()
@@ -72,6 +75,7 @@ namespace ReScaleFrame.Unity
             Patch(methods[(int)Site.RecordRenderGraph], prefix: nameof(InputScope), finalizer: nameof(RestoreInputScope));
             Patch(methods[(int)Site.RenderPassInputs], prefix: nameof(RequireMotion));
             Bootstrap.Harmony.Patch(methods[(int)Site.CharacterMotion], postfix: new HarmonyMethod(typeof(CharacterMotion), nameof(CharacterMotion.Record)));
+            Patch(methods[(int)Site.DepthOfField], prefix: nameof(PrepareDofDepth), finalizer: nameof(RestoreDofDepth));
         }
 
         // Pure metadata preflight. Resolve the complete contract before installing any patch.
@@ -113,6 +117,10 @@ namespace ReScaleFrame.Unity
                 typeof(List<ScriptableRenderPass>), pipeline.Assembly.GetType("UnityEngine.Rendering.Universal.MotionVectorRenderPass", true));
             methods[(int)Site.CharacterMotion] = RequireMethod(pipeline.Assembly.GetType("UnityEngine.Rendering.Universal.MotionVectorRenderPass", true),
                 "Render", typeof(RenderGraph), typeof(ContextContainer), typeof(TextureHandle), typeof(TextureHandle), typeof(TextureHandle));
+            methods[(int)Site.DepthOfField] = RequireMethod(recorder, "RenderDoF", typeof(RenderGraph), typeof(UniversalResourceData), camera,
+                typeof(TextureHandle).MakeByRefType(), typeof(TextureHandle).MakeByRefType());
+            setDepth = (Action<UniversalResourceData, TextureHandle>)Delegate.CreateDelegate(typeof(Action<UniversalResourceData, TextureHandle>),
+                RequireMethod(typeof(UniversalResourceData), "set_cameraDepthTexture", typeof(TextureHandle)));
             return methods;
         }
 
@@ -354,6 +362,7 @@ namespace ReScaleFrame.Unity
                 if (!native) packet.Flags |= PacketFlags.NoInputs;
                 UpdateResolution(__instance, renderGraph, cameraData, new Vector2Int(descriptor.width, descriptor.height));
                 Record(renderGraph, packet, source, resourceData.cameraDepthTexture, resourceData.motionVectorColor, output);
+                State(cameraData.camera).SceneCamera = packet.Camera;
                 destination = output;
                 return false;
             }
@@ -414,6 +423,91 @@ namespace ReScaleFrame.Unity
         {
             return new Vector4(widthRatio, flip ? -heightRatio : heightRatio, 0, flip ? heightRatio : 0);
         }
+
+        private sealed class DofDepthPass
+        {
+            internal TextureHandle Source, Destination, ActiveDepth;
+            internal CameraFrame Camera;
+            internal uint Generation;
+        }
+
+        // Both URP CoC shaders load depth at int2(uv * _SourceSize.xy). The source that
+        // sets _SourceSize is now reconstructed colour. Give only this recorder a depth
+        // texture in the same unjittered pixel grid, then restore the engine handle.
+        private static void PrepareDofDepth(RenderGraph renderGraph, UniversalResourceData resourceData,
+            UniversalCameraData cameraData, ref TextureHandle source, out TextureHandle? __state)
+        {
+            __state = null;
+            using (var producer = Bootstrap.EnterProducer()) {
+                if (!producer.Valid || !Eligible(cameraData.camera) || !source.IsValid()) return;
+                var view = State(cameraData.camera);
+                var original = resourceData.cameraDepthTexture;
+                if (view.ReconstructedFrame != Time.frameCount || !original.IsValid()) return;
+                var descriptor = source.GetDescriptor(renderGraph);
+                if (descriptor.width != view.SceneCamera.OutputWidth || descriptor.height != view.SceneCamera.OutputHeight) return;
+                descriptor.name = "ReScaleFrame depth for depth of field";
+                descriptor.format = GraphicsFormat.R32_SFloat;
+                descriptor.filterMode = FilterMode.Point;
+                descriptor.enableRandomWrite = false;
+                descriptor.clearBuffer = false;
+                var aligned = renderGraph.CreateTexture(in descriptor);
+                var depthInfo = renderGraph.GetRenderTargetInfo(original);
+                using (var builder = renderGraph.AddUnsafePass<DofDepthPass>("ReScaleFrame depth for depth of field", out var pass)) {
+                    pass.Source = original; pass.Destination = aligned; pass.Camera = view.SceneCamera; pass.Generation = view.Generation;
+                    builder.UseTexture(original, AccessFlags.Read); builder.UseTexture(aligned, AccessFlags.Write);
+                    if (depthInfo.width > view.SceneCamera.RenderWidth || depthInfo.height > view.SceneCamera.RenderHeight) {
+                        // The point sampler must clamp at the active edge even when jitter steps onto padding.
+                        descriptor.width = (int)view.SceneCamera.RenderWidth; descriptor.height = (int)view.SceneCamera.RenderHeight;
+                        descriptor.name = "ReScaleFrame active DoF depth";
+                        pass.ActiveDepth = builder.CreateTransientTexture(in descriptor);
+                    }
+                    builder.SetRenderFunc<DofDepthPass>(DrawDofDepth);
+                }
+                __state = original;
+                setDepth(resourceData, aligned);
+            }
+        }
+
+        private static Exception RestoreDofDepth(UniversalResourceData resourceData, TextureHandle? __state, Exception __exception)
+        {
+            if (__state.HasValue) setDepth(resourceData, __state.Value);
+            return __exception;
+        }
+
+        internal static Vector4 SceneSampleRect(CameraFrame camera, int width, int height, bool sourceBottomUp, bool outputBottomUp)
+        {
+            var rect = SourceRect((float)camera.RenderWidth / width, (float)camera.RenderHeight / height, sourceBottomUp != outputBottomUp);
+            rect.z = camera.Jitter.x / width;
+            rect.w += (sourceBottomUp ? -camera.Jitter.y : camera.Jitter.y) / height;
+            return rect;
+        }
+
+        private static void DrawDofDepth(DofDepthPass pass, UnsafeGraphContext context)
+        {
+            RTHandle source = pass.Source, destination = pass.Destination;
+            var camera = pass.Camera;
+            int allocationWidth = source.rt.width, allocationHeight = source.rt.height;
+            if (pass.ActiveDepth.IsValid()) {
+                RTHandle active = pass.ActiveDepth;
+                Blit(context, source, active, camera.RenderWidth, camera.RenderHeight,
+                    SourceRect((float)camera.RenderWidth / allocationWidth, (float)camera.RenderHeight / allocationHeight, false), false);
+                source = active;
+            }
+            var rect = SceneSampleRect(camera, source.rt.width, source.rt.height,
+                context.GetTextureUVOrigin(in pass.Source) == TextureUVOrigin.BottomLeft,
+                context.GetTextureUVOrigin(in pass.Destination) == TextureUVOrigin.BottomLeft);
+            // Point sampling preserves the original device depth at foreground discontinuities.
+            Blit(context, source, destination, camera.OutputWidth, camera.OutputHeight, rect, false);
+            if (lastDofGeneration != pass.Generation) {
+                using (var producer = Bootstrap.EnterProducer()) {
+                    if (!producer.Valid) return;
+                    lastDofGeneration = pass.Generation;
+                    Native.Log("URP DoF depth " + camera.RenderWidth + "x" + camera.RenderHeight +
+                        " -> " + destination.rt.width + "x" + destination.rt.height +
+                        " source allocation=" + allocationWidth + "x" + allocationHeight + " generation=" + pass.Generation);
+                }
+            }
+        }
         private static void ExecuteOverlay(PassData data, UnsafeGraphContext context)
         {
             using (var scope = Bootstrap.EnterProducer()) {
@@ -454,8 +548,7 @@ namespace ReScaleFrame.Unity
                 flipOutput = context.GetTextureUVOrigin(in pass.Output) == TextureUVOrigin.BottomLeft;
                 vendorOutput = flipOutput ? (RTHandle)pass.DisplayOutput : graphOutput;
                 // The event can decline after enqueue. Seed its actual destination before it runs.
-                var sourceRect = SourceRect((float)packet.Camera.RenderWidth / color.rt.width,
-                    (float)packet.Camera.RenderHeight / color.rt.height, colorBottomUp);
+                var sourceRect = SceneSampleRect(packet.Camera, color.rt.width, color.rt.height, colorBottomUp, false);
                 Blit(context, color, vendorOutput, packet.Camera.OutputWidth, packet.Camera.OutputHeight, sourceRect, true);
                 packet.Output = vendorOutput.rt.GetNativeTexturePtr();
             }
@@ -481,6 +574,7 @@ namespace ReScaleFrame.Unity
         {
             CharacterMotion.Clear();
             lastOriginGeneration = uint.MaxValue;
+            lastDofGeneration = uint.MaxValue;
             views.Clear(); failures = jitterReports = 0; overlayFrame = hudlessFrame = -1;
             Native.ResetConfiguration();
         }

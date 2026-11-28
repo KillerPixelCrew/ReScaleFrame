@@ -3,6 +3,7 @@
     "steam_build": 26443382,
     "character_asset_sha256": "8d4bbfc29a8ed3d418acef747da0792a72a2c7cb79b41a64c43982f81db53c49",
     "finding": "The rebuilt private character pass is installed. URP guides and the final D3D12 backbuffer have different row origins.",
+    "post_effect": "Installed Gaussian and Bokeh circle-of-confusion shaders address reduced jittered depth using reconstructed colour dimensions. Each sampled the expected depth in a headless GPU fixture with an aligned output-sized depth texture.",
     "validation": "Installed assembly and shader inspection, headless D3D12 shader readback. Corrected player image and per-character pixels pending.",
     "research": "../../docs/research/drag-n-wash-temporal-20261128.md"
   },

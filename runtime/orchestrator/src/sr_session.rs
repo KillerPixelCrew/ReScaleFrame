@@ -4,7 +4,7 @@ use rsf_game_sys::backend_result::{
     ABI_MISMATCH, INIT_FAILED, INVALID_ARGUMENT, NOT_READY, STALE_RESOURCES, WRONG_API,
 };
 
-#[cfg(feature = "test-fixtures")]
+#[cfg(any(test, feature = "test-fixtures"))]
 mod fixture;
 use rsf_game_sys::{
     RSF_FRAME_FLAG_NO_SR, RSF_FRAME_FLAG_RESET, RSF_GAME_CAMERA_ABI_VERSION,
@@ -48,6 +48,7 @@ pub(super) struct Session {
     active: Option<Context>,
     status: rsf_sr_session_status,
     reset: bool,
+    last_dispatched_reset: Option<bool>,
     last: FrameIdentity,
 }
 
@@ -213,6 +214,7 @@ unsafe fn create(
         active: None,
         status,
         reset: true,
+        last_dispatched_reset: None,
         last: FrameIdentity::default(),
     });
     if handle.is_null() {
@@ -396,9 +398,26 @@ impl Session {
             }
             (active.evaluate)(active.handle.as_ptr(), command, copy)
         };
+        let submitted_reset = unsafe { (*copy).reset != 0 };
+        if !warm_up
+            && (self.last_dispatched_reset != Some(submitted_reset)
+                || self
+                    .status
+                    .frames_evaluated
+                    .wrapping_add(self.status.frames_refused)
+                    .is_multiple_of(600))
+        {
+            self.log(|| format!(
+                "SR provider history backend={} session={} view={} frame={} previous={} generation={} previousGeneration={} reset={} render={}x{} result={}",
+                self.status.effective, identity.session, identity.view, identity.frame, self.last.frame,
+                identity.generation, self.last.generation, u32::from(submitted_reset),
+                record.render_width, record.render_height, result
+            ));
+        }
         if warm_up {
             self.reset = true;
         } else {
+            self.last_dispatched_reset = Some(submitted_reset);
             self.last = identity;
         }
         result
