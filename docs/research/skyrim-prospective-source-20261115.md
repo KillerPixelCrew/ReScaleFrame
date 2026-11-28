@@ -368,3 +368,35 @@ Frames without a prospective record retain the explicitly labelled substitute
 path described there. Neither path establishes measured FG admission for
 excluded frames. These source corrections await the coordinator's current gate
 and any separately authorized bounded runtime validation.
+
+## Correction 2026-11-28: the predecessor join hung the game at the first world frame
+
+Question: why Skyrim SE stops responding with a black screen when a save loads, audio still
+playing. Two retained runs (`loader.log` sessions starting at ticks
+1579468 and 251904265) end the same way: the first `D3D11 CPU fact ... stage=2`
+(SIMULATION_BEGIN, never seen in the menu or the loading screen) for source 616, the presentation
+owner moving back to the main thread at that frame's renderer end, then nothing. No
+`stage=7` (SOURCE_RESERVE) line follows, although the host always logs the first four facts of
+each stage after the dispatch returns; the 15 Nov run that loaded logged `stage=7 source=2`
+before `stage=4 source=1`, so in the world the scheduled poll for P reserves before S's FRAME_END.
+
+Cause, from code: `pace_frame` (native_fg_cpu.rs) joined a reserved source's predecessor Present
+inside the synchronous RESERVE callback with no deadline. The predecessor outcome is recorded
+only for a Present that `window_match` attributes to an adapter WINDOW scope
+(`rsf_native_fg_present`); Skyrim opens one only after an admitted producer frame, which needs two
+frames of camera history, so S=616 presented without an outcome and stayed PENDING. The callback
+runs on the job worker inside the Main render end group (the adapter reserves only for the named
+poll of the job its manager is running), and Main's join waits on that job. Rechecked in the
+installed SkyrimSE.exe (14 Nov file, same RVAs as above) with a pefile/capstone signature scan of
+the adapter's own patterns: the main tick submits at `0x658b0f` and joins at `0x65932f`, and the
+join `0x60eb80` calls `WaitForSingleObjectEx(manager+0x60, INFINITE, FALSE)` while
+`manager+0x6c == 1`. So the main thread blocked forever behind a wait that could only end when
+Main presented again. The header already says the predecessor is "a dependency fact for the runtime,
+not a request to wait". The 16 Nov build bounded this join at 20 ms; 2755276c removed the bound
+("a slow predecessor is not an invalid frame") and the Rust port kept it unbounded.
+
+Change: the join ends after 100 ms, refuses that source's pacing (refusal 8), logs once
+("Reserved source ... gave up"), and the next 120 reservations do not wait, as
+`join_previous_present` already does. 100 ms keeps real predecessors of games running above
+10 fps joined. The D3D11 host also logs when the first scene admission begins and completes.
+Unit tests cover the bounded join and the log lines; no game run has validated the change.

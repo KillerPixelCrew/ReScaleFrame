@@ -88,6 +88,17 @@ thread_local! {
     static INSTALLS: Cell<i32> = const { Cell::new(1) };
     // Presents that reached the shared overlay on this thread.
     static OVERLAY_DRAWS: Cell<u32> = const { Cell::new(0) };
+    // Scene admission lines logged on this thread: begins, completes with SR running.
+    static ADMISSIONS: Cell<[u32; 2]> = const { Cell::new([0; 2]) };
+}
+
+unsafe extern "C" fn host_lines(_: Raw, text: *const c_char) {
+    let text = unsafe { CStr::from_ptr(text) }.to_string_lossy();
+    let [mut begins, mut completes] = ADMISSIONS.get();
+    begins += u32::from(text.starts_with("D3D11 host scene admission begins on thread"));
+    completes +=
+        u32::from(text.starts_with("D3D11 host scene admission complete: SR running=true"));
+    ADMISSIONS.set([begins, completes]);
 }
 
 fn owned(cell: &'static std::thread::LocalKey<Cell<Raw>>) -> Raw {
@@ -515,6 +526,7 @@ impl Fixture {
             struct_size: size_of::<rsf_game_host_services>() as u32,
             abi_version: RSF_GAME_ABI_VERSION,
             session_id: 91,
+            log: Some(host_lines),
             ..unsafe { std::mem::zeroed() }
         };
         assert!(validate_setup(&setup, &upstream));
@@ -645,6 +657,23 @@ fn a_pending_backend_plans_the_active_one_until_the_pipeline_commits() {
     PIPELINE.set((4, 5, -7, [24, 24]));
     fixture.evaluate();
     assert_eq!(plan(&fixture).0, 0);
+}
+
+// Skyrim's 28 Nov run ended after an owner transfer with nothing to say whether a scene was ever
+// admitted. The first admitted scene logs when it begins and what the SR start returned, once.
+#[test]
+fn scene_admission_logs_its_begin_and_completion_once() {
+    let fixture = Fixture::new();
+    ADMISSIONS.set([0; 2]);
+    assert_eq!(fixture.host.bind_presentation(raw(&fixture.chain)), OK);
+    assert_eq!(
+        ADMISSIONS.get(),
+        [0; 2],
+        "binding presentation admits no scene"
+    );
+    assert_eq!(fixture.evaluate(), OK);
+    assert_eq!(fixture.evaluate(), OK);
+    assert_eq!(ADMISSIONS.get(), [1, 1]);
 }
 
 #[test]

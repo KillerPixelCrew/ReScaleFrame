@@ -1173,6 +1173,14 @@ impl Host {
         {
             return INVALID;
         }
+        // The first admitted scene pins the presentation owner and starts the SR SDK on it.
+        let admitting = !g.scene_bound;
+        if admitting {
+            self.log(&format!(
+                "D3D11 host scene admission begins on thread {} at native frame {}; SR preparation follows.",
+                g.execution_thread, pass.native_frame
+            ));
+        }
         g.scene_bound = true;
         let settings = self.shared().desired;
         let generation = self.requested_generation.load(Ordering::SeqCst);
@@ -1192,6 +1200,12 @@ impl Host {
         } else {
             self.prepare_pipeline(g, pass, &settings)
         };
+        if admitting {
+            self.log(&format!(
+                "D3D11 host scene admission complete: SR running={} backend={} ready={} result={}.",
+                g.running, g.backend, pipeline_ready, g.last_result
+            ));
+        }
         let configure_only = reconfigure;
         // Planning returns no output. An unchanged successful plan also has no new
         // evaluation result to publish, including when the last evaluation failed.

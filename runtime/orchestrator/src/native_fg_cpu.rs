@@ -692,6 +692,79 @@ pub(crate) fn pacing_status(status: &mut Status) {
     }
 }
 
+// A reserved source's join on its predecessor's Present runs inside the engine's synchronous
+// RESERVE callback, on its polling thread. The engine may wait on that poll before it presents
+// the predecessor, and a predecessor Present outside an adapter WINDOW scope is never attributed,
+// so its outcome can stay pending for good: Skyrim's main thread joined the poll job while the job
+// waited here, and the game stopped responding. The join is bounded; a predecessor slower than
+// this is not paced against. One that expired pauses the joins, as `join_previous_present` does.
+const PREDECESSOR_JOIN_MS: u64 = 100;
+const PREDECESSOR_JOIN_PAUSE: u32 = 120;
+// The refusal of a predecessor Present still pending when the join ended.
+const PREDECESSOR_EXPIRED: u32 = 8;
+static PREDECESSOR_SKIP: AtomicU32 = AtomicU32::new(0);
+
+fn predecessor_joins_paused() -> bool {
+    let mut skip = PREDECESSOR_SKIP.load(Ordering::Relaxed);
+    while skip != 0 {
+        match PREDECESSOR_SKIP.compare_exchange_weak(
+            skip,
+            skip - 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(current) => skip = current,
+        }
+    }
+    false
+}
+
+fn predecessor_join_expired(source: Source, current: Option<&Reservation>) {
+    static REPORTED: AtomicBool = AtomicBool::new(false);
+    PREDECESSOR_SKIP.store(PREDECESSOR_JOIN_PAUSE, Ordering::Relaxed);
+    if REPORTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    crate::native_fg::sink(false).say(&format!(
+        "Reserved source {} waited {PREDECESSOR_JOIN_MS} ms for predecessor {}'s Present and gave up; its pacing is refused and the next {PREDECESSOR_JOIN_PAUSE} reservations do not wait.",
+        source.id,
+        current.map_or(0, |r| r.predecessor_source_id),
+    ));
+}
+
+/// The refusal of a reserved source's predecessor join, 0 when it may pace, and the last
+/// reservation read: 1 gone, 2 no longer open, 4 the predecessor's Present failed or was
+/// withdrawn, 8 still pending after `limit_ms`.
+fn join_predecessor(
+    mut read: impl FnMut() -> Option<Reservation>,
+    mut wait: impl FnMut(),
+    mut now_ms: impl FnMut() -> u64,
+    limit_ms: u64,
+) -> (u32, Option<Reservation>) {
+    let deadline = now_ms().saturating_add(limit_ms);
+    loop {
+        let current = read();
+        let refusal = match current {
+            None => 1,
+            Some(r) if r.state != RSF_NATIVE_CPU_RESERVATION_OPEN => 2,
+            Some(r)
+                if r.predecessor_present == RSF_NATIVE_CPU_DEPENDENCY_NONE
+                    || r.predecessor_present == RSF_NATIVE_CPU_DEPENDENCY_PRESENTED as i32 =>
+            {
+                0
+            }
+            Some(r) if r.predecessor_present != RSF_NATIVE_CPU_DEPENDENCY_PENDING as i32 => 4,
+            _ if now_ms() >= deadline => PREDECESSOR_EXPIRED,
+            _ => {
+                wait();
+                continue;
+            }
+        };
+        return (refusal, current);
+    }
+}
+
 fn pace_frame(source: Source, prospective: Option<Reservation>) {
     let Some(claimed) = lock(&LEDGER).claim_pace(source) else {
         return;
@@ -699,30 +772,27 @@ fn pace_frame(source: Source, prospective: Option<Reservation>) {
     let threaded = THREADED.load(Ordering::Relaxed);
     let joined = if prospective.is_some() {
         let joining = now_qpc();
-        let (refusal, current) = loop {
-            let current = source.reservation();
-            match current {
-                None => break (1, None),
-                Some(r) if r.state != RSF_NATIVE_CPU_RESERVATION_OPEN => break (2, current),
-                Some(r)
-                    if r.predecessor_present == RSF_NATIVE_CPU_DEPENDENCY_NONE
-                        || r.predecessor_present == RSF_NATIVE_CPU_DEPENDENCY_PRESENTED as i32 =>
-                {
-                    break (0, current);
-                }
-                Some(r) if r.predecessor_present != RSF_NATIVE_CPU_DEPENDENCY_PENDING as i32 => {
-                    break (4, current);
-                }
-                _ => {
-                    // Cancellation is recorded by the dispatcher independently
-                    // of this callback. The callback owns this token until it returns.
-                    if wait_completion(1, 0) == 0 {
-                        std::thread::sleep(std::time::Duration::from_millis(1));
-                    }
-                }
-            }
+        let limit = if predecessor_joins_paused() {
+            0
+        } else {
+            PREDECESSOR_JOIN_MS
         };
+        let (refusal, current) = join_predecessor(
+            || source.reservation(),
+            // Cancellation is recorded by the dispatcher independently of this
+            // callback. The callback owns this token until it returns.
+            || {
+                if wait_completion(1, 0) == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            },
+            win32::tick_millis,
+            limit,
+        );
         let ticks = now_qpc().saturating_sub(joining);
+        if refusal == PREDECESSOR_EXPIRED && limit != 0 {
+            predecessor_join_expired(source, current.as_ref());
+        }
         if refusal != 0 {
             if let Some(frame) = lock(&LEDGER).exact(source) {
                 frame.failed = true;
@@ -1679,6 +1749,81 @@ fn latency_end_session(session: u64) {
     *lock(&REFLEX_CONFIGURATION) = None;
     COMPLETED.store(0, Ordering::Release);
     JOIN_SKIP.store(0, Ordering::Relaxed);
+    PREDECESSOR_SKIP.store(0, Ordering::Relaxed);
     DERIVED.store(0, Ordering::Relaxed);
     rsf_native_latency_release_claim(D3D_CLAIM);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reservation(state: u32, predecessor_present: i32) -> Reservation {
+        Reservation {
+            state,
+            predecessor_source_id: 616,
+            predecessor_present,
+            ..unsafe { zeroed() }
+        }
+    }
+
+    const PENDING: i32 = RSF_NATIVE_CPU_DEPENDENCY_PENDING as i32;
+
+    // Skyrim, 28 Nov: the polling job waited here for a predecessor Present that was never
+    // attributed while the main thread joined the job. The join ends at its limit instead.
+    #[test]
+    fn a_predecessor_that_never_presents_ends_the_join_at_its_limit() {
+        let clock = Cell::new(0u64);
+        let waits = Cell::new(0u64);
+        let open = reservation(RSF_NATIVE_CPU_RESERVATION_OPEN, PENDING);
+        let tick = || {
+            waits.set(waits.get() + 1);
+            clock.set(clock.get() + 1);
+        };
+        let (refusal, current) =
+            join_predecessor(|| Some(open), tick, || clock.get(), PREDECESSOR_JOIN_MS);
+        assert_eq!(refusal, PREDECESSOR_EXPIRED);
+        assert_eq!(current.map(|r| r.predecessor_source_id), Some(616));
+        assert_eq!(waits.get(), PREDECESSOR_JOIN_MS);
+        // A paused join refuses a pending predecessor without waiting.
+        waits.set(0);
+        let paused = join_predecessor(|| Some(open), tick, || clock.get(), 0);
+        assert_eq!((paused.0, waits.get()), (PREDECESSOR_EXPIRED, 0));
+    }
+
+    #[test]
+    fn a_predecessor_outcome_or_a_withdrawn_reservation_ends_the_join_early() {
+        let clock = Cell::new(0u64);
+        let reads = Cell::new(0u32);
+        // Presented after three reads: the source may pace.
+        let presenting = || {
+            reads.set(reads.get() + 1);
+            let outcome = if reads.get() > 3 {
+                RSF_NATIVE_CPU_DEPENDENCY_PRESENTED as i32
+            } else {
+                PENDING
+            };
+            Some(reservation(RSF_NATIVE_CPU_RESERVATION_OPEN, outcome))
+        };
+        let wait = || clock.set(clock.get() + 1);
+        assert_eq!(join_predecessor(presenting, wait, || clock.get(), 100).0, 0);
+        assert_eq!(clock.get(), 3);
+        let read = |state, outcome| move || Some(reservation(state, outcome));
+        let open = RSF_NATIVE_CPU_RESERVATION_OPEN;
+        let failed = RSF_NATIVE_CPU_DEPENDENCY_FAILED as i32;
+        let none = RSF_NATIVE_CPU_DEPENDENCY_NONE;
+        let aborted = RSF_NATIVE_CPU_RESERVATION_ABORTED;
+        for (reader, refusal) in [
+            (read(open, none), 0),
+            (read(open, failed), 4),
+            (read(aborted, PENDING), 2),
+        ] {
+            assert_eq!(
+                join_predecessor(reader, wait, || clock.get(), 100).0,
+                refusal
+            );
+        }
+        assert_eq!(join_predecessor(|| None, wait, || clock.get(), 100).0, 1);
+        assert_eq!(clock.get(), 3, "none of these waited");
+    }
 }
