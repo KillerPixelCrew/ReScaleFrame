@@ -163,6 +163,12 @@ pub(super) unsafe extern "C" fn hooked_temporal_sample_index(state: *mut c_void)
 
 static LAST_PHASES: AtomicU32 = AtomicU32::new(0);
 
+/// Whether a view selects the stock temporal preparation (mode 2, jittered) for this plan: only
+/// for a backend that resolves jitter. FSR1 keeps the view's own anti-aliasing mode, unjittered.
+fn temporal_preparation(config: &rsf_game_render_config) -> bool {
+    config.jitters()
+}
+
 pub(super) unsafe extern "C" fn hooked_visibility(
     renderer: *mut c_void,
     list: *mut c_void,
@@ -218,14 +224,26 @@ pub(super) unsafe extern "C" fn hooked_visibility(
                 }
                 return true;
             }
+            // FSR1 has no history (`rsf_game_render_config::jitters`): the view keeps the engine's
+            // own anti-aliasing mode and is never jittered, so the stock temporal preparation is
+            // not selected. The native graph then refuses the unjittered view and the engine's
+            // own scaling presents it.
+            if !temporal_preparation(&config) {
+                if LAST_PHASES.swap(1, Ordering::Relaxed) != 1 {
+                    owner.log_bounded(
+                        "native temporal sampling off: the selected backend takes no jitter; \
+                         the view keeps the engine's anti-aliasing",
+                        112,
+                    );
+                }
+                return true;
+            }
             views[selected] = view;
             selected += 1;
             let (mut temporal_state, mut family, mut frame) = (0u64, 0u64, 0u32);
-            // The plan's vendor phase count, within the engine's byte. One phase is a scaler that
-            // takes no jitter; the view keeps the engine's own sampling then.
+            // The plan's vendor phase count (more than one here), within the engine's byte.
             let phases = config.jitter_phases.min(255);
-            if phases > 1
-                && read(view, 0x1410, &mut temporal_state)
+            if read(view, 0x1410, &mut temporal_state)
                 && temporal_state != 0
                 && read(view, 0, &mut family)
                 && read(family, 0x68, &mut frame)
@@ -265,4 +283,22 @@ pub(super) unsafe extern "C" fn hooked_visibility(
         write_mode(view, 1);
     }
     TEMPORAL_SAMPLE_OWNERS.set(previous_samples);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::temporal_preparation;
+    use rsf_game_sys::{RSF_SR_DLSS, RSF_SR_SPATIAL, rsf_game_render_config};
+
+    #[test]
+    fn only_a_jitter_resolving_backend_selects_the_jittered_temporal_preparation() {
+        let plan = |backend| rsf_game_render_config::plan(true, backend, [1920, 1080], [1280, 720]);
+        assert!(temporal_preparation(&plan(RSF_SR_DLSS)));
+        assert!(
+            !temporal_preparation(&plan(RSF_SR_SPATIAL)),
+            "FSR1 keeps the view's own anti-aliasing, unjittered"
+        );
+        let native = rsf_game_render_config::plan(false, 0, [1920, 1080], [1920, 1080]);
+        assert!(!temporal_preparation(&native));
+    }
 }
