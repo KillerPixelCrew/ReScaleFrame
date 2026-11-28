@@ -620,8 +620,8 @@ fn verify() -> TestResult {
             clipped
                 .iter()
                 .step_by(4)
-                .all(|&value| half_to_f32(value) == 1.0),
-            "explicit clamp limits decoded HDR",
+                .all(|&value| (half_to_f32(value) - 10.0).abs() < 0.01),
+            "explicit clamp keeps scene-linear HDR above one",
         )?;
     }
     let adaptive = Options {

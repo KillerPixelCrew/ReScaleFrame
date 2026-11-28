@@ -485,6 +485,8 @@ unsafe extern "C" fn config(_: *mut c_void, config: *mut rsf_game_render_config)
         (*config).output_height = harness.configured_output.get();
         (*config).render_width = harness.configured_width.get();
         (*config).render_height = harness.configured_height.get();
+        // A temporal backend's plan: the view takes the jittered temporal preparation.
+        (*config).jitter_phases = 8;
     }
     1
 }
