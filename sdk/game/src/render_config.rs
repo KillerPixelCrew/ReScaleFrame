@@ -48,6 +48,13 @@ impl rsf_game_render_config {
         self.enabled != 0 && self.jitter_phases > 1
     }
 
+    /// Whether the integration must draw without camera jitter: an enabled plan whose backend
+    /// takes none (FSR1). An integration whose engine jitters by itself clears that jitter; with
+    /// no plan the engine keeps its own sampling.
+    pub const fn unjittered(&self) -> bool {
+        self.enabled != 0 && self.jitter_phases <= 1
+    }
+
     /// Returns the host's enabled render extent for the requested output size.
     pub fn checked_render_extent(&self, output: [u32; 2]) -> Option<[u32; 2]> {
         let render = [self.render_width, self.render_height];
@@ -82,5 +89,11 @@ mod tests {
         assert!(!spatial.jitters(), "FSR1 keeps the camera unjittered");
         assert!(!native.jitters(), "no plan, no jitter request");
         assert!(!rsf_game_render_config::request().jitters());
+        assert!(
+            spatial.unjittered(),
+            "an engine that jitters by itself clears it for FSR1"
+        );
+        assert!(!plan.unjittered() && !native.unjittered());
+        assert!(!rsf_game_render_config::request().unjittered());
     }
 }
