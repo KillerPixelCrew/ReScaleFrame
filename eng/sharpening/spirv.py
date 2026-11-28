@@ -2,14 +2,16 @@
 """Regenerate embedded SPIR-V from the same C string-literal HLSL D3D compiles."""
 from pathlib import Path
 import argparse
+import os
 import re
 import struct
 import subprocess
 import tempfile
 
 parser = argparse.ArgumentParser()
-parser.add_argument('--dxc', default=r'C:\VulkanSDK\1.4.357.0\Bin\dxc.exe')
-parser.add_argument('--validator', default=r'C:\VulkanSDK\1.4.357.0\Bin\spirv-val.exe')
+sdk = Path(os.environ.get('VULKAN_SDK', r'C:\VulkanSDK')) / 'Bin'
+parser.add_argument('--dxc', default=str(sdk / 'dxc.exe'))
+parser.add_argument('--validator', default=str(sdk / 'spirv-val.exe'))
 args = parser.parse_args()
 root = Path(__file__).resolve().parents[2] / 'runtime/graphics/src/sharpening'
 def c_literals(text):
