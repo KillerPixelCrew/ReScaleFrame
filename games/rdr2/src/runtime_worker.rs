@@ -397,9 +397,13 @@ pub(crate) fn asi_start_runtime(module: HMODULE, fingerprint: Fingerprint) -> u3
         },
     );
     if result.is_ok() && !script_input::start(module, runtime, &config) {
-        log(
-            "RDR2 ScriptHook input guard unavailable; shared overlay still uses its window input hook.",
-        );
+        log(format!(
+            "RDR2 ScriptHook input guard unavailable; shared overlay still uses its window input hook. \
+             SR quality changes are saved but apply at the next start: the engine's graphics \
+             reconfiguration is requested from ScriptHook's game fiber. This session renders at \
+             SRQuality={}.",
+            engine_settings::requested_quality()
+        ));
     }
     engine_settings::report();
     result.map_or_else(|refusal| log_refusal("RDR2 ASI", refusal) as u32, |()| 0)

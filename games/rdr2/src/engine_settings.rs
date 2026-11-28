@@ -152,7 +152,8 @@ static PENDING_INITIALIZED: AtomicBool = AtomicBool::new(false);
 /// Set once the worker opened the ASI log; hooks run under the loader lock before that.
 static LOGGING: AtomicBool = AtomicBool::new(false);
 
-fn requested_quality() -> u32 {
+/// The RSF quality the engine's input carrier is pinned to.
+pub(crate) fn requested_quality() -> u32 {
     SELECTION.load(Ordering::SeqCst) as u32
 }
 
