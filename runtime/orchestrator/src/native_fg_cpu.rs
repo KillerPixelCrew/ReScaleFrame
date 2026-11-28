@@ -303,6 +303,8 @@ static THREADED: AtomicBool = AtomicBool::new(false);
 static GRAPHICS_API: AtomicU32 = AtomicU32::new(11);
 static DERIVED: AtomicU64 = AtomicU64::new(0);
 static COMPLETED: AtomicU64 = AtomicU64::new(0);
+// The newest source begun before a Present no window scope attributed.
+static UNATTRIBUTED: AtomicU64 = AtomicU64::new(0);
 static JOIN_SKIP: AtomicU32 = AtomicU32::new(0);
 
 thread_local! {
@@ -351,6 +353,21 @@ pub(crate) fn present_observed(presenting: u64, session: u64) {
 pub(crate) fn complete(source: u64) {
     COMPLETED.fetch_max(source, Ordering::AcqRel);
     win32::signal_completion();
+}
+
+/// A completed Present that no adapter WINDOW scope attributed. Every source begun before it is
+/// one whose Present no join can attribute, so the joins on it end now.
+pub(crate) fn present_unattributed() {
+    let through = crate::native_cpu::present_unattributed();
+    if through != 0 {
+        UNATTRIBUTED.fetch_max(through, Ordering::AcqRel);
+        win32::signal_completion();
+    }
+}
+
+fn presented(previous: u64) -> bool {
+    COMPLETED.load(Ordering::Acquire) >= previous
+        || UNATTRIBUTED.load(Ordering::Acquire) >= previous
 }
 
 pub(crate) fn progress(source: u64) -> (bool, bool) {
@@ -492,7 +509,7 @@ fn frame_marker(frame: Frame, marker: u32) -> (i32, bool) {
 // Drain only sent messages while joining an ordered Present. Posted input
 // remains queued for the engine's actual input callback after pacing.
 fn join_previous_present(previous: u64) -> u64 {
-    if previous == 0 || COMPLETED.load(Ordering::Acquire) >= previous {
+    if previous == 0 || presented(previous) {
         return 0;
     }
     let mut skip = JOIN_SKIP.load(Ordering::Relaxed);
@@ -505,7 +522,7 @@ fn join_previous_present(previous: u64) -> u64 {
     }
     let started = now_qpc();
     let deadline = win32::tick_millis() + 20;
-    while COMPLETED.load(Ordering::Acquire) < previous {
+    while !presented(previous) {
         let now = win32::tick_millis();
         if now >= deadline {
             JOIN_SKIP.store(120, Ordering::Relaxed);
@@ -693,41 +710,22 @@ pub(crate) fn pacing_status(status: &mut Status) {
 }
 
 // A reserved source's join on its predecessor's Present runs inside the engine's synchronous
-// RESERVE callback, on its polling thread. The engine may wait on that poll before it presents
-// the predecessor, and a predecessor Present outside an adapter WINDOW scope is never attributed,
-// so its outcome can stay pending for good: Skyrim's main thread joined the poll job while the job
-// waited here, and the game stopped responding. The join is bounded; a predecessor slower than
-// this is not paced against. One that expired pauses the joins, as `join_previous_present` does.
+// RESERVE callback, on its polling thread, and the engine can wait on that poll (Skyrim's main
+// thread joins the poll job right after it presents). A predecessor presented outside an adapter
+// WINDOW scope is resolved at that Present as unattributed, so the join does not wait for it.
+// The bound remains for any other outcome that does not arrive: a predecessor slower than this
+// is not paced against.
 const PREDECESSOR_JOIN_MS: u64 = 100;
-const PREDECESSOR_JOIN_PAUSE: u32 = 120;
 // The refusal of a predecessor Present still pending when the join ended.
 const PREDECESSOR_EXPIRED: u32 = 8;
-static PREDECESSOR_SKIP: AtomicU32 = AtomicU32::new(0);
-
-fn predecessor_joins_paused() -> bool {
-    let mut skip = PREDECESSOR_SKIP.load(Ordering::Relaxed);
-    while skip != 0 {
-        match PREDECESSOR_SKIP.compare_exchange_weak(
-            skip,
-            skip - 1,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => return true,
-            Err(current) => skip = current,
-        }
-    }
-    false
-}
 
 fn predecessor_join_expired(source: Source, current: Option<&Reservation>) {
     static REPORTED: AtomicBool = AtomicBool::new(false);
-    PREDECESSOR_SKIP.store(PREDECESSOR_JOIN_PAUSE, Ordering::Relaxed);
     if REPORTED.swap(true, Ordering::Relaxed) {
         return;
     }
     crate::native_fg::sink(false).say(&format!(
-        "Reserved source {} waited {PREDECESSOR_JOIN_MS} ms for predecessor {}'s Present and gave up; its pacing is refused and the next {PREDECESSOR_JOIN_PAUSE} reservations do not wait.",
+        "Reserved source {} waited {PREDECESSOR_JOIN_MS} ms for predecessor {}'s Present and gave up; its pacing is refused.",
         source.id,
         current.map_or(0, |r| r.predecessor_source_id),
     ));
@@ -772,11 +770,6 @@ fn pace_frame(source: Source, prospective: Option<Reservation>) {
     let threaded = THREADED.load(Ordering::Relaxed);
     let joined = if prospective.is_some() {
         let joining = now_qpc();
-        let limit = if predecessor_joins_paused() {
-            0
-        } else {
-            PREDECESSOR_JOIN_MS
-        };
         let (refusal, current) = join_predecessor(
             || source.reservation(),
             // Cancellation is recorded by the dispatcher independently of this
@@ -787,10 +780,10 @@ fn pace_frame(source: Source, prospective: Option<Reservation>) {
                 }
             },
             win32::tick_millis,
-            limit,
+            PREDECESSOR_JOIN_MS,
         );
         let ticks = now_qpc().saturating_sub(joining);
-        if refusal == PREDECESSOR_EXPIRED && limit != 0 {
+        if refusal == PREDECESSOR_EXPIRED {
             predecessor_join_expired(source, current.as_ref());
         }
         if refusal != 0 {
@@ -1749,7 +1742,7 @@ fn latency_end_session(session: u64) {
     *lock(&REFLEX_CONFIGURATION) = None;
     COMPLETED.store(0, Ordering::Release);
     JOIN_SKIP.store(0, Ordering::Relaxed);
-    PREDECESSOR_SKIP.store(0, Ordering::Relaxed);
+    UNATTRIBUTED.store(0, Ordering::Release);
     DERIVED.store(0, Ordering::Relaxed);
     rsf_native_latency_release_claim(D3D_CLAIM);
 }
@@ -1769,8 +1762,7 @@ mod tests {
 
     const PENDING: i32 = RSF_NATIVE_CPU_DEPENDENCY_PENDING as i32;
 
-    // Skyrim, 28 Nov: the polling job waited here for a predecessor Present that was never
-    // attributed while the main thread joined the job. The join ends at its limit instead.
+    // The last line of defence: an outcome that never arrives ends the join at its limit.
     #[test]
     fn a_predecessor_that_never_presents_ends_the_join_at_its_limit() {
         let clock = Cell::new(0u64);
@@ -1785,10 +1777,26 @@ mod tests {
         assert_eq!(refusal, PREDECESSOR_EXPIRED);
         assert_eq!(current.map(|r| r.predecessor_source_id), Some(616));
         assert_eq!(waits.get(), PREDECESSOR_JOIN_MS);
-        // A paused join refuses a pending predecessor without waiting.
-        waits.set(0);
-        let paused = join_predecessor(|| Some(open), tick, || clock.get(), 0);
-        assert_eq!((paused.0, waits.get()), (PREDECESSOR_EXPIRED, 0));
+    }
+
+    // Skyrim, 28 Nov: the predecessor presented outside any WINDOW scope. Its Present resolves
+    // it as unverified once it happens, so the successor stops waiting at the next read.
+    #[test]
+    fn an_unattributed_predecessor_present_ends_the_join_without_its_limit() {
+        let clock = Cell::new(0u64);
+        let reads = Cell::new(0u32);
+        let read = || {
+            reads.set(reads.get() + 1);
+            let outcome = if reads.get() > 2 {
+                RSF_NATIVE_CPU_DEPENDENCY_UNVERIFIED as i32
+            } else {
+                PENDING
+            };
+            Some(reservation(RSF_NATIVE_CPU_RESERVATION_OPEN, outcome))
+        };
+        let wait = || clock.set(clock.get() + 1);
+        let (refusal, _) = join_predecessor(read, wait, || clock.get(), PREDECESSOR_JOIN_MS);
+        assert_eq!((refusal, clock.get()), (4, 2));
     }
 
     #[test]

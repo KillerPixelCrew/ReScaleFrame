@@ -1101,6 +1101,20 @@ pub extern "C" fn rsf_native_cpu_present_result(
         .present_result(current, session, source, outcome, native_result) as i32
 }
 
+/// A completed Present on the owned chain outside any adapter WINDOW scope. Its source is
+/// unknown, so every source begun so far is taken as presented without an outcome. Returns that
+/// newest begun source, 0 without a session.
+pub(crate) fn present_unattributed() -> u64 {
+    let mut guard = CPU.lock();
+    let state = &mut *guard;
+    if state.current_session == 0 {
+        return 0;
+    }
+    let last = state.last_begin;
+    state.ledger.present_unattributed(last);
+    last
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn rsf_native_cpu_paced(source: u64, began: u64, ready: u64) {
     record_pacing(None, source, began, ready);

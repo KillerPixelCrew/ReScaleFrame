@@ -19,6 +19,9 @@ pub(crate) struct Book {
     outcomes: [(u64, i32); 64],
     next_outcome: usize,
     presented_through: u64,
+    // The newest source begun before a Present that no adapter WINDOW scope attributed. Such a
+    // Present never records an outcome, so a source it may have presented is not waited on.
+    unattributed_through: u64,
 }
 
 fn live(state: u32) -> bool {
@@ -50,6 +53,7 @@ impl Book {
             outcomes: [(0, 0); 64],
             next_outcome: 0,
             presented_through: 0,
+            unattributed_through: 0,
         }
     }
 
@@ -71,9 +75,17 @@ impl Book {
         }
         if self.presented_through > source {
             RSF_NATIVE_CPU_DEPENDENCY_SUPERSEDED as i32
+        } else if self.unattributed_through >= source {
+            // Presented, or overtaken by a Present, without a window scope: never paced against.
+            RSF_NATIVE_CPU_DEPENDENCY_UNVERIFIED as i32
         } else {
             RSF_NATIVE_CPU_DEPENDENCY_PENDING as i32
         }
+    }
+
+    /// A Present on the owned chain that no window scope attributed, after `last_begin` began.
+    pub(crate) fn present_unattributed(&mut self, last_begin: u64) {
+        self.unattributed_through = self.unattributed_through.max(last_begin);
     }
 
     /// The stored entry, without the predecessor outcome.
@@ -345,4 +357,45 @@ fn valid(event: &rsf_game_cpu_source_event, session: u64, frequency: u64) -> boo
         && (event.poll_begin_qpc == 0
             || (fact.stage == RSF_GAME_CPU_SOURCE_SAMPLED
                 && event.poll_begin_qpc <= fact.timestamp_qpc))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reserve(book: &mut Book, source: u64, predecessor: u64) {
+        let event = rsf_game_cpu_source_event {
+            header: rsf_game_cpu_event {
+                struct_size: size_of::<rsf_game_cpu_source_event>() as u32,
+                stage: RSF_GAME_CPU_SOURCE_RESERVE,
+                session_id: 7,
+                source_frame_id: source,
+                timestamp_qpc: 1,
+                qpc_frequency: 10,
+                event_version: RSF_GAME_CPU_EVENT_VERSION_SOURCE,
+                flags: RSF_GAME_CPU_SOURCE_OVERLAPS_PREDECESSOR,
+                ..unsafe { std::mem::zeroed() }
+            },
+            predecessor_source_id: predecessor,
+            ..unsafe { std::mem::zeroed() }
+        };
+        assert!(book.reserve(&event, predecessor, true));
+    }
+
+    // A Present no window scope attributed resolves every source begun before it; an outcome
+    // recorded for a source still wins, and a source begun after it still waits.
+    #[test]
+    fn an_unattributed_present_resolves_the_sources_begun_before_it() {
+        let mut book = Book::new();
+        reserve(&mut book, 617, 616);
+        let pending = RSF_NATIVE_CPU_DEPENDENCY_PENDING as i32;
+        assert_eq!(book.read(7, 617).unwrap().predecessor_present, pending);
+        book.present_unattributed(616);
+        let unverified = RSF_NATIVE_CPU_DEPENDENCY_UNVERIFIED as i32;
+        assert_eq!(book.read(7, 617).unwrap().predecessor_present, unverified);
+        assert_eq!(book.dependency(618), pending);
+        assert!(book.present_result(7, 7, 616, RSF_NATIVE_CPU_PRESENT_RETURNED, 0));
+        let presented = RSF_NATIVE_CPU_DEPENDENCY_PRESENTED as i32;
+        assert_eq!(book.read(7, 617).unwrap().predecessor_present, presented);
+    }
 }

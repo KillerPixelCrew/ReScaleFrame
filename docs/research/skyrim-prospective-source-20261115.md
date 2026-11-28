@@ -400,3 +400,22 @@ Change: the join ends after 100 ms, refuses that source's pacing (refusal 8), lo
 `join_previous_present` already does. 100 ms keeps real predecessors of games running above
 10 fps joined. The D3D11 host also logs when the first scene admission begins and completes.
 Unit tests cover the bounded join and the log lines; no game run has validated the change.
+
+Cause fix (second pass, same day). Order in the installed SkyrimSE.exe, from a capstone walk of
+the main tick `0x658870` with the adapter's own signatures: jobs submit at `0x658b0f`, then render
+`0x6565b0` at `0x659319` (it reaches World `0x656e60`, DrawInterface `0x116ac80` and the renderer
+end `0x1009f70`, which holds the Present at `0x100a012`), then the job join at `0x65932f`. So the
+predecessor always presents before Main waits on the poll job; it was only never recorded. A
+completed Present on the owned chain that no WINDOW scope attributes now records "presented
+without a window scope" for every source begun before it (`Book::present_unattributed`, read as
+`RSF_NATIVE_CPU_DEPENDENCY_UNVERIFIED`), and the previous-Present join
+(`join_previous_present`, used by keyed AC7, Anomaly and Skyrim frames) reads the same fact. A
+reserved successor therefore stops waiting at that Present and is refused pacing, with no 100 ms
+wait; the 120-join pause is removed. The 100 ms bound and its log line stay for an outcome that
+does not arrive for any other reason. Only Skyrim and Fallout 4 reserve sources; AC7 and Anomaly
+report keyed INPUT_SAMPLE frames. Fallout 4's own frame facts are not INPUT_KEYED because it
+reports no INPUT_SAMPLE: its sample is the reserved poll, and a bound reservation promotes the
+frame to keyed in the reservation book, which is the correct path for it. A pipelined engine
+presenting an older source after a newer one began would see that newer source resolved early:
+one refused pacing, never a wait. Checks: unit tests of the book and the join, and the
+`native_fg_cpu_contract` fixture run once through a temporary cargo wrapper with a new case.

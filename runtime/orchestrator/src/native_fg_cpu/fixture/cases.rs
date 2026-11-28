@@ -169,6 +169,23 @@ pub(super) fn run() -> i32 {
     assert!(send(fact(8, RSF_GAME_CPU_FRAME_END)));
     assert!(delivered(8).is_empty());
 
+    // Skyrim's first world frames present outside any WINDOW scope while the next source's poll
+    // waits on them. That Present resolves the predecessor: the reserved successor stops waiting
+    // at once, well inside the join's limit, and is refused pacing.
+    assert!(send(fact(9, RSF_GAME_CPU_FRAME_BEGIN)));
+    let (paced, aborts) = (pace_calls(), abort_calls());
+    STATE.lock().unwrap().waiting_for_predecessor = false;
+    std::thread::scope(|scope| {
+        let reserved = scope.spawn(|| source_event(10, RSF_GAME_CPU_SOURCE_RESERVE, 9));
+        assert!(wait_state(|state| state.waiting_for_predecessor));
+        let presented = std::time::Instant::now();
+        present_unattributed();
+        assert!(reserved.join().unwrap());
+        assert!(presented.elapsed() < Duration::from_millis(PREDECESSOR_JOIN_MS / 2));
+    });
+    assert!(pace_calls() == paced && abort_calls() == aborts + 1 && snapshot(10).failed != 0);
+    assert!(send(fact(9, RSF_GAME_CPU_FRAME_END)));
+
     // Unity and Godot close a source's CPU frame on the producer thread before their render
     // thread reaches it. A full token ring at the next begin cannot retire that source; only a
     // newer source the render path reported proves an older one abandoned.

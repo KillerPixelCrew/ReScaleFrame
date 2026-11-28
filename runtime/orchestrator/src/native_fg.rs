@@ -1783,6 +1783,9 @@ pub(super) unsafe extern "C" fn rsf_native_fg_present(event: *const PresentEvent
                 RSF_NATIVE_CPU_PRESENT_RETURNED,
                 event.result,
             );
+        } else {
+            // No window scope names this Present, so no source receives its outcome.
+            cpu_owner::present_unattributed();
         }
         cpu_owner::latency_present(presenting, event.swapchain, false);
         PRESENTING.set((0, 0));
