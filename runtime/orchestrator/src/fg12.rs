@@ -36,6 +36,7 @@ use std::sync::{Mutex, OnceLock};
 mod native;
 use native::texture_desc;
 
+mod admission;
 mod colors;
 mod retirement;
 use colors::Colors;
@@ -249,6 +250,9 @@ struct Owner {
     samples: u64,
     diagnostics: u64,
     prepare_failures: u32,
+    // The fact the last unprepared Present lacked, and how many changes were logged.
+    missing: &'static str,
+    missing_reports: u32,
 }
 
 // Only copied frame facts and retained free-threaded D3D12 interfaces enter this mutex.
@@ -271,6 +275,8 @@ static OWNER: Mutex<Owner> = Mutex::new(Owner {
     samples: 0,
     diagnostics: 0,
     prepare_failures: 0,
+    missing: "none",
+    missing_reports: 0,
 });
 
 static INSTALL: AtomicU8 = AtomicU8::new(0); // 0 idle, 1 installing, 2 installed
@@ -807,25 +813,58 @@ unsafe fn record_final(view: View, requested: bool, list: *mut c_void, buffer: *
     }
 }
 
-fn cpu_allows_fg(frame: Frame, timing: Cpu, generation: u64) -> bool {
-    if timing.frame != frame
-        || timing.generation != generation
-        || !timing.begun
-        || timing.failed
-        || !latency_frame(frame.id)
-            .is_some_and(|core| core.generation == generation && core.failed == 0)
+/// Why the CPU frame does not allow generation, or None when it does.
+fn cpu_gap(frame: Frame, timing: Cpu, generation: u64) -> Option<&'static str> {
+    if timing.frame != frame {
+        return Some("cpu-begin");
+    }
+    if timing.generation != generation {
+        return Some("cpu-generation");
+    }
+    if !timing.begun {
+        return Some("cpu-unpaced");
+    }
+    if timing.failed {
+        return Some("cpu-failed");
+    }
+    if !latency_frame(frame.id)
+        .is_some_and(|core| core.generation == generation && core.failed == 0)
     {
-        return false;
+        return Some("cpu-latency");
     }
     let mut facts = rsf_native_cpu_frame {
         struct_size: size_of::<rsf_native_cpu_frame>() as u32,
         ..unsafe { std::mem::zeroed() }
     };
-    (unsafe { rsf_native_cpu_read(frame.session, frame.id, &mut facts) != 0 })
-        && facts.stage_mask & crate::native_cpu::THROUGH_SIM_END
-            == crate::native_cpu::THROUGH_SIM_END
-        && facts.failed == 0
-        && facts.flags & RSF_GAME_CPU_INPUT_SUBSTITUTE == 0
+    if unsafe { rsf_native_cpu_read(frame.session, frame.id, &mut facts) } == 0 || facts.failed != 0
+    {
+        return Some("cpu-facts");
+    }
+    if facts.stage_mask & crate::native_cpu::THROUGH_SIM_END != crate::native_cpu::THROUGH_SIM_END {
+        return Some("cpu-simulation");
+    }
+    if facts.flags & RSF_GAME_CPU_INPUT_SUBSTITUTE != 0 {
+        return Some("cpu-substitute-input");
+    }
+    None
+}
+
+/// The first fact a not-prepared Present lacks.
+fn not_prepared(
+    slot: Option<&Slot>,
+    view: View,
+    present: bool,
+    cpu: Option<&'static str>,
+) -> Option<&'static str> {
+    let held = slot.filter(|slot| view.matches(&slot.record));
+    admission::missing(&admission::Facts {
+        window: view.frame.id != 0,
+        inputs: held.is_some(),
+        submitted: held.is_some_and(|slot| slot.submitted && !slot.pending_copy),
+        idle: held.is_some_and(|slot| matches!(slot.vendor, VendorUse::None)),
+        present,
+        cpu,
+    })
 }
 
 fn eligibility(slot: Option<&Slot>, view: View, cpu_valid: bool, needs_hudless: bool) -> u32 {
@@ -937,8 +976,21 @@ unsafe extern "C" fn prepare(
     let slot_index = frame.index(INPUT_SLOTS);
     let slot = owner.slots[slot_index].as_ref();
     let needs_hudless = owner.ui_mode != RSF_UI_MODE_NONE;
-    let valid = !list.is_null() && !buffer.is_null() && cpu_allows_fg(frame, timing, generation);
+    let present_buffer = !list.is_null() && !buffer.is_null();
+    let cpu = cpu_gap(frame, timing, generation);
+    let valid = present_buffer && cpu.is_none();
     let reason = eligibility(slot, view, valid, needs_hudless);
+    let missing = if reason == RSF_NATIVE_FG_REASON_NOT_PREPARED {
+        not_prepared(slot, view, present_buffer, cpu).unwrap_or("none")
+    } else {
+        "none"
+    };
+    // A change of the missing fact is logged, bounded, so a run names what keeps FG off.
+    let missing_changed = owner.missing != missing && owner.missing_reports < 64;
+    if missing_changed {
+        owner.missing = missing;
+        owner.missing_reports += 1;
+    }
     let options = owner.options;
     unsafe { crate::frame_limit::observe_pacing_display(options.frame_limit_us, chain) };
     let mut request = crate::native_fg::provider_options(&options, &capability, reason == 0);
@@ -951,9 +1003,11 @@ unsafe extern "C" fn prepare(
         crate::fg_status::deactivate(&mut owner.state.vendor);
     }
     owner.diagnostics += 1;
-    if owner.diagnostics <= 12 || owner.diagnostics.is_multiple_of(600) {
+    if missing_changed || owner.diagnostics <= 12 || owner.diagnostics.is_multiple_of(600) {
+        // The CPU columns describe the slot of this source frame; they are another frame's when
+        // the timing slot holds one (missing=cpu-begin) or no window named a frame (source=0).
         log(format!(
-            "Native renderer FG source={} view={} cpu={} simulation={} generation={}/{} reason={} configure={}",
+            "Native renderer FG source={} view={} cpu={} simulation={} generation={}/{} reason={} missing={missing} configure={}",
             frame.id,
             view.key,
             timing.begun,
