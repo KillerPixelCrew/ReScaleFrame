@@ -207,7 +207,7 @@ pub(super) unsafe fn spatial_run(
     context: Raw,
     source: Raw,
     target: Raw,
-    extents: [[u32; 2]; 3],
+    extents: [[u32; 2]; 2],
 ) -> i32 {
     let Some(pass) = (unsafe { pass.cast::<crate::spatial_d3d11::Spatial>().as_ref() }) else {
         return INVALID;

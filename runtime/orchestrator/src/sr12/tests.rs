@@ -865,6 +865,9 @@ fn spatial_upscaling_runs_easu_in_place_of_a_vendor() {
             .iter()
             .any(|event| event.starts_with("unit-exposure"))
     );
+    // An integration that still jitters under FSR1: the pass takes no offset from it and the
+    // log says so once.
+    with(|world| world.logs.clear());
     let mut pass = scene.pass(5, RENDER, OUTPUT);
     pass.camera.jitter_pixels = [0.25, -0.5];
     assert_eq!(
@@ -877,18 +880,20 @@ fn spatial_upscaling_runs_easu_in_place_of_a_vendor() {
         .collect();
     assert_eq!(dispatches.len(), 2, "{events:#?}");
     let (normalized, spatial) = (dispatches[0], dispatches[1]);
-    // The output extent in 8x8 groups, the render extent and the jitter it removes. The fake
-    // prints the six constants in the normalization pass's names.
-    let jitter = format!(
-        "inputs_only={} external={}",
-        0.25f32.to_bits(),
-        (-0.5f32).to_bits()
-    );
+    // The output extent in 8x8 groups and the render extent; the last two of the six constants
+    // (printed in the normalization pass's names) are zero, never the jitter.
     let dispatched = &events[spatial];
     assert!(
-        dispatched.contains(" 240x135 extent=960x540 ") && dispatched.ends_with(&jitter),
+        dispatched.contains(" 240x135 extent=960x540 ")
+            && dispatched.ends_with("inputs_only=0 external=0"),
         "{dispatched}"
     );
+    let jittered = |logs: &[String]| {
+        logs.iter()
+            .filter(|line| line.starts_with("FSR1 input is jittered (0.250,-0.500 px)"))
+            .count()
+    };
+    assert_eq!(with(|world| jittered(&world.logs)), 1);
     let heap = events[spatial].split(' ').nth(2).unwrap().to_owned();
     assert!(events.contains(&format!("srv {heap} 1 null f10")));
     assert!(events.contains(&format!("uav {heap} 5 null f10")));
@@ -900,6 +905,22 @@ fn spatial_upscaling_runs_easu_in_place_of_a_vendor() {
     let sharpened = position(&events, "sharpen");
     let copied = position(&events, "copy engine-output<-");
     assert!(normalized < spatial && spatial < sharpened && sharpened < copied);
+    let mut next = scene.pass(6, RENDER, OUTPUT);
+    next.camera.jitter_pixels = [-0.25, 0.5];
+    assert_eq!(
+        unsafe { rsf_core_sr12_evaluate(owner, scene.list, &next, 2) },
+        OK
+    );
+    take_events();
+    assert_eq!(
+        with(|world| world
+            .logs
+            .iter()
+            .filter(|line| line.starts_with("FSR1 input is jittered"))
+            .count()),
+        1,
+        "said once per context"
+    );
     unsafe { rsf_core_sr12_destroy(owner) };
     scene.release();
 }

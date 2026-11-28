@@ -12,8 +12,41 @@ pub(crate) fn plan(output: [u32; 2], quality: u32) -> [u32; 2] {
     output.map(|extent| ((extent as f32 / ratio) as u32).max(1))
 }
 
+/// The once-per-context report that an FSR1 frame arrived jittered. FSR1 has no history and
+/// samples without a jitter offset, so a jittered input shows as a shaking image: the
+/// integration still jitters although its plan says not to (`rsf_game_render_config::jitters`).
+pub(crate) fn jittered_input(
+    spatial: bool,
+    jitter: [f32; 2],
+    reported: &mut bool,
+) -> Option<String> {
+    if !spatial || jitter == [0.0; 2] || *reported {
+        return None;
+    }
+    *reported = true;
+    Some(format!(
+        "FSR1 input is jittered ({:.3},{:.3} px): the integration still jitters its camera while \
+         FSR1 is selected; the image will shake until it stops",
+        jitter[0], jitter[1]
+    ))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_jittered_fsr1_input_is_reported_once() {
+        let mut reported = false;
+        assert!(super::jittered_input(true, [0.0; 2], &mut reported).is_none());
+        assert!(super::jittered_input(false, [0.25, 0.0], &mut reported).is_none());
+        assert!(!reported);
+        let line = super::jittered_input(true, [0.25, -0.5], &mut reported).unwrap();
+        assert!(
+            line.starts_with("FSR1 input is jittered (0.250,-0.500 px)"),
+            "{line}"
+        );
+        assert!(super::jittered_input(true, [0.25, -0.5], &mut reported).is_none());
+    }
+
     #[test]
     fn fsr1_plans_its_published_ratios() {
         assert_eq!(super::plan([3840, 2160], 0), [3840, 2160]);

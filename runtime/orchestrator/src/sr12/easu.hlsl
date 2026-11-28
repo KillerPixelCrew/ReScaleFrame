@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT
 // FidelityFX Super Resolution 1.0 edge-adaptive spatial upsampling (EASU), the 32-bit path of
 // FsrEasuF in AMD's ffx_fsr1.h (Copyright (c) 2021 Advanced Micro Devices, Inc., MIT). This
-// version loads the twelve taps instead of gathering them, works in a tonemapped gamma-2 space
-// like Unity's FSR1 pass, and samples the source at its jitter-free position: the engine drew the
-// scene content of position q at q - jitter, as the auxiliary scaler also reads it.
+// version loads the twelve taps instead of gathering them and works in a tonemapped gamma-2 space
+// like Unity's FSR1 pass. FSR1 has no history, so its source is an unjittered frame
+// (rsf_game_render_config::jitters is false for it) and no sub-pixel offset is applied here, as the
+// auxiliary scaler's spatial mode also requires.
 Texture2D<float4> source : register(t0);
 RWTexture2D<float4> target : register(u0);
-cbuffer Constants : register(b0) { uint2 input; uint2 output; float2 jitter; };
+cbuffer Constants : register(b0) { uint2 input; uint2 output; };
 
 float3 Perceptual(float3 c) {
     c = max(c, 0.0);
@@ -59,7 +60,7 @@ void Accumulate(inout float3 color, inout float weight, float2 offset, float2 di
 
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= output)) return;
-    float2 pp = (float2(id.xy) + 0.5) * (float2(input) / float2(output)) - 0.5 - jitter;
+    float2 pp = (float2(id.xy) + 0.5) * (float2(input) / float2(output)) - 0.5;
     float2 fp = floor(pp);
     pp -= fp;
     int2 o = int2(fp);

@@ -477,6 +477,8 @@ struct State {
     diagnostic_frames: u32,
     evaluations: u64,
     sharpen_reported: bool,
+    // An FSR1 frame arrived jittered (`fsr1::jittered_input`), said once per context.
+    spatial_reported: bool,
 }
 
 pub(crate) struct Sr12 {
@@ -787,6 +789,7 @@ unsafe fn create(setup: *const Setup) -> Result<Sr12, i32> {
             diagnostic_frames: 0,
             evaluations: 0,
             sharpen_reported: false,
+            spatial_reported: false,
         }),
     })
 }
@@ -1089,20 +1092,21 @@ impl Sr12 {
 
     // FSR1 EASU from the normalized colour into the private output, in place of a vendor call.
     // The shared sharpening and the reinsertion follow it as they follow every backend.
-    unsafe fn spatial(&self, list: Handle, pass: &Pass, slot: usize) -> i32 {
+    unsafe fn spatial(&self, list: Handle, slot: usize) -> i32 {
         let Some((pipeline, heaps)) = self.gpu.spatial.as_ref() else {
             return INVALID_ARGUMENT;
         };
         let device = self.device.as_raw();
         let heap = heaps[slot].as_raw();
-        let [jitter_x, jitter_y] = pass.camera.jitter_pixels;
+        // The render and output extents; the shared root's last two constants are unused. FSR1
+        // reads an unjittered frame, so no jitter offset is passed (`fsr1::jittered_input`).
         let constants = [
             self.width,
             self.height,
             self.output_width,
             self.output_height,
-            jitter_x.to_bits(),
-            jitter_y.to_bits(),
+            0,
+            0,
         ];
         unsafe {
             // The shared root table has four reads and four writes; the pass uses the first of each.
@@ -1174,7 +1178,7 @@ impl Sr12 {
     ) -> i32 {
         match self.native.vendor {
             Vendor::None => OK,
-            Vendor::Spatial => unsafe { self.spatial(list, pass, slot) },
+            Vendor::Spatial => unsafe { self.spatial(list, slot) },
             Vendor::Dlss(context) if !pass.native_frame_context.is_null() => unsafe {
                 native::dlss_evaluate_borrowed(
                     context.as_ptr().cast(),
@@ -1306,6 +1310,13 @@ impl Sr12 {
                 *binding =
                     unsafe { self.resource(mask.as_raw(), false, record.resource_generation) };
             }
+        }
+        if let Some(line) = crate::fsr1::jittered_input(
+            self.backend == RSF_SR_SPATIAL,
+            pass.camera.jitter_pixels,
+            &mut state.spatial_reported,
+        ) {
+            self.log.say(&line);
         }
         frame.jitter_x = pass.camera.jitter_pixels[0];
         frame.jitter_y = pass.camera.jitter_pixels[1];

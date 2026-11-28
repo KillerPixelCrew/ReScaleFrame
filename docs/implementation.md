@@ -64,6 +64,42 @@ changed yet (see the end of this entry).
   `render_host.rs` `sr12_create`; `vulkan_host.rs` `Sr::open` -> `linked::open`, first evaluate). They
   need the same preparation (the vendor session created and warmed on a worker, adopted at a drained
   pass), which also needs a warm-up path for sessions on the game's own D3D12 device.
+## FSR1 without camera jitter, 28 November 2026
+
+Built and unit-tested, not game-run or device-tested.
+
+User report: "FSR1 is not working in any of the games. Just displays a jittered scene." FSR1
+(`RSF_SR_SPATIAL`) has no history, so a jittered camera only shakes its image.
+
+- One fact: `rsf_game_sys::sampling::backend_jitters` names the backends that resolve jitter, and
+  `rsf_game_render_config::jitters()` is the integration's view of it (an enabled plan with more
+  than one phase). FSR1 plans one phase, as before; the header now states that the camera then stays
+  unjittered and the engine keeps its own anti-aliasing.
+- Core passes: both FSR1 EASU passes (sr12 on D3D12, `spatial_d3d11` on D3D11) took the camera
+  jitter as a sampling offset; they now sample at the plain output-to-input mapping. The D3D11
+  pipeline refused any frame whose camera reported no jitter (`frame_assembly.rs`, `has_jitter`), so
+  an integration that stopped jittering for FSR1 lost every frame; FSR1 frames are now admitted
+  unjittered. Both paths log once, "FSR1 input is jittered (x,y px): the integration still jitters
+  its camera while FSR1 is selected", when an integration keeps jittering.
+- AC7: the native views run FXAA (AntiAliasingMethod 1, [renderer roots](research/ac7-renderer-roots-20260930.md));
+  the adapter switched them to TemporalAA (mode 2) for the stock temporal preparation, which applies
+  the engine's Halton jitter ([sample hook](research/ac7-stability-20261001.md)). Under FSR1 it no
+  longer selects mode 2, logging "native temporal sampling off". The native graph needs a jittered
+  view and refuses, so the engine's own scaling presents FXAA output; AC7 does not yet run the
+  Runtime's FSR1 kernel on a non-temporal seam.
+- Anomaly stage 5: the adapter's own Halton jitter (`sr_stage.rs` `choose_jitter`) now follows
+  the backend the Runtime pipeline serves, restarting the sequence on a change either way.
+- Unchanged and checked: Unity Mono and the Unity package select URP's own FSR1 with the camera's
+  original anti-aliasing (`EngineSpatial`); Godot selects its own FSR1 scaling mode; Skyrim SE
+  already writes zero jitter for one phase.
+- Open: Fallout 4 keeps the engine's TAA jitter global (`resolution.rs`, `state + 4`, zeroed only
+  for the output scope) and excludes native TAA while RSF owns the output (`render_hooks.rs`
+  `rsf_fallout4_render_gate_taa`); RDR2's jitter comes from the game's own DLSS/FSR2 mode (pixel
+  jitter setter in `games/rdr2/RESEARCH-HANDOFF.md`). Both need engine-side work verified in a run.
+
+A run must show, per game: no "FSR1 input is jittered" line with FSR1 selected; AC7 "native
+temporal sampling off"; Anomaly "the selected backend takes no jitter (FSR1)" and "Halton jitter
+resumes" after switching back.
 
 ## Frame dump projection without camera matrices, input dump ABI 2, 27 November 2026
 

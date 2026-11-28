@@ -348,11 +348,10 @@ pub(super) unsafe fn spatial_run(
     _: Raw,
     source: Raw,
     target: Raw,
-    [input, output, jitter]: [[u32; 2]; 3],
+    [input, output]: [[u32; 2]; 2],
 ) -> i32 {
-    let [x, y] = jitter.map(f32::from_bits);
     call(format!(
-        "spatial {:x} {:x}->{:x} {}x{}->{}x{} jitter {x},{y}",
+        "spatial {:x} {:x}->{:x} {}x{}->{}x{}",
         pass as usize, source as usize, target as usize, input[0], input[1], output[0], output[1]
     ));
     0
@@ -1376,11 +1375,15 @@ fn spatial_serves_fsr1_from_the_runtime_kernel() {
         (RSF_SR_SPATIAL, 752, 423)
     );
     assert_eq!(calls("spatial_create"), 1);
-    let camera = camera();
+    // The integration's plan says FSR1 takes no jitter: an unjittered frame is evaluated, not
+    // refused for want of jitter, and nothing about jitter is said.
+    let mut camera = camera();
+    (camera.has_jitter, camera.jitter_pixels) = (0, [0.0; 2]);
     with(|world| world.calls.clear());
     assert_eq!(run(&pipeline, &frame(&camera, [752, 423])), OK);
+    assert_eq!(logged("FSR1 input is jittered"), 0);
     let output = pipeline.output_texture() as usize;
-    let spatial = format!("spatial 4400 {SCENE:x}->{output:x} 752x423->1280x720 jitter 0.25,-0.25");
+    let spatial = format!("spatial 4400 {SCENE:x}->{output:x} 752x423->1280x720");
     let order = with(|world| {
         let at = |name: &str| world.calls.iter().position(|call| call.starts_with(name));
         (at("decode_create"), at(&spatial))
@@ -1394,6 +1397,11 @@ fn spatial_serves_fsr1_from_the_runtime_kernel() {
         with(|world| (world.frames.len(), world.captures.len())),
         (0, 1)
     );
+    // An integration that still jitters under FSR1 is named once; the pass takes no offset.
+    let jittered = self::camera();
+    assert_eq!(run(&pipeline, &frame(&jittered, [752, 423])), OK);
+    assert_eq!(run(&pipeline, &frame(&jittered, [752, 423])), OK);
+    assert_eq!(logged("FSR1 input is jittered (0.250,-0.250 px)"), 1);
     let (mut width, mut height) = (0, 0);
     assert_eq!(
         unsafe { pipeline.set_quality(4, &mut width, &mut height) },

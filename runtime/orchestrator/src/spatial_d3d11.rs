@@ -43,13 +43,13 @@ impl Spatial {
         let code = code().ok()?;
         Some(Self {
             shader: compute_shader(device, &code)?,
-            // input, output and jitter: six dwords in one 16-byte-aligned register pair.
-            constants: constant_buffer(device, 32, false)?,
+            // The input and output extents: four dwords, one register.
+            constants: constant_buffer(device, 16, false)?,
         })
     }
 
-    /// EASU from `source` (render extent) into `target` (output extent), sampling at the
-    /// jitter-free position. The caller's bindings are restored.
+    /// EASU from `source` (render extent, an unjittered frame) into `target` (output extent).
+    /// The caller's bindings are restored.
     ///
     /// # Safety
     /// `context` is the immediate context of the device both textures belong to.
@@ -58,7 +58,7 @@ impl Spatial {
         context: Handle,
         source: Handle,
         target: Handle,
-        [input, output, jitter]: [[u32; 2]; 3],
+        [input, output]: [[u32; 2]; 2],
     ) -> bool {
         let Some(immediate) = (unsafe { ID3D11DeviceContext::from_raw_borrowed(&context) }) else {
             return false;
@@ -87,9 +87,7 @@ impl Spatial {
             return false;
         };
         prepare_compute(immediate);
-        let words = [
-            input[0], input[1], output[0], output[1], jitter[0], jitter[1], 0, 0,
-        ];
+        let words = [input[0], input[1], output[0], output[1]];
         unsafe {
             immediate.UpdateSubresource(&self.constants, 0, None, words.as_ptr().cast(), 0, 0)
         };

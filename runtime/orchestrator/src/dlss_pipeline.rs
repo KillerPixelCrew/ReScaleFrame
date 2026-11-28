@@ -412,6 +412,8 @@ struct Owned {
     fidelity_failed: bool,
     // The Runtime's FSR1 pass, built when Spatial is selected.
     spatial: Raw,
+    // An FSR1 frame arrived jittered (`fsr1::jittered_input`), said once per start.
+    spatial_reported: bool,
     transport: Raw,
     transport_failed: bool,
     transport_reported: bool,
@@ -465,6 +467,7 @@ impl Owned {
             fidelity: null_mut(),
             fidelity_failed: false,
             spatial: null_mut(),
+            spatial_reported: false,
             transport: null_mut(),
             transport_failed: false,
             transport_reported: false,
@@ -902,6 +905,7 @@ impl Pipeline {
             }
             owned.fidelity = null_mut();
             owned.spatial = null_mut();
+            owned.spatial_reported = false;
             owned.transport = null_mut();
             owned.transport_failed = false;
             owned.transport_reported = false;
@@ -1240,6 +1244,17 @@ impl Pipeline {
         if rebuilt || reset_pending {
             camera.reset = 1;
         }
+        let backend = self.shared().backend;
+        // FSR1 reads an unjittered frame: an integration that stops jittering for it is not
+        // refused for want of jitter, and one that still jitters is named once.
+        if backend == RSF_SR_SPATIAL {
+            if let Some(line) =
+                crate::fsr1::jittered_input(true, camera.jitter_pixels, &mut o.spatial_reported)
+            {
+                self.say(line);
+            }
+            camera.has_jitter = 1;
+        }
 
         let resources = rsf_frame_resources {
             struct_size: size_of::<rsf_frame_resources>() as u32,
@@ -1291,7 +1306,6 @@ impl Pipeline {
             );
         }
 
-        let backend = self.shared().backend;
         /* Dense motion, colour transport and colour correction are conditioning this pipeline does
         for DLSS only. The alternate backends condition their own inputs in the legacy adapter,
         which resolves dense motion with the unwritten sentinel and converts units. Colour transport
@@ -1397,14 +1411,13 @@ impl Pipeline {
             o.dlss_evaluation_attempted = true;
             unsafe { leaf::fg_evaluate(context, &dlss) }
         } else if backend == RSF_SR_SPATIAL {
-            let jitter = camera.jitter_pixels.map(f32::to_bits);
             unsafe {
                 leaf::spatial_run(
                     o.spatial,
                     context,
                     frame.scene_color,
                     o.output(),
-                    [render, [ow, oh], jitter],
+                    [render, [ow, oh]],
                 )
             }
         } else {
