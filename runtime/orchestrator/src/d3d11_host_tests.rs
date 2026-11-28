@@ -614,6 +614,7 @@ fn first_scene_lease_configures_and_evaluates() {
         (sampling.phases, sampling.lod_bias)
     );
     assert_eq!(planned.jitter_phases, 32);
+    assert!(planned.jitters());
 }
 
 #[test]

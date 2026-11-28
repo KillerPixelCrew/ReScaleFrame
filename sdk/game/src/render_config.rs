@@ -40,6 +40,14 @@ impl rsf_game_render_config {
         }
     }
 
+    /// Whether the integration jitters its camera for this plan: an enabled plan whose backend
+    /// resolves jitter (`sampling::backend_jitters`, published as more than one phase). False
+    /// for FSR1: the camera stays unjittered and the engine keeps its own anti-aliasing. A
+    /// change in either direction restarts the integration's temporal history.
+    pub const fn jitters(&self) -> bool {
+        self.enabled != 0 && self.jitter_phases > 1
+    }
+
     /// Returns the host's enabled render extent for the requested output size.
     pub fn checked_render_extent(&self, output: [u32; 2]) -> Option<[u32; 2]> {
         let render = [self.render_width, self.render_height];
@@ -70,5 +78,9 @@ mod tests {
         let native = rsf_game_render_config::plan(false, 0, [1920, 1080], [1920, 1080]);
         assert_eq!((native.jitter_phases, native.lod_bias), (8, 0.0));
         assert_eq!(native.checked_render_extent([1920, 1080]), None);
+        assert!(plan.jitters());
+        assert!(!spatial.jitters(), "FSR1 keeps the camera unjittered");
+        assert!(!native.jitters(), "no plan, no jitter request");
+        assert!(!rsf_game_render_config::request().jitters());
     }
 }

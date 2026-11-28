@@ -202,7 +202,10 @@ typedef struct rsf_game_render_config {
     /* Game ABI 25. The SR backend the plan serves (RSF_SR_*, 0 for none) and its vendor's
        sampling rule at this ratio (rsf_game_sys::sampling::vendor_sampling): the Halton(2,3)
        jitter phases (1 means no jitter) and the texture LOD bias the engine's samplers add. The
-       integration applies both; it does not choose them. */
+       integration applies both; it does not choose them. One phase is FSR1 (RSF_SR_SPATIAL),
+       which has no history: the camera stays unjittered and the engine keeps its own
+       anti-aliasing, and a change in either direction restarts temporal history
+       (rsf_game_render_config::jitters, rsf_game_sys::sampling::backend_jitters). */
     uint32_t sr_backend;
     uint32_t jitter_phases;
     float lod_bias;

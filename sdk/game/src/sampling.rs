@@ -32,6 +32,17 @@ pub struct VendorSampling {
     pub lod_bias: f32,
 }
 
+/// Whether `backend` resolves sub-pixel camera jitter: the temporal upscalers do; FSR1 (the
+/// Runtime's or the engine's spatial scaler) has no history, so a jittered camera only shakes its
+/// image. The one place hosts and integrations learn whether to jitter (`vendor_sampling`,
+/// `rsf_game_render_config::jitters`).
+pub const fn backend_jitters(backend: u32) -> bool {
+    matches!(
+        backend,
+        RSF_SR_DLSS | RSF_SR_FSR2 | RSF_SR_FSR3 | RSF_SR_FSR4 | RSF_SR_XESS
+    )
+}
+
 /// The vendor rule for `backend` rendering `render_width` pixels upscaled to `output_width`, one
 /// implementation for every integration (rule5-audit F5). With n = output / render per dimension:
 ///
@@ -63,6 +74,7 @@ pub fn vendor_sampling(backend: u32, render_width: u32, output_width: u32) -> Ve
         RSF_SR_SPATIAL => (1, scale),
         _ => return NONE,
     };
+    debug_assert!((phases > 1) == backend_jitters(backend));
     VendorSampling {
         phases,
         lod_bias: lod_bias as f32,
@@ -97,6 +109,24 @@ mod tests {
         let performance = vendor_sampling(RSF_SR_XESS, 1000, 2300);
         assert_eq!((performance.lod_bias * 1000.0).round(), -1202.0);
         assert_eq!(at(RSF_SR_XESS, 2259).0, 24);
+    }
+
+    #[test]
+    fn only_the_temporal_backends_take_jitter() {
+        for backend in [
+            RSF_SR_DLSS,
+            RSF_SR_FSR2,
+            RSF_SR_FSR3,
+            RSF_SR_FSR4,
+            RSF_SR_XESS,
+        ] {
+            assert!(backend_jitters(backend), "{backend}");
+            assert!(vendor_sampling(backend, 1280, 3840).phases > 1);
+        }
+        for backend in [0, RSF_SR_SPATIAL, 7, 40] {
+            assert!(!backend_jitters(backend), "{backend}");
+        }
+        assert_eq!(vendor_sampling(RSF_SR_SPATIAL, 1280, 3840).phases, 1);
     }
 
     #[test]

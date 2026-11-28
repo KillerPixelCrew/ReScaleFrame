@@ -863,6 +863,10 @@ fn reconfigure_plans_the_saved_quality_and_publishes_the_render_config() {
     assert_eq!((planned.output_width, planned.output_height), (1920, 1080));
     assert_eq!((planned.render_width, planned.render_height), (1280, 720));
     assert_eq!(planned.jitter_phases, 1, "a spatial scaler takes no jitter");
+    assert!(
+        !planned.jitters(),
+        "the integration keeps its camera unjittered for FSR1"
+    );
     assert_eq!(
         planned.checked_render_extent([1920, 1080]),
         Some([1280, 720])

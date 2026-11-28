@@ -737,6 +737,7 @@ fn start_publishes_services_and_stop_retires_in_order() {
         (sampling.phases, sampling.lod_bias)
     );
     assert_eq!(plan.jitter_phases, 18);
+    assert!(plan.jitters());
     let short = &mut plan as *mut Config;
     unsafe { short.cast::<u32>().write(8) };
     assert_eq!(
