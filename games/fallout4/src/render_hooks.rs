@@ -1440,6 +1440,29 @@ fn emit_hudless(world: &mut World) {
 /// The ordinary WorldBegin from the verified MainDraw call on the current, unrendered source,
 /// with no FRAME, auxiliary scope, recovery token or resolution ownership left: reset the World on
 /// the source and open FRAME then SUBMISSION. True makes the call the ordinary World.
+/// After the admitted ordinary WorldBegin returned. Its last call is the temporal update
+/// (+21f0e4c -> +182d580), which stores this frame's TAA jitter; the camera cache updates build
+/// the jittered projection from it later in MainDraw. A plan whose backend takes no jitter (FSR1)
+/// clears it here, so the frame is drawn and reported unjittered. Said on each change.
+#[unsafe(no_mangle)]
+extern "C" fn rsf_fallout4_render_after_world() {
+    static LAST: AtomicU32 = AtomicU32::new(0);
+    let Some(unjittered) = resolution::follow_plan_jitter(&bound().services) else {
+        return;
+    };
+    let state = if unjittered { 2 } else { 1 };
+    if LAST.swap(state, Relaxed) != state {
+        report(&message(
+            if unjittered {
+                "Fallout4 camera jitter off: the selected backend takes no jitter (FSR1)."
+            } else {
+                "Fallout4 camera jitter follows the engine's TAA sample."
+            }
+            .to_owned(),
+        ));
+    }
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn rsf_fallout4_render_begin_world(caller: usize, ordinary_world: bool) -> bool {
     let cpu = current_identity();

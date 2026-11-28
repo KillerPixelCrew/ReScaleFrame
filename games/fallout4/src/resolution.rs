@@ -433,6 +433,27 @@ fn output_size(pass: &rsf_game_render_pass) -> [u32; 2] {
     [pass.camera.output_width, pass.camera.output_height]
 }
 
+/// The engine's TAA jitter pair, written each world frame by the temporal update (+182d580) at
+/// the end of WorldBegin and read by the camera builder (+182d750, only with State+ac set) and the
+/// TAA effect. The offset is fixed by the verified temporal size site, the update's two stores
+/// `movss [rdi+4], xmm7; movss [rdi+8], xmm3`.
+const JITTER: usize = 4;
+
+/// After WorldBegin: clears this frame's engine jitter when the host's plan takes none (FSR1,
+/// `rsf_game_render_config::unjittered`). Returns whether the plan was unjittered; the temporal
+/// update writes the pair again next frame, so a temporal plan simply stops clearing it.
+pub(crate) fn follow_plan_jitter(host: &rsf_game_host_services) -> Option<bool> {
+    let mut config = rsf_game_render_config::request();
+    if query_config(host, &mut config) != 1 {
+        return None;
+    }
+    let unjittered = config.unjittered();
+    if unjittered && !write(state_at(image()) + JITTER, &[0.0f32; 2]) {
+        return None;
+    }
+    Some(unjittered)
+}
+
 /// The host's render configuration: 1 when read, 0 when unbound or refused, -1 when it threw.
 pub(crate) fn query_config(
     host: &rsf_game_host_services,

@@ -50,9 +50,15 @@ static void observe_world_begin(void)
     const uintptr_t caller = RSF_FALLOUT4_CALLER();
     const bool previous = ordinary_world;
     RSF_FOREIGN_TRY {
-        if (rsf_fallout4_render_begin_world(caller, ordinary_world)) ordinary_world = true;
+        const bool admitted = rsf_fallout4_render_begin_world(caller, ordinary_world);
+        if (admitted) ordinary_world = true;
         SetLastError(error);
         world_begin();
+        if (admitted) {
+            const DWORD native_error = GetLastError();
+            rsf_fallout4_render_after_world();
+            SetLastError(native_error);
+        }
     }
     RSF_FOREIGN_FINALLY {
         ordinary_world = previous;

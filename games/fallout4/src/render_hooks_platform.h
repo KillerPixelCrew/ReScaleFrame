@@ -38,6 +38,7 @@ RSF_FALLOUT4_RENDER_ASSERT(sizeof(NativePrepassCall) == 48 && offsetof(NativePre
 
 // The Rust seams each detour calls around its original.
 bool rsf_fallout4_render_begin_world(uintptr_t caller, bool ordinary_world);
+void rsf_fallout4_render_after_world(void);
 void rsf_fallout4_render_after_viewport(uintptr_t caller, uintptr_t manager, bool enabled);
 void rsf_fallout4_render_before_dynamic_resolution(void);
 void rsf_fallout4_render_after_dynamic_resolution(uintptr_t caller, uintptr_t manager);
