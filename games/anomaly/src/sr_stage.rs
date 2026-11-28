@@ -526,6 +526,8 @@ struct State {
     published: JitterState,
     no_world_mark: u64,
     jitter_enabled: bool,
+    // Whether the Runtime's selected backend resolves jitter, as last seen (stage 5).
+    backend_jitters: bool,
     sequence: JitterSequence,
     frame_camera: rsf_anomaly_sr_camera,
     previous_camera: rsf_anomaly_sr_camera,
@@ -565,6 +567,7 @@ impl Default for State {
             published: default_jitter(),
             no_world_mark: u64::MAX,
             jitter_enabled: false,
+            backend_jitters: true,
             sequence: JitterSequence::new(),
             frame_camera: Default::default(),
             previous_camera: Default::default(),
@@ -1137,6 +1140,7 @@ impl Stage {
         // Without that slot (geometry hooks refused) the weapon would shimmer against the world, so jitter stays off.
         state.sequence = JitterSequence::new();
         self.reset_jitter(state);
+        state.backend_jitters = true;
         state.no_world_mark = u64::MAX;
         state.jitter_enabled = temporal(stage) && leaf!(p, geometry_active());
         if temporal(stage) && !state.jitter_enabled {
@@ -1458,8 +1462,26 @@ impl Stage {
         state: &mut State,
         facts: &mut rsf_anomaly_sr_frame_facts,
     ) -> (rsf_anomaly_sr_jitter_sample, bool) {
+        // Stage 5 jitters only for a backend that resolves jitter: FSR1 has no history and takes
+        // an unjittered frame (rsf_game_sys::sampling::backend_jitters). A change either way
+        // restarts the sequence and the published jitter.
+        let backend_jitters = state.config.stage != 5 || leaf!(self.platform(), driver_jitters());
+        if backend_jitters != state.backend_jitters {
+            state.backend_jitters = backend_jitters;
+            state.sequence = JitterSequence::new();
+            self.reset_jitter(state);
+            self.say(
+                state,
+                if backend_jitters {
+                    "Anomaly SR stage 5: the selected backend takes jitter; Halton jitter resumes."
+                } else {
+                    "Anomaly SR stage 5: the selected backend takes no jitter (FSR1); the camera stays unjittered."
+                },
+            );
+        }
         if !temporal(state.config.stage)
             || facts.scope
+            || !backend_jitters
             || !state.jitter_enabled
             || !self.live.jitter.load(Ordering::Relaxed)
         {

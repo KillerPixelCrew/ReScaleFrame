@@ -57,6 +57,10 @@ pub(crate) fn plan(ow: u32, oh: u32) -> Option<[u32; 2]> {
     rsf_anomaly_sr_plan(&DRIVER.0, ow, oh)
 }
 
+pub(crate) fn jitters() -> bool {
+    rsf_anomaly_sr_jitters(&DRIVER.0)
+}
+
 pub(crate) unsafe fn boundary(width: u32, height: u32) {
     #[allow(unused_unsafe)] // the test fake is safe
     let device = unsafe { crate::sr_stage::leaves::device() };

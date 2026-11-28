@@ -762,7 +762,7 @@ pub(crate) mod leaves {
     pub(crate) use crate::sr_temporal::stage_bridge::{
         bind as driver_bind, boundary as driver_boundary, configure as configured,
         count_prepared as driver_count_prepared, enabled as driver_enabled,
-        evaluate as driver_evaluate, fallback as driver_fallback,
+        evaluate as driver_evaluate, fallback as driver_fallback, jitters as driver_jitters,
         output_format as driver_output_format, overlay_report as driver_overlay_report,
         plan as driver_planned, report as driver_report, request as driver_request,
         request_dump as driver_request_dump, stop as driver_stop,

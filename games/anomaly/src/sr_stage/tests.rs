@@ -26,6 +26,8 @@ struct Fake {
     jittered: bool,
     refused: bool,
     driver_enabled: bool,
+    /// The Runtime serves FSR1, which takes no jitter.
+    driver_spatial: bool,
     temporal_ready: bool,
     motion: rsf_anomaly_sr_motion_target,
     engine_frame: u32,
@@ -739,6 +741,25 @@ fn live_jitter_off_skips_the_sample() {
     driver.prepare(null_mut());
     assert_eq!(driver.lock().sequence.frames, 0);
     assert!(!driver.jitter().applied);
+}
+
+#[test]
+fn stage_five_keeps_the_camera_unjittered_while_the_runtime_serves_fsr1() {
+    let driver = installed(5);
+    fake(|f| f.driver_spatial = true);
+    driver.prepare(null_mut());
+    assert_eq!(driver.lock().sequence.frames, 0);
+    assert!(!driver.jitter().applied);
+    let said = |text: &str| fake(|f| f.logs.iter().filter(|l| l.contains(text)).count());
+    assert_eq!(said("takes no jitter (FSR1)"), 1);
+    driver.prepare(null_mut());
+    assert_eq!(said("takes no jitter (FSR1)"), 1, "said on the change only");
+    // Back to a temporal backend: jitter resumes from a fresh sequence.
+    fake(|f| f.driver_spatial = false);
+    driver.prepare(null_mut());
+    assert_eq!(driver.lock().sequence.frames, 1);
+    assert!(driver.jitter().applied);
+    assert_eq!(said("Halton jitter resumes"), 1);
 }
 
 #[test]
@@ -1634,6 +1655,9 @@ pub(crate) mod leaves {
     }
     pub(crate) fn driver_planned(_: u32, _: u32) -> Option<[u32; 2]> {
         None
+    }
+    pub(crate) fn driver_jitters() -> bool {
+        !fake(|f| f.driver_spatial)
     }
     pub(crate) fn driver_request_dump(_: *const c_char) -> bool {
         false

@@ -904,6 +904,18 @@ fn rsf_anomaly_sr_plan(driver: &Driver, ow: u32, oh: u32) -> Option<[u32; 2]> {
     .then_some(render)
 }
 
+// Whether the backend the pipeline serves resolves camera jitter: the running pipeline's, or the
+// applied selection before it runs. FSR1 does not, and an unresolved Auto waits for the pipeline.
+fn rsf_anomaly_sr_jitters(driver: &Driver) -> bool {
+    let status = driver.published().status;
+    let backend = if status.running && status.pipeline.running != 0 {
+        status.pipeline.backend
+    } else {
+        status.applied.backend
+    };
+    rsf_game_sys::sampling::backend_jitters(backend)
+}
+
 unsafe fn rsf_anomaly_sr_boundary(driver: &Driver, device: Raw, ow: u32, oh: u32) {
     driver.boundary(unsafe { &mut *driver.render.get() }, device, [ow, oh]);
 }
