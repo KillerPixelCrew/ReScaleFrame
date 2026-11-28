@@ -158,6 +158,10 @@ struct DeviceRegistration {
     present: Option<[Handle; 2]>,
     route: Route,
     initialized: bool,
+    log: crate::input_dump::Log,
+    // Each shared-token outcome below is logged once per registration.
+    borrowed_newest: AtomicBool,
+    no_frame: AtomicBool,
     resources: Option<RegistrationResources>,
 }
 
@@ -214,6 +218,9 @@ impl DeviceRegistration {
             present: None,
             route,
             initialized: false,
+            log: crate::input_dump::Log::new(setup.log, setup.log_user),
+            borrowed_newest: AtomicBool::new(false),
+            no_frame: AtomicBool::new(false),
             resources: Some(RegistrationResources {
                 device: unsafe { com_ref::retain(device) },
                 _module: lease,
@@ -270,7 +277,7 @@ impl DeviceRegistration {
                 }?);
             }
         }
-        let log = crate::input_dump::Log::new(setup.log, setup.log_user);
+        let log = registration.log;
         if support != 0 {
             log.say(&format!(
                 "DLSS native D3D12 support query returned Streamline result {support}"
@@ -300,9 +307,28 @@ impl DeviceRegistration {
     unsafe fn token(&self, frame_id: u64, engine_token: Handle) -> Result<NonNull<c_void>, i32> {
         let token = match self.route {
             Route::BorrowedEngine => engine_token,
-            Route::Shared(host) => unsafe {
-                crate::streamline_host::rsf_streamline_host_token(host.as_ptr().cast(), frame_id)
-            },
+            Route::Shared(host) => {
+                match unsafe { crate::streamline_host::sr_token(host.as_ptr().cast(), frame_id) } {
+                    Some(token) => {
+                        if !token.own && !self.borrowed_newest.swap(true, Ordering::Relaxed) {
+                            self.log.say(&format!(
+                                "DLSS SR frame {frame_id} has no Streamline frame token of its own; \
+                                 evaluating on the newest live frame token of the shared host."
+                            ));
+                        }
+                        token.handle.as_ptr()
+                    }
+                    None => {
+                        if !self.no_frame.swap(true, Ordering::Relaxed) {
+                            self.log.say(
+                                "DLSS SR refused on the shared Streamline host: it holds no live \
+                                 frame token (no CPU frame has begun); native upscaling retained.",
+                            );
+                        }
+                        null_mut()
+                    }
+                }
+            }
             Route::Owned => {
                 let token = self.entries.get_new_frame_token.expect("core entry");
                 let mut frame = std::ptr::null();

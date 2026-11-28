@@ -500,6 +500,34 @@ pub(crate) unsafe extern "C" fn rsf_streamline_host_token(host: *mut Host, id: u
         .map_or(null_mut(), |token| token.handle.as_ptr())
 }
 
+/// The SDK token super resolution evaluates with, and whether it is the source frame's own.
+pub(crate) struct SrToken {
+    pub(crate) handle: NonNull<c_void>,
+    pub(crate) own: bool,
+}
+
+/// DLSS SR keeps its constants and tags on its own viewport, so any live SDK frame carries them;
+/// only generation and latency need the exact source frame. The source frame's token when the
+/// latency owner holds one, else the newest one it holds. None while it holds no frame at all.
+pub(crate) unsafe fn sr_token(host: *mut Host, id: u64) -> Option<SrToken> {
+    let host = unsafe { host.as_ref() }?;
+    sr_token_of(&host.frames().tokens, id)
+}
+
+fn sr_token_of(tokens: &[Option<Token>], id: u64) -> Option<SrToken> {
+    let live = tokens.iter().flatten();
+    if let Some(own) = live.clone().find(|token| id != 0 && token.id == id) {
+        return Some(SrToken {
+            handle: own.handle,
+            own: true,
+        });
+    }
+    live.max_by_key(|token| token.index).map(|newest| SrToken {
+        handle: newest.handle,
+        own: false,
+    })
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rsf_streamline_host_begin(host: *mut Host, id: u64) -> i32 {
     unsafe { host.as_ref() }.map_or(INVALID, |host| begin(host, id))
@@ -1027,4 +1055,47 @@ unsafe extern "C" fn rsf_streamline_host_native(host: *mut Host, proxy: Handle) 
         return null_mut();
     }
     unsafe { host.as_ref() }.map_or(null_mut(), |host| unsafe { host.alias(proxy) })
+}
+
+#[cfg(test)]
+mod sr_token_tests {
+    use super::*;
+
+    fn token(id: u64, index: u32, handle: usize) -> Option<Token> {
+        Some(Token {
+            id,
+            handle: NonNull::new(handle as *mut c_void).unwrap(),
+            index,
+            common: [false; 2],
+            markers: 0,
+            controller_sampled: false,
+            ping_sampled: false,
+            sleep_claimed: false,
+        })
+    }
+
+    #[test]
+    fn the_source_frame_keeps_its_own_token() {
+        let tokens = [token(40, 7, 0x70), None, token(41, 8, 0x80)];
+        let found = sr_token_of(&tokens, 40).unwrap();
+        assert!(found.own);
+        assert_eq!(found.handle.as_ptr() as usize, 0x70);
+    }
+
+    #[test]
+    fn a_frame_without_its_own_token_uses_the_newest_live_one() {
+        // The latency owner retired or never minted frame 39; frame 41 is the newest it holds.
+        let tokens = [token(41, 8, 0x80), token(40, 7, 0x70), None];
+        let found = sr_token_of(&tokens, 39).unwrap();
+        assert!(!found.own);
+        assert_eq!(found.handle.as_ptr() as usize, 0x80);
+        // A frame without CPU identity has id 0 and never matches a slot exactly.
+        assert!(!sr_token_of(&tokens, 0).unwrap().own);
+    }
+
+    #[test]
+    fn no_live_frame_means_no_token() {
+        let tokens: [Option<Token>; TOKEN_SLOTS] = [None; TOKEN_SLOTS];
+        assert!(sr_token_of(&tokens, 40).is_none());
+    }
 }
