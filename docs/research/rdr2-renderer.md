@@ -1,5 +1,71 @@
 # Red Dead Redemption 2 renderer research
 
+## Overlay present, neither SR nor FG active, 28 November 2026
+
+Question: the user's run showed the RSF overlay but no visible SR or FG. Evidence is the last
+session of `ReScaleFrame/rdr2.log` (from `RDR2 ASI entry started` at tick 251642406; Runtime
+26.11, ASI/plugin 25.11, ScriptHook not installed, `[RDR2] SRQuality=2`). Source review only;
+no game run was made for this note.
+
+**DLSS SR returns NOT_READY every frame (confirmed from source and log).** SR context backend 1
+evaluated at frame 1608 with result -8 and the result never changed until backend 2 replaced it
+at frame 3780. The host logs evaluation and dispatch results only on change, and
+`Normalized motion samples` lines (one per diagnostic evaluation) continue through frame 5043,
+so DLSS was retried every frame, not parked. FG had already selected DLSS-G, so the SR context
+borrowed that Streamline host (`Route::Shared`) and asked it for the token of the SR record's
+frame (`rsf_streamline_host_token`). Only the CPU latency owner mints those tokens, keyed by its
+source frame; a frame it never minted, or already retired or aborted, has none, and the shared
+route returned NOT_READY without saying why. The last C++ build (9f372329
+`dlss_native12.cpp:253`) had the same exact lookup, so this is not a port regression. Which
+of RDR2's frames lacked a token is not measured. Correction: DLSS SR on a shared host now
+evaluates on the source frame's own token, else on the newest live token of the host (SR's
+constants and tags live on its own viewport), and names both cases once in the log.
+
+**Non-DLSS SR replaced the game's output; the input size followed the saved quality
+(confirmed from source).** `sr12.rs` copies the accepted output into the game's DLSS output
+resource and the adapter returns NGX success without the native call. Dispatch result 0 was
+logged once at frame 3780 and never changed, so every later dispatch was accepted. The input
+carrier is pinned from `[RDR2] SRQuality` at start (`DLSS=4->3 quality=1->1` is selector index 3,
+RAGE Balanced mode 1, for RSF quality 2), and 1485x928 is Balanced at 2560x1600. Live quality
+changes need ScriptHook's game fiber (`script_input.rs`), which was absent; the adapter said only
+that the input guard was unavailable. The same Balanced input upscaled by another vendor looks
+close to the game's own DLSS, which matches the report. Correction: that log line now states that
+quality changes apply at the next start and the quality in use. Applying quality live without
+ScriptHook needs a verified game-thread caller for the engine's reconfiguration; not attempted.
+
+**No window pass ever reached FG (confirmed from log; the marker order is inferred).** Every
+`Native renderer FG` row has source 0 and view 0, so the presented buffer's window slot was
+never filled; reason 2 is `RSF_NATIVE_FG_REASON_NOT_PREPARED`. The render host logs its first
+eight window passes (`Native renderer scene/Present frame=`) unconditionally, and the session
+has none. The Rust port (abe09446) captured a receipt in the DXGI Present observer after
+Present returned and consumed it at RAGE marker 4, which it named PRESENT_END. The wrapper at
+`+26d4674` forwards the NV marker numbering: the present path emits 4, 5, 3 (PRESENT_START,
+PRESENT_END, RENDERSUBMIT_END; seen in this log and in the static review above). Marker 4
+therefore precedes Present and always consumed the previous frame's receipt, whose buffer never
+equals the current scene's. The C++ adapter (9f372329 `scene_boundary.cpp` `marker`) published
+the window at marker 4 against `GetCurrentBackBufferIndex`, before Present, which is when the
+presentation owner pairs a window with its Present. Correction: the adapter publishes at
+PRESENT_START again and names each withheld window once (no accepted SR for the frame, scene
+blit unmatched, older swapchain generation, different buffer).
+
+The `render-owner` failure (`result=-8 detail=0x1`) is `native_fg_cpu.rs` `start_render_marker`
+finding its ledger frame already failed when render began; detail 1 is that fixed case, and the
+stage is logged once per process. What failed frame 3780 earlier is not in the log. The FG row's
+`cpu`/`simulation` columns described CPU slot 0, not a real frame, because source was 0. The
+row now carries `missing=`, the first absent admission fact (window, inputs, submission,
+slot-busy, present-buffer, or the CPU gap: begin, generation, unpaced, failed, latency, facts,
+simulation, substitute-input), logged whenever it changes.
+
+Audit follow-ups: F9/D4 (every sourced frame reported as gameplay) and F10 (masks) are
+correctness work but do not keep FG off; F14 is the D3D11 native-present path and does not
+apply to this D3D12 bridge session. None of them is this gap.
+
+A run with these builds must show: `DLSS SR frame ... evaluating on the newest live frame token`
+at most once, then `Native renderer RSF SR evaluation result=0` with backend 1 and no
+`RDR2 native DLSS fallback`; `Native renderer scene/Present frame=... submitted=1
+surface_match=1`; FG rows with `source` non-zero and `missing=none` once generation runs, or the
+named missing fact and any `RDR2 window pass withheld` line if it does not.
+
 ## Runtime quality presets and shared overlay, 26 October 2026
 
 **Implemented and game-tested:** DLAA/Native, Quality, Balanced, Performance and Ultra Performance

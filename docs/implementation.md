@@ -197,6 +197,15 @@ status, Editor preview); FG providers and
 the overlay in both. Rule 5 F9 (RDR2 screen class) and F10 (RDR2 masks) wait for a game run; the Unity package
 host's generation install still happens in the integration (see the audit's F4).
 
+## RDR2 overlay without SR or FG, 28 November 2026
+
+Built and unit-tested, not game-tested. [Research](research/rdr2-renderer.md#overlay-present-neither-sr-nor-fg-active-28-november-2026).
+DLSS SR on a shared D3D12 Streamline host falls back to the host's newest live frame token when the SR frame has
+none, and names that and the no-token refusal once (core, every D3D12 game). The RDR2 adapter publishes its window
+pass at RAGE's PRESENT_START marker again, before Present, and names withheld windows. FG rows name the first
+missing admission fact (`missing=`). Without ScriptHook the log states that SR quality applies at the next start.
+Checks: `cargo test -p rsf-orchestrator --lib` (447 passed), `cargo test -p rsf-rdr2`, Clippy and rustfmt on both.
+
 ## Overlay parity across games, 25 November 2026
 
 Built and unit-tested, not game-run. Every game's overlay now offers the same controls and values, and a value
