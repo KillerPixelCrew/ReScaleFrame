@@ -53,7 +53,7 @@ use rsf_game_sys::{
     rsf_d3d11_auxiliary_surface as Surface, rsf_d3d11_host_capture, rsf_d3d11_reduced_frame,
     rsf_game_host_services, rsf_game_render_config, rsf_game_render_pass, rsf_result,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr::null_mut;
 use std::sync::Mutex;
@@ -483,10 +483,30 @@ impl World {
 thread_local! {
     // Each detour borrows the World for its Rust step only; the originals run outside it.
     static WORLD: RefCell<World> = RefCell::new(World::new());
+    // The step that holds the World, named when a nested step is refused.
+    static HOLDER: Cell<&'static str> = const { Cell::new("") };
 }
 
-fn with_world<R>(step: impl FnOnce(&mut World) -> R) -> R {
-    WORLD.with_borrow_mut(step)
+/// Runs `step` on this thread's World. A step entered while another step on this thread still
+/// holds the World (a call made inside a step reached a detour again) is refused with `refused`
+/// instead of panicking across the native boundary; the first refusal names both steps.
+fn with_world<R>(name: &'static str, refused: R, step: impl FnOnce(&mut World) -> R) -> R {
+    WORLD.with(|world| {
+        let Ok(mut world) = world.try_borrow_mut() else {
+            static REPORTED: AtomicBool = AtomicBool::new(false);
+            if !REPORTED.swap(true, Relaxed) {
+                report(&message(format!(
+                    "Fallout4 render step {name} refused: re-entered on this thread while {} holds its World.",
+                    HOLDER.get()
+                )));
+            }
+            return refused;
+        };
+        let outer = HOLDER.replace(name);
+        let result = step(&mut world);
+        HOLDER.set(outer);
+        result
+    })
 }
 
 fn raw<T: Interface>(object: &Option<T>) -> *mut c_void {
@@ -659,7 +679,7 @@ fn drain_auxiliaries(world: &mut World) -> bool {
 /// WINDOW then FRAME, retire recovery, drain auxiliaries, finish the resolution source and reset
 /// the World only when no obligation remains.
 pub(crate) fn finish_scope() {
-    with_world(|world| {
+    with_world("finish_scope", (), |world| {
         if world.cpu.source == 0 {
             return;
         }
@@ -1387,7 +1407,7 @@ fn emit_hudless(world: &mut World) {
 #[unsafe(no_mangle)]
 extern "C" fn rsf_fallout4_render_begin_world(caller: usize, ordinary_world: bool) -> bool {
     let cpu = current_identity();
-    with_world(|world| {
+    with_world("begin_world", false, |world| {
         let admitted = live()
             && caller == address(Site::WorldCall)
             && cpu.session == bound().services.session_id
@@ -1421,7 +1441,7 @@ extern "C" fn rsf_fallout4_render_begin_world(caller: usize, ordinary_world: boo
 extern "C" fn rsf_fallout4_render_after_viewport(caller: usize, manager: usize, enabled: bool) {
     let base = image();
     let targets = manager == base + rva(Site::Targets);
-    with_world(|world| {
+    with_world("after_viewport", (), |world| {
         if targets && !resolution::native_viewport(enabled) {
             world.refused = true;
             diagnostic(
@@ -1438,7 +1458,7 @@ extern "C" fn rsf_fallout4_render_after_viewport(caller: usize, manager: usize, 
 /// Before the original DR writer: an open FRAME drops its depth snapshot.
 #[unsafe(no_mangle)]
 extern "C" fn rsf_fallout4_render_before_dynamic_resolution() {
-    with_world(|world| {
+    with_world("before_dynamic_resolution", (), |world| {
         if world.frame_open {
             world.depth_snapshot = NO_SNAPSHOT;
         }
@@ -1455,7 +1475,7 @@ extern "C" fn rsf_fallout4_render_before_dynamic_resolution() {
 extern "C" fn rsf_fallout4_render_after_dynamic_resolution(caller: usize, manager: usize) {
     let base = image();
     let targets = manager == base + rva(Site::Targets);
-    with_world(|world| {
+    with_world("after_dynamic_resolution", (), |world| {
         let overlapping = targets && resolution_busy();
         if overlapping {
             world.raster_refused = true;
@@ -1507,7 +1527,7 @@ extern "C" fn rsf_fallout4_render_before_prepass(
     depth: u32,
     call: &mut PrepassCall,
 ) {
-    with_world(|world| {
+    with_world("before_prepass", (), |world| {
         // FRAME admission records the ordinary parent beyond WorldBegin's return.
         let selected = (live() || world.recovery.token != 0)
             && depth == 1
@@ -1544,7 +1564,7 @@ extern "C" fn rsf_fallout4_render_after_prepass(call: &PrepassCall) {
     if !call.selected {
         return;
     }
-    with_world(|world| {
+    with_world("after_prepass", (), |world| {
         if !(live() || world.recovery.token != 0)
             || !world.frame_open
             || !world.submission_open
@@ -1573,7 +1593,7 @@ extern "C" fn rsf_fallout4_render_after_prepass(call: &PrepassCall) {
 #[unsafe(no_mangle)]
 extern "C" fn rsf_fallout4_render_enter_imagespace(caller: usize) -> bool {
     let base = image();
-    with_world(|world| {
+    with_world("enter_imagespace", false, |world| {
         let selected = !world.in_imagespace
             && world.frame_open
             && ((live() && world.same_source()) || world.recovery.token != 0)
@@ -1592,7 +1612,7 @@ extern "C" fn rsf_fallout4_render_enter_imagespace(caller: usize) -> bool {
 /// imagespace.
 #[unsafe(no_mangle)]
 extern "C" fn rsf_fallout4_render_leave_imagespace() {
-    with_world(|world| {
+    with_world("leave_imagespace", (), |world| {
         if !retire(world) {
             diagnostic(c"Fallout4 reduced recovery remains owned after imagespace; next reduction blocked.");
         }
@@ -1635,7 +1655,7 @@ extern "C" fn rsf_fallout4_render_before_effects(
     if caller != base + rva(Site::EffectsCall) || (first, last, mode, flags) != (0, 13, 1, 1) {
         return false;
     }
-    with_world(|world| {
+    with_world("before_effects", false, |world| {
         if !world.in_imagespace
             || !world.frame_open
             || world.cpu.source == 0
@@ -1667,7 +1687,7 @@ extern "C" fn rsf_fallout4_render_before_effects(
 /// owned recovery token (its VATS original), then drain open auxiliaries.
 #[unsafe(no_mangle)]
 extern "C" fn rsf_fallout4_render_after_effects(admitted: &CpuIdentity) {
-    with_world(|world| {
+    with_world("after_effects", (), |world| {
         if !world.in_imagespace || !world.frame_open || world.cpu != *admitted {
             return;
         }
@@ -1687,7 +1707,8 @@ extern "C" fn rsf_fallout4_render_after_effects(admitted: &CpuIdentity) {
 #[unsafe(no_mangle)]
 extern "C" fn rsf_fallout4_render_gate_taa(original: bool) -> bool {
     static RECEIPTS: AtomicU32 = AtomicU32::new(0);
-    with_world(|world| {
+    // A refused step keeps the native answer.
+    with_world("gate_taa", original, |world| {
         let excluded = world.in_imagespace
             && world.full_output_resolved
             && if world.raster_snapshot.raster_valid {
@@ -1777,7 +1798,7 @@ extern "C" fn rsf_fallout4_render_before_present(
     if caller != base + rva(Site::PresentCall) || renderer != base + rva(Site::PresentRenderer) {
         return false;
     }
-    with_world(|world| {
+    with_world("before_present", false, |world| {
         if !world.submission_open {
             return false;
         }
@@ -1826,3 +1847,23 @@ extern "C" fn rsf_fallout4_render_after_present(phase: &CpuIdentity) {
 }
 
 const _: () = assert!(size_of::<PrepassCall>() == 48 && size_of::<CpuIdentity>() == 40);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The 28 Nov run aborted on "RefCell already borrowed": a detour step entered while another
+    // step on the same thread held the World. The nested step is refused, the outer one finishes.
+    #[test]
+    fn a_nested_world_step_is_refused_and_the_outer_step_keeps_the_world() {
+        let nested = with_world("outer", 0, |world| {
+            world.refused = false;
+            let inner = with_world("inner", 7, |_| 1);
+            world.refused = true;
+            inner
+        });
+        assert_eq!(nested, 7);
+        assert!(with_world("next", false, |world| world.refused));
+        assert_eq!(HOLDER.get(), "");
+    }
+}
