@@ -33,6 +33,7 @@ type MarkerFn = unsafe extern "C" fn(u32, u64) -> bool;
 type OutputFn = unsafe extern "C" fn(*mut c_void, *mut c_void, u32) -> usize;
 type SleepFn = unsafe extern "C" fn() -> bool;
 type ModeFn = unsafe extern "C" fn(*mut c_void, *const c_void) -> i32;
+type JitterFn = unsafe extern "C" fn(*mut [f32; 2]) -> *mut [f32; 2];
 
 /// Native marker kinds 0..=6 share the SDK latency marker numbering: the wrapper passes its kind
 /// to NV_LATENCY_MARKER_PARAMS unchanged, and the present path emits 4, 5, then 3.
@@ -59,6 +60,9 @@ static ORIGINAL_MARKER: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static ORIGINAL_OUTPUT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static ORIGINAL_SLEEP: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static ORIGINAL_MODE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+static ORIGINAL_JITTER: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+// The last jitter decision logged: 0 none yet, 1 native jitter, 2 suppressed.
+static JITTER_STATE: AtomicU32 = AtomicU32::new(0);
 
 /// Window passes withheld at PRESENT_START, one bit per named reason, each logged once.
 static WINDOW_REFUSALS: AtomicU32 = AtomicU32::new(0);
@@ -218,6 +222,35 @@ unsafe extern "C" fn sleep() -> bool {
         Some(native) => unsafe { native() },
         None => false,
     }
+}
+
+/// The game's per-frame camera jitter (+5a6a38 in 1.0.1491.50). It zeroes its two-float result,
+/// then copies the current sample of the active DLSS state, else FSR2, else TAA. The same result
+/// reaches the projection (pixel-jitter setter caller +31827d) and the upscaler evaluate
+/// (+5c7c57, scaled to the DLSS/FSR2 carrier RSF replaces). For a plan whose backend takes no
+/// jitter (FSR1) it is zero, so the frame is drawn and reported unjittered.
+unsafe extern "C" fn jitter(out: *mut [f32; 2]) -> *mut [f32; 2] {
+    let _scope = Scope::enter(&READERS);
+    let result = match unsafe { trampoline::<JitterFn>(&ORIGINAL_JITTER) } {
+        Some(native) => unsafe { native(out) },
+        None => out,
+    };
+    let suppressed =
+        ACTIVE.load(Ordering::SeqCst) && HOST.get().is_some_and(|host| host.jitter_suppressed());
+    if suppressed && !result.is_null() {
+        unsafe { result.write([0.0; 2]) };
+    }
+    let state = if suppressed { 2 } else { 1 };
+    if JITTER_STATE.swap(state, Ordering::Relaxed) != state
+        && let Some(host) = HOST.get()
+    {
+        host.log(if suppressed {
+            "RDR2 camera jitter off: the selected backend takes no jitter (FSR1)."
+        } else {
+            "RDR2 camera jitter follows the game's DLSS/FSR2/TAA sample."
+        });
+    }
+    result
 }
 
 unsafe extern "C" fn mode(device: *mut c_void, parameters: *const c_void) -> i32 {
@@ -538,7 +571,7 @@ struct Hook {
 }
 
 /// Creation order; rollback runs in reverse.
-fn hooks() -> [Hook; 5] {
+fn hooks() -> [Hook; 6] {
     [
         Hook {
             site: Site::Output,
@@ -564,6 +597,11 @@ fn hooks() -> [Hook; 5] {
             site: Site::Mode,
             detour: mode as *const c_void,
             original: &ORIGINAL_MODE,
+        },
+        Hook {
+            site: Site::Jitter,
+            detour: jitter as *const c_void,
+            original: &ORIGINAL_JITTER,
         },
     ]
 }
@@ -637,6 +675,7 @@ pub(crate) fn start() -> bool {
         Site::Marker,
         Site::Sleep,
         Site::Mode,
+        Site::Jitter,
         Site::Blit,
     ]
     .iter()
@@ -645,7 +684,13 @@ pub(crate) fn start() -> bool {
         return true;
     }
     ACTIVE.store(false, Ordering::SeqCst);
-    for site in [Site::Marker, Site::Output, Site::Sleep, Site::Mode] {
+    for site in [
+        Site::Marker,
+        Site::Output,
+        Site::Sleep,
+        Site::Mode,
+        Site::Jitter,
+    ] {
         platform::disable(image.wrapping_add(rva(site)));
     }
     false
@@ -673,6 +718,7 @@ pub(crate) fn stop() -> bool {
         Site::Output,
         Site::Sleep,
         Site::Mode,
+        Site::Jitter,
     ]
     .map(|site| image.wrapping_add(rva(site)));
     if !unsafe { platform::input_unhook() }

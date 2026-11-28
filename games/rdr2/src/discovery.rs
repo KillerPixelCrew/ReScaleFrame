@@ -61,6 +61,8 @@ pub(crate) enum Site {
     FrameTime,
     RenderInput,
     RenderOutput,
+    /// The per-frame camera jitter generator: DLSS, FSR2 or TAA sample.
+    Jitter,
     #[cfg(feature = "research")]
     CameraFsr,
     #[cfg(feature = "research")]
@@ -296,6 +298,11 @@ const SIGNATURES: &[Signature] = &[
         6,
         "89 15 ?? ?? ?? ?? 8B 87 98 00 00 00 89 05 ?? ?? ?? ??",
     ),
+    // Zeroes its two-float result, then reads the DLSS, else FSR2, else TAA state's sample.
+    at(
+        "camera jitter",
+        "40 53 48 83 EC 20 83 21 00 48 8B D9 83 61 04 00 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 84 C0 74 13",
+    ),
     #[cfg(feature = "research")]
     at(
         "camera FSR upscale",
@@ -365,6 +372,7 @@ const RECORDED: &[usize] = &[
     0x59b_393c,
     0x3f0_db38,
     0x3f0_db30,
+    0x5a_6a38,
     #[cfg(feature = "research")]
     0x7b_a10c,
     #[cfg(feature = "research")]

@@ -699,10 +699,20 @@ CPU frame counter RVA `0x542904c` is an observation, not a final GPU/Present lea
 | World-transform setter | `0x26f7eb4` | `48 8b c4 48 89 58 08 48 89 78 10 55 48 8d 68 a1` |
 | Reverse-depth selector | `0x26f7474` | `48 83 ec 28 8b 05 62 8f 44 03 65 4c 8b 0c 25 58` |
 | Pixel-jitter setter | `0x26f7b1c` | `48 83 ec 28 80 b9 70 06 00 00 00 74 5f f3 0f 59` |
+| Camera jitter generator (DLSS, else FSR2, else TAA sample) | `0x5a6a38` | `40 53 48 83 ec 20 83 21 00 48 8b d9 83 61 04 00` |
 | Worker view setter | `0x1eb420` | `48 89 5c 24 08 48 89 74 24 10 57 48 83 ec 20 65` |
 | Job worker | `0x2d2687c` | `48 89 5c 24 08 48 89 6c 24 20 56 57 41 54 41 56` |
 
 Full static instructions: `.local/rdr2-tools/camera-static-20261025.json`.
+Camera jitter, read in the 25 October dump on 29 November 2026 (capstone, no database): the
+setter returns unless byte `+0x670` is set and otherwise stores `x*-2/round(w)` at `+0x664` and
+`2y/round(h)` at `+0x668`, then rebuilds the projection (`0x26f63fc`). Of its 17 callers only
+`0x31828f` and `0x5fe1ce` pass a non-zero pair. `0x31828f` takes it from the generator
+`0x5a6a38`, which zeroes its two-float result, then copies the current sample of the active DLSS
+state (`0x45913a0`, reader `0x7bf05c`), else FSR2 (`0x4591a60`, `0x7bf0b4`), else TAA
+(`0x3f28fe0`, `0x7bf104`). The same result reaches the upscaler evaluate at `0x5c7c57` (scaled,
+then `0x7ac044` with the DLSS state). `scene.rs` hooks the generator and writes zero for an FSR1
+plan, so projection and carrier parameters stay unjittered and in agreement.
 Only the two thunk entries are hooked by the probe. Producer execution was not directly traced.
 DLSS return is `0x5c7d89`; historical FSR return `0x5c8057`; job dispatch return `0x2d26a07`.
 

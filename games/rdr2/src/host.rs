@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! Host services leased by the orchestrator between prepare and a successful stop.
 use rsf_game_sys::{
-    rsf_game_cpu_event, rsf_game_host_services, rsf_game_latency_event, rsf_game_render_feedback,
-    rsf_game_render_pass,
+    rsf_game_cpu_event, rsf_game_host_services, rsf_game_latency_event, rsf_game_render_config,
+    rsf_game_render_feedback, rsf_game_render_pass,
 };
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
@@ -72,6 +72,17 @@ impl Host {
         };
         unsafe { report(self.0.user, event) };
         true
+    }
+
+    /// The host's current plan says to draw without camera jitter
+    /// (`rsf_game_render_config::unjittered`: an enabled FSR1 plan; no plan keeps the game's own).
+    pub(crate) fn jitter_suppressed(&self) -> bool {
+        let Some(query) = self.0.render_config else {
+            return false;
+        };
+        let mut config = rsf_game_render_config::request();
+        let read = unsafe { query(self.0.user, &mut config) };
+        read != 0 && config.unjittered()
     }
 
     pub(crate) fn render_pass(
