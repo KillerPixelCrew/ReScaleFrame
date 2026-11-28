@@ -44,8 +44,9 @@ extern "C" {
 /* 2: a second feature for a layer at one to one, and its counts in the status.
    5: setup.standard_depth.
    6: RSF_DLSS_PIPELINE_PENDING from select_backend, and a start on a prepared backend serving
-      FSR1 until that backend commits. */
-#define RSF_DLSS_PIPELINE_ABI_VERSION 6u
+      FSR1 until that backend commits.
+   7: set_quality and resize_output return RSF_DLSS_PIPELINE_PENDING for an FSR or XeSS backend. */
+#define RSF_DLSS_PIPELINE_ABI_VERSION 7u
 
 typedef int32_t rsf_dlss_pipeline_result;
 #define RSF_DLSS_PIPELINE_OK ((rsf_dlss_pipeline_result)0)
@@ -330,13 +331,21 @@ RSF_RUNTIME_API void rsf_dlss_pipeline_set_colour_transport(uint32_t enabled);
 RSF_RUNTIME_API rsf_dlss_pipeline_result rsf_dlss_pipeline_set_sharpening(const rsf_sharpening_options*);
 RSF_RUNTIME_API rsf_dlss_pipeline_result rsf_dlss_pipeline_set_preset(uint32_t preset);
 
+/* DLSS and FSR1 change quality in the call. An FSR or XeSS backend fixes its quality when its
+   context is created, so the change is prepared like `rsf_dlss_pipeline_select_backend` prepares a
+   backend: RSF_DLSS_PIPELINE_PENDING, the active context serving until the new one commits, and
+   the active render size written. */
 RSF_RUNTIME_API rsf_dlss_pipeline_result rsf_dlss_pipeline_set_quality(rsf_dlss_quality quality,
                                                                        uint32_t* render_width,
                                                                        uint32_t* render_height);
 
 /* Change the output extent on the graphics execution owner. Prepares the replacement texture
    and active backend before committing. Refusal preserves the current configuration. Input
-   planning is returned for the next engine-owned view; history resets on the new output. */
+   planning is returned for the next engine-owned view; history resets on the new output.
+   With an FSR or XeSS backend the context for the new output is prepared off the render thread:
+   RSF_DLSS_PIPELINE_PENDING, and the output texture and the status's output change together when
+   it commits. Until then the status reports the old output, so a caller that requires it to match
+   keeps SR out of its frames. Call again with the same size to learn the result. */
 RSF_RUNTIME_API rsf_dlss_pipeline_result rsf_dlss_pipeline_resize_output(uint32_t output_width,
     uint32_t output_height, uint32_t* render_width, uint32_t* render_height);
 

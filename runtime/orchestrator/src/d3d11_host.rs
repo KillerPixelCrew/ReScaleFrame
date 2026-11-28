@@ -1030,9 +1030,9 @@ impl Host {
                     g.last_result = unsafe {
                         native::pipeline_quality(settings.sr_quality, null_mut(), null_mut())
                     };
-                    if g.last_result == OK {
+                    if g.last_result == OK || g.last_result == PIPELINE_PENDING {
                         g.quality = settings.sr_quality;
-                        g.reset = true;
+                        g.reset |= g.last_result == OK;
                     }
                 }
                 if g.preset != settings.dlss_preset {

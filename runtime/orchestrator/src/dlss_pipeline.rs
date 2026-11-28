@@ -425,6 +425,10 @@ struct Owned {
     // The request whose preparation was last refused, so that a caller asking again every frame
     // does not start a worker every frame.
     refused: Option<Request>,
+    // The output and quality the caller asked for last. They differ from the shared ones, which
+    // the active backend serves, while a resize or quality change of a prepared backend is built.
+    wanted_output: [u32; 2],
+    wanted_quality: u32,
     // Whether the frames offer an exposure texture, so that an alternate context is created with
     // the policy the first evaluate will ask for.
     exposure_manual: bool,
@@ -479,6 +483,8 @@ impl Owned {
             alternate: null_mut(),
             preparing: None,
             refused: None,
+            wanted_output: [0; 2],
+            wanted_quality: QUALITY_NATIVE,
             exposure_manual: false,
             last_evaluated: [0; 3],
             directories: Vec::new(),
@@ -1084,16 +1090,10 @@ impl Pipeline {
             "pipeline ready: backend {active} renders {}x{} for {width}x{height}",
             range.width, range.height
         ));
+        owned.wanted_output = [width, height];
+        owned.wanted_quality = setup.quality;
         if active != backend {
-            self.stage(
-                owned,
-                Request {
-                    backend,
-                    output: [width, height],
-                    quality: setup.quality,
-                },
-            );
-            self.settle(owned);
+            self.pursue(owned, backend);
         }
         OK
     }
@@ -2165,29 +2165,21 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
             let shared = self.shared();
             (shared.backend, shared.output)
         };
+        // A prepared backend's quality is fixed when its vendor context is created: the new one
+        // is prepared like a switch, and the active one serves until it commits.
+        if prepared(backend) {
+            o.wanted_quality = quality;
+            return unsafe { self.pursue_written(o, None, width_out, height_out) };
+        }
         let range = if backend == RSF_SR_SPATIAL {
             Range::spatial(output, quality)
-        } else if backend != RSF_SR_DLSS {
-            let mut range = Range::alternate(output);
-            if unsafe {
-                rsf_sr_legacy_select(
-                    o.alternate,
-                    backend,
-                    quality,
-                    &mut range.width,
-                    &mut range.height,
-                )
-            } != 0
-            {
-                return NOT_SUPPORTED;
-            }
-            range
         } else {
             match unsafe { self.plan_dlss(output, quality) } {
                 Ok(plan) => plan,
                 Err(result) => return result,
             }
         };
+        o.wanted_quality = quality;
         {
             let mut shared = self.shared();
             shared.quality = quality;
@@ -2220,47 +2212,31 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
         }
         self.settle(o);
 
+        o.wanted_output = [width, height];
         let (output, current, backend, quality) = {
             let shared = self.shared();
             (shared.output, shared.range, shared.backend, shared.quality)
         };
+        /* A prepared backend's context is built for one output, and the old one cannot serve the
+        new size: the backend is prepared again for it, and the output texture changes when that
+        commits. Until then the status keeps the old output, so a caller that plans from it keeps
+        SR out of its frames instead of stalling on a context and pipeline rebuild here. */
+        if prepared(backend) {
+            return unsafe { self.pursue_written(o, None, width_out, height_out) };
+        }
         if output == [width, height] {
+            self.restage(o);
             unsafe { write_render_size(&current, width_out, height_out) };
             return OK;
         }
-        let mut range = Range::alternate([width, height]);
-        let mut next_alternate: *mut Adapter = null_mut();
-        if backend == RSF_SR_DLSS {
-            range = match unsafe { self.plan_dlss([width, height], quality) } {
+        let range = if backend == RSF_SR_DLSS {
+            match unsafe { self.plan_dlss([width, height], quality) } {
                 Ok(plan) => plan,
                 Err(result) => return result,
-            };
-        } else if backend == RSF_SR_SPATIAL {
-            range = Range::spatial([width, height], quality);
+            }
         } else {
-            // The active backend at the new output, built here: the output texture changes in this
-            // call and the old context cannot serve the new size. No warm-up: this backend's
-            // preparation built its pipelines once already, and the first evaluate's rebuild is
-            // expected to come from the driver's cache (unmeasured; see the backend's next
-            // "SR submitted successfully" line after "output resized").
-            let (mut result, created) = unsafe { o.recipe(self).create([width, height]) };
-            next_alternate = created;
-            if result == 0 {
-                result = unsafe {
-                    rsf_sr_legacy_select(
-                        next_alternate,
-                        backend,
-                        quality,
-                        &mut range.width,
-                        &mut range.height,
-                    )
-                };
-            }
-            if result != 0 || range.width == 0 || range.height == 0 {
-                unsafe { rsf_sr_legacy_destroy(next_alternate) };
-                return NOT_SUPPORTED;
-            }
-        }
+            Range::spatial([width, height], quality)
+        };
         let mut desc = TextureDesc::default();
         unsafe { leaf::texture_desc(o.output(), &mut desc) };
         desc.width = width;
@@ -2268,7 +2244,6 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
         let Some(replacement) =
             (unsafe { com_ref::owned(leaf::create_texture(o.device(), &desc)) })
         else {
-            unsafe { rsf_sr_legacy_destroy(next_alternate) };
             return RESOURCE_FAILED;
         };
         if backend == RSF_SR_DLSS && o.dlss_evaluation_attempted {
@@ -2279,7 +2254,6 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
         }
         unsafe { leaf::clear_black(o.device(), replacement.as_raw()) };
         let previous_output = self.set_output(o, Some(replacement));
-        let previous_alternate = std::mem::replace(&mut o.alternate, next_alternate);
         unsafe { o.release_decode() };
         {
             let mut shared = self.shared();
@@ -2288,7 +2262,6 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
             shared.range = range;
         }
         drop(previous_output);
-        unsafe { rsf_sr_legacy_destroy(previous_alternate) };
         unsafe { write_render_size(&range, width_out, height_out) };
         self.say(format!(
             "output resized to {width}x{height}; backend {backend} plans {}x{}",
@@ -2352,23 +2325,78 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
 
     // A preparation is for one output and quality; a change to either starts it again.
     fn restage(&self, o: &mut Owned) {
-        let Some(request) = o.preparing.as_ref().map(|(request, _)| *request) else {
-            return;
-        };
-        let (output, quality) = {
-            let shared = self.shared();
-            (shared.output, shared.quality)
-        };
-        if (request.output, request.quality) != (output, quality) {
-            self.stage(
-                o,
-                Request {
-                    output,
-                    quality,
-                    ..request
-                },
-            );
+        if let Some(backend) = o.preparing.as_ref().map(|(request, _)| request.backend) {
+            self.pursue(o, backend);
         }
+    }
+
+    /* Makes `backend` at the wanted output and quality the target. OK when that is what serves,
+    which abandons anything else being prepared; PENDING while it is prepared (asking again does
+    not start over); the refusal when exactly this was refused. A single-threaded device prepares
+    in the call, so it may already have committed. */
+    fn pursue(&self, o: &mut Owned, backend: u32) -> i32 {
+        let request = Request {
+            backend,
+            output: o.wanted_output,
+            quality: o.wanted_quality,
+        };
+        let serving = |pipeline: &Self| {
+            let shared = pipeline.shared();
+            request
+                == Request {
+                    backend: shared.backend,
+                    output: shared.output,
+                    quality: shared.quality,
+                }
+        };
+        if serving(self) {
+            if let Some((previous, _)) = o.preparing.take() {
+                self.say(format!(
+                    "abandoning the preparation of backend {}: backend {backend} serves this output and quality",
+                    previous.backend
+                ));
+            }
+            self.shared().last_switch_result = OK;
+            return OK;
+        }
+        if o.refused == Some(request) {
+            return NOT_SUPPORTED;
+        }
+        if o.preparing
+            .as_ref()
+            .is_none_or(|(staged, _)| *staged != request)
+        {
+            o.refused = None;
+            self.stage(o, request);
+            self.settle(o);
+        }
+        if serving(self) {
+            OK
+        } else if o.refused == Some(request) {
+            NOT_SUPPORTED
+        } else {
+            PENDING
+        }
+    }
+
+    // `pursue` for an entry point: `backend`, or for a resize or quality change the backend being
+    // prepared, else the active one. Writes the active backend's render size unless refused.
+    unsafe fn pursue_written(
+        &self,
+        o: &mut Owned,
+        backend: Option<u32>,
+        width_out: *mut u32,
+        height_out: *mut u32,
+    ) -> i32 {
+        let backend = backend
+            .or_else(|| o.preparing.as_ref().map(|(request, _)| request.backend))
+            .unwrap_or_else(|| self.shared().backend);
+        let result = self.pursue(o, backend);
+        if result != NOT_SUPPORTED {
+            let range = self.shared().range;
+            unsafe { write_render_size(&range, width_out, height_out) };
+        }
+        result
     }
 
     // At a frame boundary on the frame thread: passes on what a preparation logged and, once it
@@ -2389,16 +2417,27 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
         };
         o.preparing = None;
         let backend = request.backend;
-        if staged.result != OK {
+        let [width, height] = request.output;
+        let mut result = staged.result;
+        // A preparation for another output brings the output texture with it.
+        if result == OK && self.shared().output != request.output {
+            match unsafe { self.create_cleared_target(o.device(), width, height) } {
+                Some(target) => {
+                    drop(self.set_output(o, Some(target)));
+                    unsafe { o.release_decode() };
+                }
+                None => result = RESOURCE_FAILED,
+            }
+        }
+        if result != OK {
             o.refused = Some(request);
             let active = {
                 let mut shared = self.shared();
-                shared.last_switch_result = staged.result;
+                shared.last_switch_result = result;
                 shared.backend
             };
             self.say(format!(
-                "backend {backend} refused ({}); keeping {active}",
-                staged.result
+                "backend {backend} refused ({result}); keeping {active}"
             ));
             return;
         }
@@ -2410,14 +2449,16 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
         {
             let mut shared = self.shared();
             shared.backend = backend;
+            shared.output = request.output;
+            shared.quality = request.quality;
             shared.supported = o.streamline_loaded;
             shared.range = range;
             shared.last_switch_result = OK;
             shared.restart_history();
         }
         self.say(format!(
-            "selected backend {backend}: {}x{}",
-            range.width, range.height
+            "selected backend {backend}: {}x{} for {width}x{height} at quality {}",
+            range.width, range.height, request.quality
         ));
     }
 
@@ -2453,53 +2494,17 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
         if !served(backend) {
             return INVALID;
         }
-        let (output, quality, active) = {
+        let output = {
             let mut shared = self.shared();
             shared.requested_backend = backend;
-            (shared.output, shared.quality, shared.backend)
+            shared.output
         };
         if prepared(backend) {
-            let request = Request {
-                backend,
-                output,
-                quality,
-            };
-            let result = if backend == active {
-                // Already serving: whatever else was being prepared is superseded.
-                if let Some((previous, _)) = o.preparing.take() {
-                    self.say(format!(
-                        "abandoning the preparation of backend {}: backend {backend} is active",
-                        previous.backend
-                    ));
-                }
-                self.shared().last_switch_result = OK;
-                OK
-            } else if o.refused == Some(request) {
-                NOT_SUPPORTED
-            } else {
-                if o.preparing
-                    .as_ref()
-                    .is_none_or(|(staged, _)| *staged != request)
-                {
-                    o.refused = None;
-                    self.stage(o, request);
-                    // Already finished when the device kept the preparation on this thread.
-                    self.settle(o);
-                }
-                if self.shared().backend == backend {
-                    OK
-                } else if o.refused == Some(request) {
-                    NOT_SUPPORTED
-                } else {
-                    PENDING
-                }
-            };
-            if result != NOT_SUPPORTED {
-                let range = self.shared().range;
-                unsafe { write_render_size(&range, width_out, height_out) };
-            }
-            return result;
+            return unsafe { self.pursue_written(o, Some(backend), width_out, height_out) };
         }
+        // DLSS and FSR1 take the quality last asked for: a quality change pending on a prepared
+        // backend ends with it. A pending resize is the caller's next resize call.
+        let quality = o.wanted_quality;
         if let Some((previous, _)) = o.preparing.take() {
             self.say(format!(
                 "abandoning the preparation of backend {}: backend {backend} selected",
@@ -2535,6 +2540,7 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
             shared.last_switch_result = result;
             if result == 0 {
                 shared.backend = backend;
+                shared.quality = quality;
                 shared.supported = o.streamline_loaded;
                 shared.range = range;
             }

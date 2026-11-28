@@ -132,7 +132,7 @@ fn query_contract(query: Query) {
         assert_eq!(table.struct_size as usize, TABLE_SIZE);
         assert_eq!(table.abi_version, RSF_D3D11_SR_API_VERSION);
         assert_eq!(table.pipeline_abi_version, RSF_DLSS_PIPELINE_ABI_VERSION);
-        assert_eq!(RSF_DLSS_PIPELINE_ABI_VERSION, 6);
+        assert_eq!(RSF_DLSS_PIPELINE_ABI_VERSION, 7);
         assert!(
             slice::from_raw_parts(buffer.add(TABLE_SIZE), 16)
                 .iter()

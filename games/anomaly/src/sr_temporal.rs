@@ -575,9 +575,11 @@ impl Driver {
             let result = unsafe { (api.set_quality)(wanted.quality, &mut size[0], &mut size[1]) };
             let mut published = self.published();
             published.counters.qualities += 1;
-            if result == OK {
+            // PENDING: a prepared backend is rebuilt for the quality while it serves; the render
+            // size comes from the pipeline status, which changes when that commits.
+            if result == OK || result == PENDING {
                 render.applied.quality = wanted.quality;
-                render.resets.settings = true;
+                render.resets.settings |= result == OK;
             } else {
                 published.counters.quality_failures += 1;
                 drop(published);
@@ -730,7 +732,8 @@ impl Driver {
             let result = unsafe { (api.resize_output)(ow, oh, null_mut(), null_mut()) };
             let mut published = self.published();
             published.counters.resizes += 1;
-            published.counters.resize_failures += u64::from(result != OK);
+            // PENDING repeats at each boundary until the pipeline reports the new output.
+            published.counters.resize_failures += u64::from(result != OK && result != PENDING);
         }
         self.refresh(render);
     }

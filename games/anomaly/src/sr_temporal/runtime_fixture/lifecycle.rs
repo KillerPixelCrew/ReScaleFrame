@@ -145,10 +145,14 @@ fn table() -> rsf_d3d11_sr_api {
     unsafe extern "C" fn quality(value: u32, _: *mut u32, _: *mut u32) -> i32 {
         FAKE.with_borrow_mut(|f| {
             f.qualities += 1;
+            // A prepared backend is rebuilt for the quality; the active one keeps its plan.
+            if f.prepare && f.backend != DLSS && !f.ready {
+                return PENDING;
+            }
             f.quality = value;
             f.plan();
-        });
-        OK
+            OK
+        })
     }
     unsafe extern "C" fn preset(value: u32) -> i32 {
         FAKE.with_borrow_mut(|f| {
@@ -685,6 +689,13 @@ pub(super) fn pending() {
     want(&driver, FSR4);
     assert_eq!((applied(&driver), pending(&driver)), (FSR4, 0));
     FAKE.with_borrow(|f| assert_eq!((f.backend, f.pending), (FSR4, None)));
+
+    // A quality change of a prepared backend is accepted pending; the plan stays the active one's.
+    request(&driver, true, FSR4, 2, 0);
+    boundary(&driver, a, OUTPUT);
+    assert_eq!(driver.published().status.applied.quality, 2);
+    assert_eq!(driver.published().counters.quality_failures, 0);
+    assert_eq!(plan(&driver, OUTPUT), Some(QUALITY));
 
     // A refused preparation keeps the active backend and is not asked again.
     want(&driver, DLSS);

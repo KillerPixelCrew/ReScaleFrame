@@ -1140,12 +1140,38 @@ fn a_switch_is_prepared_on_a_worker_while_the_active_backend_serves_every_frame(
         "the layer feature is DLSS only"
     );
 
+    // A quality change of a prepared backend is prepared too; the active context serves meanwhile.
     legacy::RENDER.set([400, 225]);
     assert_eq!(
         unsafe { pipeline.set_quality(1, &mut width, &mut height) },
-        OK
+        OK,
+        "already at this quality"
     );
-    assert_eq!((status(&pipeline).render_width, width), (400, 400));
+    assert_eq!(
+        unsafe { pipeline.set_quality(2, &mut width, &mut height) },
+        PENDING
+    );
+    assert_eq!((status(&pipeline).render_width, width), (320, 320));
+    let evaluations = legacy::EVALUATIONS.get();
+    assert_eq!(run(&pipeline, &frame(&camera, [320, 180])), OK);
+    assert_eq!(legacy::EVALUATIONS.get(), evaluations + 1);
+    finish_preparations();
+    assert_eq!(run(&pipeline, &frame(&camera, [320, 180])), OK);
+    assert_eq!(switch(&pipeline), (3, 3, OK));
+    assert_eq!(status(&pipeline).render_width, 400);
+    assert_eq!(
+        logged("selected backend 3: 400x225 for 1280x720 at quality 2"),
+        1
+    );
+    assert_eq!(
+        unsafe { pipeline.set_quality(1, &mut width, &mut height) },
+        PENDING
+    );
+    assert_eq!(
+        unsafe { pipeline.set_quality(2, &mut width, &mut height) },
+        OK,
+        "going back abandons the preparation"
+    );
 
     with(|world| {
         world.calls.clear();
@@ -1158,7 +1184,7 @@ fn a_switch_is_prepared_on_a_worker_while_the_active_backend_serves_every_frame(
         unsafe { pipeline.select_backend(RSF_SR_DLSS, &mut width, &mut height) },
         OK
     );
-    assert_eq!(with(|world| world.calls.clone()), ["plan 1280x720 q1"]);
+    assert_eq!(with(|world| world.calls.clone()), ["plan 1280x720 q2"]);
     assert_eq!(status(&pipeline).backend, RSF_SR_DLSS);
     assert_eq!(run(&pipeline, &frame(&camera, [640, 360])), OK);
     let destroyed = legacy::DESTROYED.get();
@@ -1340,8 +1366,11 @@ fn alternate_quality_change_restarts_after_failure_limit() {
     legacy::EVALUATE_RESULT.set(0);
     assert_eq!(
         unsafe { pipeline.set_quality(1, null_mut(), null_mut()) },
-        OK
+        PENDING
     );
+    finish_preparations();
+    // Still given up for the frame the old context was asked for; the commit after it restarts.
+    assert_eq!(run(&pipeline, &frame), EVALUATE_FAILED);
     assert!(!pipeline.shared().given_up);
     assert_eq!(run(&pipeline, &frame), OK);
     assert_eq!(unsafe { pipeline.stop() }, OK);
@@ -1544,4 +1573,71 @@ fn a_single_threaded_device_prepares_in_the_call() {
         1
     );
     assert_eq!(logged("vendor: context created"), 1);
+}
+
+#[test]
+fn a_resize_of_a_prepared_backend_is_prepared_and_brings_its_output_at_commit() {
+    let pipeline = Pipeline::new();
+    PIPE.set(&pipeline);
+    assert_eq!(unsafe { pipeline.start_backend(fake(), &setup(), 3) }, OK);
+    finish_preparations();
+    let camera = camera();
+    assert_eq!(run(&pipeline, &frame(&camera, [320, 180])), OK);
+    assert_eq!(switch(&pipeline), (3, 3, OK));
+    let output = pipeline.output_texture();
+    let (mut width, mut height) = (0, 0);
+    assert_eq!(
+        unsafe { pipeline.resize_output(1920, 1080, &mut width, &mut height) },
+        PENDING
+    );
+    assert_eq!((width, height), (320, 180), "the active size meanwhile");
+    assert_eq!(
+        unsafe { pipeline.resize_output(1920, 1080, null_mut(), null_mut()) },
+        PENDING
+    );
+    assert_eq!(calls("spawn"), 2, "asking again does not start over");
+    // Nothing built in the call: the old output and context stay until the commit.
+    assert_eq!(pipeline.output_texture(), output);
+    assert_eq!(status(&pipeline).output_width, 1280);
+    assert_eq!(calls("alternate_create 1920x1080 C:\\ffx"), 0);
+    let evaluations = legacy::EVALUATIONS.get();
+    assert_eq!(run(&pipeline, &frame(&camera, [320, 180])), OK);
+    assert_eq!(legacy::EVALUATIONS.get(), evaluations + 1);
+
+    finish_preparations();
+    assert_eq!(calls("alternate_create 1920x1080 C:\\ffx"), 1);
+    assert_eq!(run(&pipeline, &frame(&camera, [320, 180])), OK);
+    let resized = pipeline.output_texture();
+    assert_ne!(resized, output);
+    assert_eq!(refs(output), 0, "the old output is released at the commit");
+    let state = status(&pipeline);
+    assert_eq!((state.output_width, state.output_height), (1920, 1080));
+    assert_eq!(
+        with(|world| world
+            .textures
+            .iter()
+            .find(|(raw, _)| *raw == resized)
+            .map(|(_, d)| d.width)),
+        Some(1920)
+    );
+    assert_eq!(
+        unsafe { pipeline.resize_output(1920, 1080, null_mut(), null_mut()) },
+        OK
+    );
+
+    // Back to the served size before the commit abandons the preparation.
+    assert_eq!(
+        unsafe { pipeline.resize_output(1280, 720, null_mut(), null_mut()) },
+        PENDING
+    );
+    assert_eq!(
+        unsafe { pipeline.resize_output(1920, 1080, null_mut(), null_mut()) },
+        OK
+    );
+    assert_eq!(
+        logged("abandoning the preparation of backend 3: backend 3 serves this output and quality"),
+        1
+    );
+    assert_eq!(unsafe { pipeline.stop() }, OK);
+    PIPE.set(ptr::null());
 }

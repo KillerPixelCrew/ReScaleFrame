@@ -58,9 +58,17 @@ changed yet (see the end of this entry).
   `d3d11_host` `a_pending_backend_plans_the_active_one_until_the_pipeline_commits`, the Anomaly
   runtime fixture's `pending` case; `tests/sr_backend_switch_device.rs` now drives frames through
   each preparation and fails on a select or frame slower than 250 ms (not run here).
-- Still synchronous on the D3D11 render thread: a resize with an alternate backend active creates the
-  new-size context there and its first evaluate rebuilds the pipelines (expected from the driver
-  cache, unmeasured), and a quality change on an active alternate recreates its vendor context.
+- Resize and quality change of an active FSR/XeSS backend (pipeline ABI 7, same day): both used to
+  recreate the vendor context in the call, and the first evaluate rebuilt the pipelines on the
+  render thread. They now go through the same preparation: `set_quality` and `resize_output` return
+  PENDING, the active context keeps serving (for a quality change) or the status keeps the old
+  output so callers keep SR out of their frames (for a resize, whose old context cannot serve the
+  new size), and the commit brings the new output texture with the new adapter. One path, `pursue`,
+  serves select, quality, resize and start; going back to what serves abandons the preparation.
+  The D3D11 host and Anomaly accept a pending quality change. Tests:
+  `a_resize_of_a_prepared_backend_is_prepared_and_brings_its_output_at_commit`, the quality steps
+  in `a_switch_is_prepared_on_a_worker_while_the_active_backend_serves_every_frame` and
+  `alternate_quality_change_restarts_after_failure_limit`, the Anomaly `pending` case.
 - Not changed: the D3D12 render host and the Vulkan host build the same way on the recording thread
   (`render_host/callback.rs` `create_view` -> `sr12_create`, first `sr12_evaluate`;
   `render_host.rs` `sr12_create`; `vulkan_host.rs` `Sr::open` -> `linked::open`, first evaluate). They
