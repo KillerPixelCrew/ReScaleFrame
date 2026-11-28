@@ -24,7 +24,7 @@ use core::ptr;
 use rsf_game_sys::win32::typed_export;
 use windows::{
     Win32::{
-        Foundation::{HANDLE, WAIT_OBJECT_0},
+        Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0},
         Graphics::{
             Direct3D::D3D_FEATURE_LEVEL_12_0,
             Direct3D12::*,
@@ -349,6 +349,29 @@ impl Capsule {
         }
     }
 
+    /// A texture of this device's own for a throwaway dispatch, or null. The NT handle the shared
+    /// creation exports is closed at once: nothing imports it.
+    pub(super) fn create_blank(
+        &self,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+        writable: bool,
+    ) -> Handle {
+        let flags = if writable {
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        } else {
+            D3D12_RESOURCE_FLAG_NONE
+        };
+        let device = unsafe { dx12::borrow(&self.device) };
+        match dx12::create_shared_texture(device, width, height, format, flags) {
+            Ok((shared, image)) => {
+                let _ = unsafe { CloseHandle(HANDLE(shared)) };
+                image
+            }
+            Err(_) => ptr::null_mut(),
+        }
+    }
     /// Creates or reuses the capsule-owned shared fence and exports a new NT handle.
     pub(super) fn create_fence(&mut self, handle: *mut Handle) -> i32 {
         unsafe { dx12::create_shared_fence(self.device, &mut self.shared_fence, &mut *handle) }

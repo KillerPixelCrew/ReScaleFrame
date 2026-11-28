@@ -49,6 +49,10 @@ mod leaf {
         guarded(|| unsafe { bridge::create_public(setup, out.cast()) })
     }
 
+    pub(super) unsafe fn bridge_warm_up(bridge: Handle, width: u32, height: u32) -> i32 {
+        guarded(|| unsafe { bridge::warm_up(bridge.cast(), width, height) })
+    }
+
     pub(super) unsafe fn bridge_plan(
         bridge: Handle,
         quality: u32,
@@ -304,6 +308,10 @@ impl Owner {
             import(motion, self.render, false)?,
             import(RGBA16_FLOAT, output, true)?,
         ]);
+        // FSR4 builds its pipelines at its first dispatch: here, on the thread that creates the
+        // owner (the Vulkan host's preparation worker), rather than in the first evaluate.
+        let [width, height] = self.render;
+        succeeded(unsafe { leaf::bridge_warm_up(self.bridge, width, height) })?;
         Ok(())
     }
 

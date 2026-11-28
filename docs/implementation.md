@@ -173,8 +173,21 @@ discover; the REA, Ghidra and IDA servers were unavailable, so no database was o
   `an_fsr_context_is_prepared_on_a_worker_while_the_current_one_serves`, the updated callback tests
   (`provider_changes_respect_policy_and_wait_for_the_flagged_pass` covers drop-on-change and
   resize), `a_session_warms_up_at_its_own_extents_and_other_vendors_build_nothing`.
-- Not changed yet: the Vulkan host builds the same way on the recording thread (`vulkan_host.rs`
-  `Sr::open` -> `linked::open`, first evaluate).
+- Vulkan host (same day): it retired the old session and opened the new one on the recording
+  thread (`Sr::pass`, `linked::open`); FidelityFX Vulkan builds its pipelines when its effect is
+  created (`vulkan_sr.rs` `create_effect`), and the FSR4 split built them at its DX12 bridge's
+  first dispatch. FSR and XeSS sessions are now opened on a worker (`Sr::stage`, sr_prepare) while
+  the current session keeps serving its device and output; the new one takes over at the first
+  pass after it is open, once the current one retires. The FSR4 split warms its bridge as it is
+  created (`rsf_fsr4_compat::vulkan_bridge::warm_up`: one dispatch on blank images on the bridge's
+  own queue, waiting on its local fence only). A Vulkan device holds no reference a worker could
+  keep, so nothing is abandoned: a superseded preparation is closed when its worker finishes, and
+  stop or a device change waits for every worker. Godot reads the status extent every frame
+  (`integrations/godot/modules/rescaleframe/host.rs` `current_extent`), so it renders at the
+  serving session's size until the commit. DLSS stays on this thread. Not unit-tested: the host
+  opens sessions through `linked::open` with no seam; the FSR4 state fixture
+  (`rsf_fixture_fsr4sr_state`) needs its CMake harness and fails the same lines under a cargo
+  harness with or without this change.
 
 ## Frame dump projection without camera matrices, input dump ABI 2, 27 November 2026
 

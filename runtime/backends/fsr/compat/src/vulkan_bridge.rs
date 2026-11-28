@@ -542,6 +542,106 @@ impl Session {
         let result = self.submit(dispatch, ready, done);
         self.finish(ready, done, result)
     }
+
+    /* One throwaway reconstruction at `render` on blank images of this bridge's own, on its own
+    queue: the provider builds its pipelines at its first dispatch (FSR4 took 33 s on a cold driver
+    cache), which would otherwise land in the first frame the host records. It waits on the local
+    completion fence only, so the host's shared timeline is untouched. The images are released
+    once that work retired or the device is gone; otherwise they are kept, as a failed release
+    keeps the owner. */
+    fn warm_up(&mut self, render: [u32; 2]) -> i32 {
+        if self.failure != 0 {
+            return self.failure;
+        }
+        let [width, height] = render;
+        let [max_width, max_height] = self.max_render;
+        if !self.has(QUEUE | EFFECT | LOCAL_FENCE | EVENT)
+            || width == 0
+            || height == 0
+            || width > max_width
+            || height > max_height
+        {
+            return FAILED;
+        }
+        let output = self.max_output;
+        let images = [
+            (render, DXGI_FORMAT_R16G16B16A16_FLOAT, false),
+            (render, DXGI_FORMAT_R32_FLOAT, false),
+            (render, DXGI_FORMAT_R16G16_FLOAT, false),
+            (output, DXGI_FORMAT_R16G16B16A16_FLOAT, true),
+        ]
+        .map(|([width, height], format, writable)| {
+            self.native.create_blank(width, height, format, writable)
+        });
+        let result = if images.iter().any(|image| image.is_null()) {
+            FAILED
+        } else {
+            self.dispatch_blank(&images, render)
+        };
+        if result == 0 || result == DEVICE_REMOVED || images.iter().any(|image| image.is_null()) {
+            for image in images {
+                unsafe { dx12::release_image(image) };
+            }
+        }
+        result
+    }
+
+    fn dispatch_blank(
+        &mut self,
+        [color, depth, motion, output]: &[Handle; 4],
+        render: [u32; 2],
+    ) -> i32 {
+        let Some(completed) = next_local_completion(self.completion) else {
+            return UNEXPECTED;
+        };
+        let slot = (self.next_allocator % SLOTS as u32) as usize;
+        self.next_allocator = self.next_allocator.wrapping_add(1);
+        let idle = self.wait(self.allocator_values[slot]);
+        if idle != 0 {
+            return idle;
+        }
+        let [output_width, output_height] = self.max_output;
+        let dispatch = Dispatch {
+            color: *color,
+            depth: *depth,
+            motion: *motion,
+            output: *output,
+            render_width: render[0],
+            render_height: render[1],
+            output_width,
+            output_height,
+            jitter_x: 0.0,
+            jitter_y: 0.0,
+            motion_scale_x: 1.0,
+            motion_scale_y: 1.0,
+            frame_time_ms: DEFAULT_FRAME_TIME_MS,
+            pre_exposure: 1.0,
+            near_plane: 0.1,
+            far_plane: if self.depth_infinite { 0.0 } else { 10_000.0 },
+            vertical_fov: 1.0,
+            sharpness: 0.0,
+            reset: 1,
+            slot: slot as u32,
+        };
+        let code = self.native.record(&dispatch);
+        if code != 0 {
+            return code;
+        }
+        self.native.execute();
+        self.completion = completed;
+        self.allocator_values[slot] = completed;
+        let signalled = self.native.signal(completed, false);
+        if signalled != 0 {
+            return self.retain(signalled);
+        }
+        // A worker runs this: wait for as long as the GPU takes, until the device goes.
+        loop {
+            match self.wait(completed) {
+                WAIT_INCOMPLETE => continue,
+                code => return code,
+            }
+        }
+    }
 }
 
 /// # Safety
@@ -653,6 +753,18 @@ pub unsafe fn sharpness(session: *mut Session, amount: f32) -> i32 {
     }
     session.sharpness = amount;
     0
+}
+
+/// Builds the provider's pipelines with one throwaway dispatch at `render` (Session::warm_up).
+/// Returns once the GPU retired it; for a host preparing the bridge away from its render thread.
+///
+/// # Safety
+/// `session` is null or a live bridge no other thread uses during the call.
+pub unsafe fn warm_up(session: *mut Session, render_width: u32, render_height: u32) -> i32 {
+    match unsafe { session.as_mut() } {
+        Some(session) => session.warm_up([render_width, render_height]),
+        None => INVALID_ARGUMENT,
+    }
 }
 
 /// # Safety

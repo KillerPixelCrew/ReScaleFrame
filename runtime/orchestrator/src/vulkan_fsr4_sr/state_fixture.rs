@@ -270,6 +270,11 @@ pub(crate) unsafe fn bridge_create(setup: *const BridgeCreate, out: *mut Handle)
     0
 }
 
+pub(crate) unsafe fn bridge_warm_up(owner: Handle, width: u32, height: u32) -> i32 {
+    with(|c| check!(c, owner == BRIDGE && (width, height) == RENDER));
+    0
+}
+
 pub(crate) unsafe fn bridge_plan(
     owner: Handle,
     quality: u32,

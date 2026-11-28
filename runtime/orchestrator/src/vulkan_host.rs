@@ -8,6 +8,7 @@
 //! is held. `creation.rs` is the resolver the engine creates its instance and devices through.
 
 use crate::fg_choice::{rsf_fg_default_backend, rsf_fg_select_auto_backend};
+use crate::sr_prepare::{Preparation, defer};
 use crate::sys::*;
 use crate::vulkan_fsr4_fg::rsf_fsr4gvk_probe;
 use crate::vulkan_sr_session::{
@@ -24,8 +25,8 @@ use rsf_game_sys::{
     RSF_FG_BACKEND_AUTO, RSF_FG_BACKEND_DLSS, RSF_FG_BACKEND_FSR3, RSF_FG_BACKEND_FSR4,
     RSF_FG_BACKEND_XESS, RSF_FG_OFF, RSF_FRAME_FLAG_RESET, RSF_GAME_FRAME_ABI_VERSION,
     RSF_GAME_RENDER_FINAL_SCENE, RSF_GAME_RENDER_RESET, RSF_GAME_RENDER_SR, RSF_REFLEX_OFF,
-    RSF_SCREEN_FLIGHT, RSF_SR_AUTO, RSF_SR_DLSS, RSF_SR_FSR3, RSF_SR_FSR4, RSF_SR_NONE,
-    RSF_SR_SPATIAL, RSF_SR_XESS, rsf_frame_record, rsf_game_log_fn,
+    RSF_SCREEN_FLIGHT, RSF_SR_AUTO, RSF_SR_DLSS, RSF_SR_FSR2, RSF_SR_FSR3, RSF_SR_FSR4,
+    RSF_SR_NONE, RSF_SR_SPATIAL, RSF_SR_XESS, rsf_frame_record, rsf_game_log_fn,
 };
 use std::ffi::{CStr, CString, c_int, c_void};
 use std::mem::size_of_val;
@@ -124,6 +125,12 @@ struct State {
     sr_generation: u64,
     sr_backend: u32,
     diagnostics: u32,
+    /// The FSR or XeSS session a worker is opening and the request it is for; sessions opened for
+    /// requests since superseded, closed here once their workers finish; and the request whose
+    /// opening was refused with its result, which is not tried again.
+    preparing: Option<(Request, Preparation<Staged>)>,
+    retiring: Vec<Preparation<Staged>>,
+    refused: Option<(Request, i32)>,
 }
 
 // Device, presenter and logger borrows have engine lifetimes; the lock serializes their users.
@@ -315,6 +322,25 @@ impl State {
         true
     }
 
+    /// Retires the current session after its frames: the presenter's drain, then retire().
+    fn retire_current(&mut self) -> bool {
+        (self.presenter.is_null()
+            || unsafe { rsf_fgvk_drain(self.presenter) } == backend_result::OK)
+            && self.retire()
+    }
+
+    /// Waits for every worker opening a session and closes what they built. A Vulkan device holds
+    /// no reference a worker could keep, so none may still run when the engine can destroy it.
+    fn join_preparations(&mut self) {
+        if let Some((_, preparation)) = self.preparing.take() {
+            drop(preparation.wait());
+        }
+        for preparation in std::mem::take(&mut self.retiring) {
+            drop(preparation.wait());
+        }
+        self.refused = None;
+    }
+
     /// Counts one refusal against the session's budget; whether it may still be logged.
     fn spend(&mut self) -> bool {
         let within = self.diagnostics < DIAGNOSTIC_LIMIT;
@@ -494,6 +520,7 @@ extern "C" fn rsf_vkhost_shutdown() -> c_int {
             return 0;
         }
     }
+    state.join_preparations();
     if !state.retire() {
         return 0;
     }
@@ -980,8 +1007,98 @@ unsafe fn render(
     sr.pass()
 }
 
-/// The SR section of one pass, under the guard. Every outcome is reported to the status record
-/// once.
+/// A preparation's own result while it is not a backend result (see `Sr::stage`).
+const PENDING: i32 = 1;
+
+/// The backends whose sessions are opened off the recording thread: the FSR and XeSS providers
+/// build their pipelines at creation (the FSR4 split by warming its DX12 bridge). DLSS creates its
+/// feature at its first evaluate through Streamline, which stays on this thread.
+fn prepared(backend: u32) -> bool {
+    (RSF_SR_FSR2..=RSF_SR_XESS).contains(&backend)
+}
+
+/// What an SR session is opened for; a change to any part retires it.
+#[derive(Clone, Copy, PartialEq)]
+struct Request {
+    backend: u32,
+    generation: u64,
+    device: usize,
+    output: (u32, u32),
+}
+
+/// A session a worker opened, or its refusal. Whoever holds it last closes it.
+struct Staged {
+    result: i32,
+    session: *mut Session,
+}
+
+// SAFETY: one thread at a time uses the session: the worker that opens it, then the holder.
+unsafe impl Send for Staged {}
+
+impl Staged {
+    fn into_session(mut self) -> *mut Session {
+        std::mem::replace(&mut self.session, ptr::null_mut())
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        // It recorded no frame: nothing of the engine's waits on it.
+        if !self.session.is_null() {
+            let _ = unsafe { rsf_core_srvk_session_close(self.session) };
+        }
+    }
+}
+
+/// What opening a session needs, copied from the pass: the worker runs while the engine moves on.
+struct Recipe {
+    setup: rsf_srvk_setup,
+    directory: CString,
+    fsr4: CString,
+    handoff: Option<rsf_fsr4vk_handoff>,
+    preset: u32,
+}
+
+// SAFETY: the handles are the engine's instance and device, which outlive the worker
+// (State::join_preparations), and creating Vulkan objects on a device is free-threaded; the
+// session records nothing and submits nothing until the recording thread holds it. The FSR4
+// handoff's callback is only called when a frame is recorded.
+unsafe impl Send for Recipe {}
+
+impl Recipe {
+    fn open(self) -> Staged {
+        let Recipe {
+            mut setup,
+            directory,
+            fsr4,
+            handoff,
+            preset,
+        } = self;
+        setup.runtime_directory_utf8 = directory.as_ptr();
+        let backend = setup.backend;
+        let started = std::time::Instant::now();
+        let mut session = ptr::null_mut();
+        let result = unsafe {
+            linked::open(
+                &setup,
+                handoff.as_ref().map_or(ptr::null(), ptr::from_ref),
+                fsr4.as_ptr(),
+                preset,
+                &mut session,
+            )
+        };
+        defer(
+            format!(
+                "Vulkan SR backend {backend} session prepared in {:.0} ms (result {result})",
+                started.elapsed().as_secs_f64() * 1000.0
+            )
+            .as_bytes(),
+        );
+        Staged { result, session }
+    }
+}
+
+/// The SR section of one pass, under the guard. Every outcome is reported to the status record/// once.
 struct Sr<'a> {
     state: MutexGuard<'static, State>,
     packet: &'a rsf_vkhost_packet,
@@ -1008,14 +1125,53 @@ impl Sr<'_> {
             || backend != state.sr_backend
             || self.packet.device != state.sr_device
             || (state.status.output_width, state.status.output_height) != output;
-        if !state.sr.is_null()
-            && stale
-            && ((!state.presenter.is_null()
-                && unsafe { rsf_fgvk_drain(state.presenter) } != backend_result::OK)
-                || !state.retire())
+        let request = Request {
+            backend,
+            generation: state.generation,
+            device: self.packet.device.addr(),
+            output,
+        };
+        // A worker may not outlive the device it creates on.
+        if state
+            .preparing
+            .as_ref()
+            .is_some_and(|(pending, _)| pending.device != request.device)
         {
-            return self.record(None, backend_result::NOT_READY, false);
+            state.join_preparations();
         }
+        if stale && prepared(backend) {
+            let result = self.stage(request, &settings);
+            let state = &mut *self.state;
+            // While the new session is opened, or after it was refused, the current one serves
+            // its own device and output.
+            let serves = !state.sr.is_null()
+                && state.sr_ready
+                && state.sr_device == self.packet.device
+                && (state.status.output_width, state.status.output_height) == output;
+            if result != backend_result::OK && !serves {
+                if !state.sr.is_null() && !state.retire_current() {
+                    return self.record(None, backend_result::NOT_READY, false);
+                }
+                let result = if result == PENDING {
+                    backend_result::NOT_READY
+                } else {
+                    result
+                };
+                return self.record(None, result, false);
+            }
+        } else {
+            if let Some((previous, preparation)) = state.preparing.take() {
+                state.log_text(format!(
+                    "Vulkan SR drops the session being prepared for backend {}: backend {backend} is requested.",
+                    previous.backend
+                ));
+                state.retiring.push(preparation);
+            }
+            if !state.sr.is_null() && stale && !state.retire_current() {
+                return self.record(None, backend_result::NOT_READY, false);
+            }
+        }
+        let state = &mut *self.state;
         let status = &mut state.status;
         status.requested_sr = settings.sr_backend;
         (status.output_width, status.output_height) = output;
@@ -1051,15 +1207,11 @@ impl Sr<'_> {
         self.record(Some(sharpening), backend_result::OK, true)
     }
 
-    /// Opens the Runtime SR session for `backend` on the pass's device.
-    fn open(&mut self, backend: u32, settings: &Settings) -> i32 {
+    /// The session setup for `backend` on the pass's device.
+    fn setup(&self, backend: u32, settings: &Settings) -> rsf_srvk_setup {
         let packet = self.packet;
         let camera = packet.pass.camera;
-        let state = &mut *self.state;
-        state.sr_ready = false;
-        state.sr_device = packet.device;
-        state.sr_device_proc = packet.device_proc;
-        let setup = rsf_srvk_setup {
+        rsf_srvk_setup {
             struct_size: size_of::<rsf_srvk_setup>() as u32,
             abi_version: RSF_SRVK_ABI_VERSION,
             instance: packet.instance,
@@ -1074,16 +1226,117 @@ impl Sr<'_> {
             depth_inverted: camera.depth_inverted,
             depth_infinite: u32::from(camera.far_plane.is_infinite()),
             motion_jittered: camera.motion_jittered,
-            runtime_directory_utf8: state.directory.as_ptr(),
+            runtime_directory_utf8: self.state.directory.as_ptr(),
+        }
+    }
+
+    /// The engine's FSR4 split handoff, when this pass can continue on a second command buffer.
+    fn handoff(&self) -> Option<&rsf_fsr4vk_handoff> {
+        self.handoff
+            .filter(|handoff| !self.continuation.is_null() && handoff.split_record.is_some())
+    }
+
+    /* An FSR or XeSS session for `request`, opened on a worker: FSR3 and XeSS build their
+    pipelines when their contexts are created, and the FSR4 split warms its DX12 bridge as it is
+    created (vulkan_fsr4_sr.rs). PENDING until it is open; then the current session retires after
+    its frames and the new one takes over at this pass. The latest request wins: a superseded one
+    finishes on its worker and is closed here, never left running on the engine's device. A
+    refused request answers its refusal without being tried again. */
+    fn stage(&mut self, request: Request, settings: &Settings) -> i32 {
+        let recipe_setup = self.setup(request.backend, settings);
+        let handoff = self.handoff().copied();
+        let packet = self.packet;
+        let state = &mut *self.state;
+        state
+            .retiring
+            .retain(|preparation| preparation.take().is_none());
+        if let Some((refused, result)) = state.refused
+            && refused == request
+        {
+            return result;
+        }
+        if state
+            .preparing
+            .as_ref()
+            .is_none_or(|(pending, _)| *pending != request)
+        {
+            if let Some((previous, preparation)) = state.preparing.take() {
+                state.log_text(format!(
+                    "Vulkan SR supersedes the session being prepared for backend {}.",
+                    previous.backend
+                ));
+                state.retiring.push(preparation);
+            }
+            state.refused = None;
+            state.log_text(format!(
+                "Vulkan SR preparing backend {} for {}x{} on a worker thread; the current session serves until it is open.",
+                request.backend, request.output.0, request.output.1
+            ));
+            let recipe = Recipe {
+                setup: recipe_setup,
+                directory: state.directory.clone(),
+                fsr4: state.fsr4.clone(),
+                handoff,
+                preset: settings.dlss_preset,
+            };
+            state.preparing = Some((
+                request,
+                Preparation::start(crate::sr_prepare::thread, move || recipe.open()),
+            ));
+        }
+        let Some((_, preparation)) = &state.preparing else {
+            return PENDING;
         };
-        let handoff = self
-            .handoff
-            .filter(|handoff| !self.continuation.is_null() && handoff.split_record.is_some());
+        let say = |state: &State, lines: Vec<Vec<u8>>| {
+            for line in lines {
+                state.log_text(String::from_utf8_lossy(&line).into_owned());
+            }
+        };
+        say(state, preparation.lines());
+        // The current session may have recorded frames: it retires before the new one serves.
+        if !preparation.finished() || (!state.sr.is_null() && !state.retire_current()) {
+            return PENDING;
+        }
+        let Some((_, preparation)) = state.preparing.take() else {
+            return PENDING;
+        };
+        let staged = preparation.wait();
+        say(state, preparation.lines());
+        if staged.result != backend_result::OK {
+            state.refused = Some((request, staged.result));
+            state.log_text(format!(
+                "Vulkan SR backend {} refused ({}); the engine's image is kept.",
+                request.backend, staged.result
+            ));
+            return staged.result;
+        }
+        state.sr = staged.into_session();
+        state.sr_ready = true;
+        state.sr_device = packet.device;
+        state.sr_device_proc = packet.device_proc;
+        state.sr_generation = request.generation;
+        state.sr_backend = request.backend;
+        state.log_text(format!(
+            "Vulkan SR backend {} session open; it serves from this pass.",
+            request.backend
+        ));
+        backend_result::OK
+    }
+
+    /// Opens the Runtime SR session for `backend` on the pass's device.
+    fn open(&mut self, backend: u32, settings: &Settings) -> i32 {
+        let setup = self.setup(backend, settings);
+        let handoff = self.handoff().copied();
+        let packet = self.packet;
+        let state = &mut *self.state;
+        state.sr_ready = false;
+        state.sr_device = packet.device;
+        state.sr_device_proc = packet.device_proc;
         let mut owner = ptr::null_mut();
         let result = unsafe {
             linked::open(
                 &setup,
-                handoff.map_or(ptr::null(), ptr::from_ref),
+                handoff.as_ref().map_or(ptr::null(), ptr::from_ref),
                 state.fsr4.as_ptr(),
                 settings.dlss_preset,
                 &mut owner,

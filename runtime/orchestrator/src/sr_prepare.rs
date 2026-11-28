@@ -88,6 +88,17 @@ impl<T: Send + 'static> Preparation<T> {
         lock(&self.slot).outcome.is_some()
     }
 
+    /// The result, waiting for the work to finish: for an owner whose device it may not outlive
+    /// (a Vulkan device has no reference the worker could hold), at stop or a device change.
+    pub(crate) fn wait(&self) -> T {
+        loop {
+            if let Some(outcome) = self.take() {
+                return outcome;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
     /// The result, once the work has finished; None while it runs.
     pub(crate) fn take(&self) -> Option<T> {
         lock(&self.slot).outcome.take()
