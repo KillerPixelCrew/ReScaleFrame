@@ -91,6 +91,9 @@ internal static class Program
                 Marshal.OffsetOf<Packet>(nameof(Packet.Camera)).ToInt32() != 72)
                 throw new InvalidOperationException("Managed/native packet layout differs.");
             InputLoopContract();
+            var flipped = UrpAdapter.SourceRect(0.75f, 0.5f, true);
+            if (flipped.x != 0.75f || flipped.y != -0.5f || flipped.w != 0.5f)
+                throw new InvalidOperationException("The flipped active rectangle must end at its own last row.");
             var methods = UrpAdapter.Contracts();
             if (methods.Length != 13) throw new InvalidOperationException("Incomplete URP contract.");
             foreach (var method in methods) Console.WriteLine("Matched " + method.DeclaringType.FullName + "." + method.Name);

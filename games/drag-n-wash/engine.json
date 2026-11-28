@@ -1,4 +1,11 @@
 {
+  "temporal_inputs_20261128": {
+    "steam_build": 26443382,
+    "character_asset_sha256": "8d4bbfc29a8ed3d418acef747da0792a72a2c7cb79b41a64c43982f81db53c49",
+    "finding": "The rebuilt private character pass is installed. URP guides and the final D3D12 backbuffer have different row origins.",
+    "validation": "Installed assembly and shader inspection, headless D3D12 shader readback. Corrected player image and per-character pixels pending.",
+    "research": "../../docs/research/drag-n-wash-temporal-20261128.md"
+  },
   "discovery_20261124": {
     "reported": "Steam build 26443382 changed DragNWash.exe; plugin detection, start-up and deployment refused on the old SHA-256",
     "change": "Hash gates replaced by discovery: UnityPlayer.dll, MonoBleedingEdge mono-2.0-bdwgc.dll, Managed CoreModule/URP Core/URP Runtime beside the running executable, Unity version from the globalgamemanagers header; URP methods and fields resolved by name in the managed helper; executable hash logged and recorded as evidence only",

@@ -23,6 +23,10 @@
 #define RSF_UNITY_PACKET_NO_INPUTS 16u
 // Depth and motion for generation, no reconstruction.
 #define RSF_UNITY_PACKET_INPUTS_ONLY 32u
+/* The Mono D3D12 adapter reports each graph texture's actual row order. */
+#define RSF_UNITY_PACKET_COLOR_BOTTOM_UP RSF_GAME_RENDER_COLOR_BOTTOM_UP
+#define RSF_UNITY_PACKET_DEPTH_BOTTOM_UP RSF_GAME_RENDER_DEPTH_BOTTOM_UP
+#define RSF_UNITY_PACKET_MOTION_BOTTOM_UP RSF_GAME_RENDER_MOTION_BOTTOM_UP
 
 // Copied at graph execution. Texture fields carry native identities for the active renderer.
 // D3D11 and D3D12 enqueue retain the COM resources for the render event. Vulkan provides image

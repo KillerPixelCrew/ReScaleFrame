@@ -187,6 +187,12 @@ typedef struct rsf_game_render_pass {
 #define RSF_GAME_RENDER_TRANSLUCENCY_LAYER 8u
 /* This pass has usable SR inputs but cannot establish generation eligibility. */
 #define RSF_GAME_RENDER_NO_FG 16u
+/* D3D12 SR inputs whose active rows run bottom to top relative to final presentation.
+   Camera matrices, jitter, motion_to_uv, and the reconstruction destination describe the
+   presentation orientation. The adapter converts the result back for engine consumers. */
+#define RSF_GAME_RENDER_COLOR_BOTTOM_UP 64u
+#define RSF_GAME_RENDER_DEPTH_BOTTOM_UP 128u
+#define RSF_GAME_RENDER_MOTION_BOTTOM_UP 256u
 /* The render or output configuration is changing; do not evaluate or accept a reconstructed frame.
    A graphics-owner process_upscale callback may prepare its backend and publish render_config,
    while returning nonzero to retain native evaluation. Optional valid inputs are diagnostic only.

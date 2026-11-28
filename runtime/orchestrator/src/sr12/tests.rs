@@ -1350,6 +1350,7 @@ fn a_moving_camera_without_vectors_reads_as_missing() {
     let expected = camera_motion(&clip_to_previous, (100.5, 50.5), 0.3, RENDER).unwrap();
     assert!((expected[0] - 48.0).abs() < 1e-3 && (expected[1] - 13.5).abs() < 1e-3);
     let sample = MotionSample {
+        raw_bottom_up: false,
         frame: 9,
         extent: RENDER,
         clip_to_previous,

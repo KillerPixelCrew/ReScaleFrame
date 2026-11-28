@@ -60,6 +60,17 @@ pub(crate) fn base_pass(packet: &rsf_unity_packet) -> rsf_game_render_pass {
 
 pub(crate) fn build_d3d12_pass(packet: &rsf_unity_packet) -> rsf_game_render_pass {
     let mut pass = base_pass(packet);
+    use rsf_game_sys::{
+        RSF_GAME_RENDER_COLOR_BOTTOM_UP, RSF_GAME_RENDER_DEPTH_BOTTOM_UP,
+        RSF_GAME_RENDER_MOTION_BOTTOM_UP,
+    };
+    pass.flags |= packet.flags
+        & (RSF_GAME_RENDER_COLOR_BOTTOM_UP
+            | RSF_GAME_RENDER_DEPTH_BOTTOM_UP
+            | RSF_GAME_RENDER_MOTION_BOTTOM_UP);
+    if pass.flags & RSF_GAME_RENDER_MOTION_BOTTOM_UP != 0 {
+        pass.motion_to_uv[1] = -1.0;
+    }
     pass.color_input = packet.color;
     pass.color_output = packet.output;
     pass.depth = packet.depth;
@@ -461,6 +472,10 @@ mod tests {
         assert_eq!(pass.role, RSF_GAME_RENDER_FG_INPUTS);
         assert_eq!(pass.camera_valid, 1);
         assert_eq!(pass.motion, packet.motion);
+        packet.flags |= rsf_game_sys::RSF_GAME_RENDER_MOTION_BOTTOM_UP;
+        let pass = build_d3d12_pass(&packet);
+        assert_eq!(pass.motion_to_uv, [1.0, -1.0]);
+        assert_eq!(pass.flags, rsf_game_sys::RSF_GAME_RENDER_MOTION_BOTTOM_UP);
     }
 
     #[test]

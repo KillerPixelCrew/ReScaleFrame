@@ -42,7 +42,8 @@ namespace ReScaleFrame.Unity
             internal Draw[] Draws;
             internal TextureHandle Color, Depth;
             internal Matrix4x4 CurrentVp, PreviousVp;
-            internal int Width, Height;
+            internal int Width, Height, Frame, View;
+            internal uint Generation;
         }
         private static readonly Dictionary<(int, int), History> histories = new Dictionary<(int, int), History>();
         private static readonly List<Material> materials = new List<Material>();
@@ -121,6 +122,7 @@ namespace ReScaleFrame.Unity
                 passData.Draws = draws.ToArray(); passData.Color = motionVectorColor; passData.Depth = motionVectorDepth;
                 passData.CurrentVp = vp; passData.PreviousVp = previousVp;
                 passData.Width = camera.cameraTargetDescriptor.width; passData.Height = camera.cameraTargetDescriptor.height;
+                passData.Frame = frame; passData.View = view; passData.Generation = config.Generation;
                 builder.UseTexture(motionVectorColor, AccessFlags.ReadWrite);
                 builder.UseTexture(motionVectorDepth, AccessFlags.ReadWrite);
                 foreach (var draw in passData.Draws)
@@ -132,7 +134,13 @@ namespace ReScaleFrame.Unity
                 builder.AllowPassCulling(false); builder.AllowGlobalStateModification(true);
                 builder.SetRenderFunc(execute);
             }
-            if (!reported) { reported = true; Native.Log("Character deformation motion pass recorded: " + draws.Count + " submeshes."); }
+            if (!reported || frame % 600 == 0) {
+                reported = true;
+                int valid = 0;
+                foreach (var draw in draws) if ((BitConverter.SingleToInt32Bits(draw.Control.w) & 3) == 1) ++valid;
+                Native.Log("Character deformation motion frame=" + (frame + 1) + " view=" + view +
+                    " generation=" + generation + " submeshes=" + draws.Count + " valid=" + valid);
+            }
             }
         }
 
@@ -142,6 +150,9 @@ namespace ReScaleFrame.Unity
             if (!producer.Valid) return;
             RTHandle color = data.Color, depth = data.Depth;
             var cmd = CommandBufferHelpers.GetNativeCommandBuffer(context.cmd);
+            MotionReadback sample = null;
+            if (SystemInfo.supportsAsyncGPUReadback && data.Frame >= nextSampleFrame)
+                sample = SampleRegion(data, color, cmd);
             cmd.SetRenderTarget(color.nameID, depth.nameID);
             cmd.SetViewport(new Rect(0, 0, data.Width, data.Height));
             cmd.SetGlobalMatrix(currentVpId, data.CurrentVp); cmd.SetGlobalMatrix(previousVpId, data.PreviousVp);
@@ -154,13 +165,68 @@ namespace ReScaleFrame.Unity
                 cmd.DrawRenderer(draw.Renderer, draw.Material, draw.Submesh, draw.Pass);
                 cmd.ClearRandomWriteTargets();
             }
+            sample?.Read(cmd, color.rt, false);
             }
+        }
+
+        // Compare the actual attachment on either side of our draws. A changed texel is a
+        // contribution beyond URP's ordinary object/camera pass. A stationary or occluded
+        // sample may legitimately give zero. Both requests refer to this command list.
+        private static int nextSampleFrame;
+        private sealed class MotionReadback
+        {
+            internal int X, Y, Width, Height, Frame, View, RendererId;
+            internal uint Generation;
+            private Vector2[] before, after;
+            internal void Read(CommandBuffer cmd, RenderTexture texture, bool first)
+            {
+                cmd.RequestAsyncReadback(texture, 0, X, Width, Y, Height, 0, 1,
+                    UnityEngine.Experimental.Rendering.GraphicsFormat.R32G32_SFloat, request => {
+                    using (var producer = Bootstrap.EnterProducer()) {
+                        if (!producer.Valid) return;
+                        if (request.hasError) { Native.Log("Character motion readback failed frame=" + Frame); return; }
+                        var values = request.GetData<Vector2>().ToArray();
+                        if (first) before = values; else after = values;
+                        if (before == null || after == null) return;
+                        int changed = 0; float max = 0;
+                        for (int i = 0; i < before.Length; ++i) {
+                            var delta = after[i] - before[i];
+                            if (delta.x == 0 && delta.y == 0) continue;
+                            changed++; max = Mathf.Max(max, delta.magnitude);
+                        }
+                        Native.Log("Character motion attachment frame=" + Frame + " view=" + View +
+                            " generation=" + Generation + " renderer=" + RendererId + " valid=1 region=" +
+                            X + "," + Y + "," + Width + "," + Height + " changedPixels=" + changed + " maxDeltaUV=" + max);
+                    }
+                });
+            }
+        }
+        private static MotionReadback SampleRegion(PassData data, RTHandle target, CommandBuffer cmd)
+        {
+            int width = Math.Min(64, data.Width), height = Math.Min(64, data.Height);
+            if (target.rt == null || width <= 0 || height <= 0) return null;
+            foreach (var draw in data.Draws) {
+                if (draw.Renderer == null || (BitConverter.SingleToInt32Bits(draw.Control.w) & 3) != 1) continue;
+                var world = draw.Renderer.bounds.center;
+                var center = data.CurrentVp * new Vector4(world.x, world.y, world.z, 1);
+                if (center.w <= 0 || Mathf.Abs(center.x) > center.w || Mathf.Abs(center.y) > center.w) continue;
+                var sample = new MotionReadback {
+                    Frame = data.Frame + 1, View = data.View, Generation = data.Generation,
+                    RendererId = draw.Renderer.GetInstanceID(), Width = width, Height = height,
+                    X = Mathf.Clamp((int)((0.5f + 0.5f * center.x / center.w) * data.Width) - width / 2, 0, data.Width - width),
+                    Y = Mathf.Clamp((int)((0.5f - 0.5f * center.y / center.w) * data.Height) - height / 2, 0, data.Height - height)
+                };
+                sample.Read(cmd, target.rt, true);
+                nextSampleFrame = data.Frame + 240;
+                return sample;
+            }
+            return null;
         }
 
         internal static void Clear()
         {
             foreach (var history in histories.Values) history.Dispose();
-            histories.Clear(); materials.Clear(); lastFrame = -1; lastView = 0; generation = 0; reported = false;
+            histories.Clear(); materials.Clear(); lastFrame = -1; lastView = 0; generation = 0; reported = false; nextSampleFrame = 0;
         }
     }
 }

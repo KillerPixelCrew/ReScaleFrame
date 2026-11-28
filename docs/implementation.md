@@ -1,5 +1,7 @@
 # Implementation tracker
 
+The [28 November Drag'n Wash investigation](research/drag-n-wash-temporal-20261128.md) records the installed motion producer, corrected SR/FG row orientation, and headless checks. Player visual acceptance is pending.
+
 This page tracks what is built, synthetic-tested, game-tested and device-tested. Dated entries below
 record each result with its failures and later corrections; a pending statement in an earlier entry
 applies to that entry. [Current status](current-status.md) is the maintained summary of claims, and

@@ -45,6 +45,7 @@ namespace ReScaleFrame.Engine
         internal const uint Hudless = 8;     // completed scene colour before the UI draw
         internal const uint NoInputs = 16;   // depth or motion unusable, spatial fallback only
         internal const uint InputsOnly = 32; // depth and motion for generation, no reconstruction
+        internal const uint ColorBottomUp = 64, DepthBottomUp = 128, MotionBottomUp = 256;
     }
 
     [StructLayout(LayoutKind.Sequential)]

@@ -224,6 +224,7 @@ fn motion_statistics(mapped: &[u8]) -> (f32, f32, u32) {
 #[derive(Clone, Copy)]
 struct MotionSample {
     frame: u64,
+    raw_bottom_up: bool,
     extent: (u32, u32),
     clip_to_previous: [f32; 16],
     jitter: [f32; 2],
@@ -336,7 +337,8 @@ fn tile_checks(mapped: &[u8], sample: &MotionSample) -> [TileCheck; 4] {
         TileCheck {
             origin,
             found: pair(at(0, tile)),
-            raw: pair(at(RAW_MOTION_SECTION, tile)),
+            // The centre at row 4 of an eight-row tile maps to row 3 in the reversed source.
+            raw: pair(at(RAW_MOTION_SECTION, tile) - if sample.raw_bottom_up { 256 } else { 0 }),
             depth,
             expected: depth
                 .is_finite()
@@ -955,6 +957,13 @@ impl Sr12 {
                 native::transition(list, source, SHADER_READ, COPY_SOURCE);
                 for tile in 0..4 {
                     let (x, y) = tile_origin(tile, self.width, self.height);
+                    let y = if section == RAW_MOTION_SECTION
+                        && pass.flags & rsf_game_sys::RSF_GAME_RENDER_MOTION_BOTTOM_UP != 0
+                    {
+                        self.height - TILE - y
+                    } else {
+                        y
+                    };
                     native::copy_tile(
                         list,
                         buffer.as_raw(),
@@ -970,6 +979,7 @@ impl Sr12 {
         }
         state.motion_samples[slot] = Some(MotionSample {
             frame: frame_id(pass),
+            raw_bottom_up: pass.flags & rsf_game_sys::RSF_GAME_RENDER_MOTION_BOTTOM_UP != 0,
             extent: (self.width, self.height),
             clip_to_previous: pass.camera.clip_to_previous_clip,
             jitter: pass.camera.jitter_pixels,
@@ -1085,7 +1095,11 @@ impl Sr12 {
             self.height,
             (-(self.width as f32) * pass.motion_to_uv[0]).to_bits(),
             (-(self.height as f32) * pass.motion_to_uv[1]).to_bits(),
-            u32::from(!self.normalize_color),
+            u32::from(!self.normalize_color)
+                | (pass.flags
+                    & (rsf_game_sys::RSF_GAME_RENDER_COLOR_BOTTOM_UP
+                        | rsf_game_sys::RSF_GAME_RENDER_DEPTH_BOTTOM_UP
+                        | rsf_game_sys::RSF_GAME_RENDER_MOTION_BOTTOM_UP)),
             u32::from(self.external_exposure),
         ]
     }

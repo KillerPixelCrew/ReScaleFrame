@@ -24,7 +24,7 @@ namespace ReScaleFrame.Unity
         }
         private sealed class PassData
         {
-            internal TextureHandle Color, Depth, Motion, Output;
+            internal TextureHandle Color, Depth, Motion, Output, DisplayOutput;
             internal Packet Packet;
         }
         // The URP methods the adapter depends on, in the order Contracts() resolves them.
@@ -53,6 +53,7 @@ namespace ReScaleFrame.Unity
         private static object resolutionBox;
         private static uint failures;
         private static uint jitterReports;
+        private static uint lastOriginGeneration = uint.MaxValue;
         [ThreadStatic] private static bool inputScope;
 
         internal static void Install()
@@ -233,8 +234,10 @@ namespace ReScaleFrame.Unity
             var camera = data.camera;
             ViewState state = State(camera);
             Configuration config = Native.Configuration(camera);
-            Matrix4x4 projection = GL.GetGPUProjectionMatrix(rawProjection(data), true);
-            Matrix4x4 rasterProjection = GL.GetGPUProjectionMatrix(data.GetProjectionMatrix(), true);
+            // Native reconstruction and FG use the row order of the final D3D12 backbuffer.
+            // Execute reports the graph origins so normalization puts each input in this space.
+            Matrix4x4 projection = GL.GetGPUProjectionMatrix(rawProjection(data), false);
+            Matrix4x4 rasterProjection = GL.GetGPUProjectionMatrix(data.GetProjectionMatrix(), false);
             Matrix4x4 shift = rasterProjection * projection.inverse;
             // Measure the translation actually applied after Unity's GPU projection conversion.
             Vector2 rasterJitter = new Vector2(shift.m03 * data.cameraTargetDescriptor.width * 0.5f,
@@ -376,7 +379,10 @@ namespace ReScaleFrame.Unity
                 builder.UseTexture(color, AccessFlags.Read);
                 if (depth.IsValid()) builder.UseTexture(depth, AccessFlags.Read);
                 if (motion.IsValid()) builder.UseTexture(motion, AccessFlags.Read);
-                if (output.IsValid()) builder.UseTexture(output, AccessFlags.Write);
+                if (output.IsValid()) {
+                    builder.UseTexture(output, AccessFlags.Write);
+                    pass.DisplayOutput = builder.CreateTransientTexture(in output);
+                }
                 builder.AllowPassCulling(false); builder.AllowGlobalStateModification(true);
                 builder.SetRenderFunc<PassData>(executePass);
             }
@@ -395,6 +401,18 @@ namespace ReScaleFrame.Unity
             if (depth == null || depth.rt == null || motion == null || motion.rt == null) return false;
             packet.Depth = depth.rt.GetNativeTexturePtr(); packet.Motion = motion.rt.GetNativeTexturePtr();
             return true;
+        }
+        private static void Blit(UnsafeGraphContext context, RTHandle from, RTHandle to,
+            uint width, uint height, Vector4 scaleBias, bool bilinear)
+        {
+            context.cmd.SetRenderTarget(to);
+            context.cmd.SetViewport(new Rect(0, 0, width, height));
+            Blitter.BlitTexture(CommandBufferHelpers.GetNativeCommandBuffer(context.cmd), from, scaleBias, 0, bilinear);
+        }
+
+        internal static Vector4 SourceRect(float widthRatio, float heightRatio, bool flip)
+        {
+            return new Vector4(widthRatio, flip ? -heightRatio : heightRatio, 0, flip ? heightRatio : 0);
         }
         private static void ExecuteOverlay(PassData data, UnsafeGraphContext context)
         {
@@ -422,29 +440,47 @@ namespace ReScaleFrame.Unity
                 if (++failures <= 6) Native.Log("Temporal inputs refused: source has no owned RenderTexture.");
                 return;
             }
+            bool colorBottomUp = context.GetTextureUVOrigin(in pass.Color) == TextureUVOrigin.BottomLeft;
+            if (colorBottomUp) packet.Flags |= PacketFlags.ColorBottomUp;
+            if (pass.Depth.IsValid() && context.GetTextureUVOrigin(in pass.Depth) == TextureUVOrigin.BottomLeft)
+                packet.Flags |= PacketFlags.DepthBottomUp;
+            if (pass.Motion.IsValid() && context.GetTextureUVOrigin(in pass.Motion) == TextureUVOrigin.BottomLeft)
+                packet.Flags |= PacketFlags.MotionBottomUp;
+            RTHandle graphOutput = null, vendorOutput = null;
+            bool flipOutput = false;
             if ((packet.Flags & PacketFlags.Probe) == 0)
             {
-                RTHandle output = pass.Output;
-                // Queued before the event, so provider refusal always leaves a complete spatial fallback.
-                context.cmd.SetRenderTarget(output);
-                context.cmd.SetViewport(new Rect(0, 0, packet.Camera.OutputWidth, packet.Camera.OutputHeight));
-                var validRectangle = new Vector4((float)packet.Camera.RenderWidth / color.rt.width,
-                    (float)packet.Camera.RenderHeight / color.rt.height, 0, 0);
-                Blitter.BlitTexture(CommandBufferHelpers.GetNativeCommandBuffer(context.cmd), color, validRectangle, 0, true);
-                if (!producer.Valid) return;
-                if ((packet.Flags & PacketFlags.NoInputs) != 0) return;
-                packet.Output = output.rt.GetNativeTexturePtr();
-                if (!BindTemporal(pass, ref packet)) return;
+                graphOutput = pass.Output;
+                flipOutput = context.GetTextureUVOrigin(in pass.Output) == TextureUVOrigin.BottomLeft;
+                vendorOutput = flipOutput ? (RTHandle)pass.DisplayOutput : graphOutput;
+                // The event can decline after enqueue. Seed its actual destination before it runs.
+                var sourceRect = SourceRect((float)packet.Camera.RenderWidth / color.rt.width,
+                    (float)packet.Camera.RenderHeight / color.rt.height, colorBottomUp);
+                Blit(context, color, vendorOutput, packet.Camera.OutputWidth, packet.Camera.OutputHeight, sourceRect, true);
+                packet.Output = vendorOutput.rt.GetNativeTexturePtr();
             }
-            if ((packet.Flags & PacketFlags.InputsOnly) != 0 && !BindTemporal(pass, ref packet)) return;
-            if (!producer.Valid) return;
-            packet.Color = color.rt.GetNativeTexturePtr();
-            Submit(context, ref packet, 0);
+            if (producer.Valid && (packet.Flags & PacketFlags.NoInputs) == 0 && BindTemporal(pass, ref packet)) {
+                packet.Color = color.rt.GetNativeTexturePtr();
+                Submit(context, ref packet, 0);
+                if (lastOriginGeneration != packet.Generation) {
+                    lastOriginGeneration = packet.Generation;
+                    Native.Log("URP temporal rows frame=" + packet.Frame + " generation=" + packet.Generation +
+                        " bottomUp(color,depth,motion,return)=" + colorBottomUp + "," +
+                        ((packet.Flags & PacketFlags.DepthBottomUp) != 0) + "," +
+                        ((packet.Flags & PacketFlags.MotionBottomUp) != 0) + "," + flipOutput +
+                        " render=" + packet.Camera.RenderWidth + "x" + packet.Camera.RenderHeight +
+                        " source=" + color.rt.width + "x" + color.rt.height);
+                }
+            }
+            if (flipOutput)
+                Blit(context, vendorOutput, graphOutput, packet.Camera.OutputWidth, packet.Camera.OutputHeight,
+                    SourceRect(1, 1, true), false);
             }
         }
         internal static void Clear()
         {
             CharacterMotion.Clear();
+            lastOriginGeneration = uint.MaxValue;
             views.Clear(); failures = jitterReports = 0; overlayFrame = hudlessFrame = -1;
             Native.ResetConfiguration();
         }
