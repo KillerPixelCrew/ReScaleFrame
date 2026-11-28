@@ -287,6 +287,8 @@ mod sr_history;
 #[cfg(windows)]
 mod sr_legacy;
 #[cfg(windows)]
+mod sr_prepare;
+#[cfg(windows)]
 mod sr_session;
 #[cfg(windows)]
 mod streamline_generation_records;

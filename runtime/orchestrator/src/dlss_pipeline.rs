@@ -23,6 +23,7 @@ use crate::sr_legacy::{
     Adapter, rsf_sr_legacy_destroy, rsf_sr_legacy_evaluate, rsf_sr_legacy_fg_inputs,
     rsf_sr_legacy_select, rsf_sr_legacy_warm_up,
 };
+use crate::sr_prepare::{Preparation, Spawn};
 use crate::sr_session::has_capacity;
 use crate::sync::lock;
 use crate::sys::rsf_dlss_setup;
@@ -63,6 +64,8 @@ pub(super) const RESOURCE_FAILED: i32 = -7;
 pub(super) const MOTION_DECODE_FAILED: i32 = -8;
 pub(super) const FRAME_REFUSED: i32 = -9;
 pub(super) const EVALUATE_FAILED: i32 = -10;
+// Accepted: the backend is being prepared and the active one keeps serving until it commits.
+pub(super) const PENDING: i32 = 1;
 // rsf_dlss_result: the adapter, driver or OS cannot run DLSS.
 const DLSS_NOT_SUPPORTED: i32 = -7;
 // dlss.h quality.
@@ -169,6 +172,126 @@ impl Range {
 /// The backends this pipeline serves: the vendors' and the Runtime's own FSR1.
 fn served(backend: u32) -> bool {
     matches!(backend, RSF_SR_DLSS..=RSF_SR_XESS | RSF_SR_SPATIAL)
+}
+
+/// The backends served through the legacy adapter, whose vendors build their pipelines on first
+/// use and are therefore prepared away from the render thread.
+fn prepared(backend: u32) -> bool {
+    backend != RSF_SR_DLSS && backend != RSF_SR_SPATIAL
+}
+
+/// An alternate backend asked for at one output and quality.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Request {
+    backend: u32,
+    output: [u32; 2],
+    quality: u32,
+}
+
+/// A preparation's result: the adapter it built, or the refusal, and the render range selected.
+/// Whoever holds it last releases the adapter.
+struct Staged {
+    result: i32,
+    adapter: *mut Adapter,
+    range: Range,
+}
+
+// SAFETY: the adapter is used by one thread at a time: the worker that builds it, then whoever
+// holds the Staged (see sr_prepare).
+unsafe impl Send for Staged {}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        unsafe { rsf_sr_legacy_destroy(self.adapter) };
+    }
+}
+
+/// What creating an alternate adapter needs, copied so that a worker can create one.
+struct Recipe {
+    device: IUnknown,
+    directories: Vec<CString>,
+    units_to_meters: f32,
+    standard_depth: u32,
+    auto_exposure: u32,
+    // The pipeline, for forward_backend. The process pipeline is static.
+    log_user: usize,
+}
+
+// SAFETY: a worker calls only free-threaded ID3D11Device methods through the device (Bridge::open:
+// GetImmediateContext and QueryInterface, which take no context lock; CreateFence) and never uses
+// the immediate context. stage() keeps a single-threaded device on the frame thread.
+unsafe impl Send for Recipe {}
+
+impl Recipe {
+    unsafe fn create(&self, [width, height]: [u32; 2]) -> (i32, *mut Adapter) {
+        let directories: [*const c_char; 4] =
+            std::array::from_fn(|i| self.directories.get(i).map_or(c"".as_ptr(), |d| d.as_ptr()));
+        let mut adapter = null_mut();
+        let result = unsafe {
+            leaf::alternate_create(
+                self.device.as_raw(),
+                width,
+                height,
+                directories.as_ptr(),
+                self.units_to_meters,
+                self.standard_depth,
+                self.auto_exposure,
+                Some(forward_backend),
+                self.log_user as Raw,
+                &mut adapter,
+            )
+        };
+        (result, adapter.cast())
+    }
+}
+
+/* Builds the adapter for `request`, selects the backend, and lets the vendor build its pipelines
+with one throwaway dispatch. Runs on a worker. Nothing here reaches the game's immediate context: a
+fresh bridge has issued no D3D11 signal for its select to flush, and the warm-up records on the
+bridge's own D3D12 queue with resources, a list and a fence of its own (sr_bridge.rs Bridge::open,
+select, warm_up). A dispatch whose completion is not observed stays pending inside the bridge,
+which keeps the SDK context alive until it retires. */
+fn prepare(recipe: Recipe, request: Request) -> Staged {
+    let Request {
+        backend,
+        output,
+        quality,
+    } = request;
+    let note = |line: String| crate::sr_prepare::defer(line.as_bytes());
+    let started = Instant::now();
+    let (mut result, adapter) = unsafe { recipe.create(output) };
+    let mut staged = Staged {
+        result,
+        adapter,
+        range: Range::alternate(output),
+    };
+    let range = &mut staged.range;
+    if result == OK {
+        result = unsafe {
+            rsf_sr_legacy_select(
+                adapter,
+                backend,
+                quality,
+                &mut range.width,
+                &mut range.height,
+            )
+        };
+    }
+    if result == OK
+        && unsafe {
+            rsf_sr_legacy_warm_up(adapter, range.width, range.height, output[0], output[1])
+        } != 0
+    {
+        note(format!(
+            "backend {backend} warm-up dispatch failed; its first frame may build the pipelines instead"
+        ));
+    }
+    note(format!(
+        "backend {backend} prepared in {:.0} ms",
+        started.elapsed().as_secs_f64() * 1000.0
+    ));
+    staged.result = result;
+    staged
 }
 
 /// Fields read or written from other threads.
@@ -295,6 +418,11 @@ struct Owned {
     motion: DecodeParams,
     reported: Reported,
     alternate: *mut Adapter,
+    // The alternate backend being prepared away from the render thread, at most one.
+    preparing: Option<(Request, Preparation<Staged>)>,
+    // The request whose preparation was last refused, so that a caller asking again every frame
+    // does not start a worker every frame.
+    refused: Option<Request>,
     // Whether the frames offer an exposure texture, so that an alternate context is created with
     // the policy the first evaluate will ask for.
     exposure_manual: bool,
@@ -346,6 +474,8 @@ impl Owned {
                 extent: [0; 2],
             },
             alternate: null_mut(),
+            preparing: None,
+            refused: None,
             exposure_manual: false,
             last_evaluated: [0; 3],
             directories: Vec::new(),
@@ -384,8 +514,18 @@ impl Owned {
         self.decode_failed = [0; 2];
     }
 
-    fn directory_pointers(&self) -> [*const c_char; 4] {
-        std::array::from_fn(|i| self.directories.get(i).map_or(c"".as_ptr(), |d| d.as_ptr()))
+    fn recipe(&self, pipeline: &Pipeline) -> Recipe {
+        Recipe {
+            device: self
+                .device
+                .clone()
+                .expect("a running pipeline holds its device"),
+            directories: self.directories.clone(),
+            units_to_meters: self.units_to_meters,
+            standard_depth: self.standard_depth,
+            auto_exposure: u32::from(!self.exposure_manual),
+            log_user: std::ptr::from_ref(pipeline) as usize,
+        }
     }
 }
 
@@ -478,6 +618,16 @@ unsafe extern "C" fn forward_decode(_: Raw, message: *const c_char) {
 }
 unsafe extern "C" fn forward_dump(_: Raw, message: *const c_char) {
     unsafe { PROCESS.forward(b"dump", message) };
+}
+// An alternate adapter's vendor lines. While a worker prepares one they wait for the frame thread.
+unsafe extern "C" fn forward_backend(pipeline: Raw, message: *const c_char) {
+    if message.is_null() {
+        return;
+    }
+    let line = unsafe { CStr::from_ptr(message) }.to_bytes();
+    if !crate::sr_prepare::defer(line) {
+        unsafe { (*pipeline.cast::<Pipeline>()).say(line) };
+    }
 }
 
 #[cfg_attr(test, allow(dead_code))]
@@ -598,27 +748,6 @@ impl Pipeline {
         let target = unsafe { com_ref::owned(leaf::create_texture(device, &desc)) }?;
         unsafe { leaf::clear_black(device, target.as_raw()) };
         Some(target)
-    }
-
-    unsafe fn create_alternate(&self, owned: &Owned, width: u32, height: u32) -> (i32, Raw) {
-        let sink = *lock(&self.sink);
-        let directories = owned.directory_pointers();
-        let mut adapter = null_mut();
-        let result = unsafe {
-            leaf::alternate_create(
-                owned.device(),
-                width,
-                height,
-                directories.as_ptr(),
-                owned.units_to_meters,
-                owned.standard_depth,
-                u32::from(!owned.exposure_manual),
-                sink.log,
-                sink.user as Raw,
-                &mut adapter,
-            )
-        };
-        (result, adapter)
     }
 
     unsafe fn close_dlss(&self, owned: &mut Owned) -> i32 {
@@ -788,6 +917,14 @@ impl Pipeline {
         }
         drop(self.set_output(owned, None));
         self.release_layer(owned);
+        // Not waited for: its worker releases what it built when it finishes.
+        if let Some((request, _)) = owned.preparing.take() {
+            self.say(format!(
+                "abandoning the preparation of backend {}",
+                request.backend
+            ));
+        }
+        owned.refused = None;
         unsafe { rsf_sr_legacy_destroy(owned.alternate) };
         owned.alternate = null_mut();
         let shutdown = unsafe { self.close_dlss(owned) };
@@ -898,22 +1035,21 @@ impl Pipeline {
             true,
         );
         let [width, height] = [setup.output_width, setup.output_height];
-        let mut range = Range::alternate([width, height]);
-        let result = if backend == RSF_SR_DLSS {
+        let (result, range) = if backend == RSF_SR_DLSS {
             match unsafe { self.prepare_dlss(owned, [width, height], setup.quality) } {
-                Ok(plan) => {
-                    range = plan;
-                    OK
-                }
-                Err(result) => result,
+                Ok(plan) => (OK, plan),
+                Err(result) => (result, Range::default()),
             }
-        } else if backend == RSF_SR_SPATIAL {
-            range = Range::spatial([width, height], setup.quality);
-            self.prepare_spatial(owned)
         } else {
-            unsafe {
-                self.select_alternate(owned, backend, [width, height], setup.quality, &mut range)
-            }
+            // A prepared backend starts on the Runtime's FSR1, which serves until it commits. A
+            // device that cannot build FSR1 cannot build the motion decode either.
+            let range = Range::spatial([width, height], setup.quality);
+            (self.prepare_spatial(owned), range)
+        };
+        let active = if prepared(backend) {
+            RSF_SR_SPATIAL
+        } else {
+            backend
         };
         if result != OK {
             unsafe { self.tear_down(owned) };
@@ -930,7 +1066,7 @@ impl Pipeline {
         {
             let mut shared = self.shared();
             shared.supported = owned.streamline_loaded;
-            shared.backend = backend;
+            shared.backend = active;
             shared.requested_backend = backend;
             shared.output = [width, height];
             shared.quality = setup.quality;
@@ -941,9 +1077,20 @@ impl Pipeline {
             shared.running = true;
         }
         self.say(format!(
-            "pipeline ready: backend {backend} renders {}x{} for {width}x{height}",
+            "pipeline ready: backend {active} renders {}x{} for {width}x{height}",
             range.width, range.height
         ));
+        if active != backend {
+            self.stage(
+                owned,
+                Request {
+                    backend,
+                    output: [width, height],
+                    quality: setup.quality,
+                },
+            );
+            self.settle(owned);
+        }
         OK
     }
 
@@ -959,7 +1106,11 @@ impl Pipeline {
             return NOT_RUNNING;
         };
         let owned = &mut *guard;
-        unsafe { self.evaluate_scene(owned, context, frame) }
+        let result = unsafe { self.evaluate_scene(owned, context, frame) };
+        // After the frame, which was rendered for the backend that evaluated it: the caller plans
+        // the next one from the status, which now names the committed backend's size.
+        self.settle(owned);
+        result
     }
 
     unsafe fn evaluate_scene(&self, o: &mut Owned, context: Raw, frame: &Frame) -> i32 {
@@ -1989,14 +2140,16 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
         width_out: *mut u32,
         height_out: *mut u32,
     ) -> i32 {
-        let Some(guard) = self.owned() else {
+        let Some(mut guard) = self.owned() else {
             return NOT_RUNNING;
         };
+        let o = &mut *guard;
+        if !self.shared().running {
+            return NOT_RUNNING;
+        }
+        self.settle(o);
         let (backend, output) = {
             let shared = self.shared();
-            if !shared.running {
-                return NOT_RUNNING;
-            }
             (shared.backend, shared.output)
         };
         let range = if backend == RSF_SR_SPATIAL {
@@ -2005,7 +2158,7 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
             let mut range = Range::alternate(output);
             if unsafe {
                 rsf_sr_legacy_select(
-                    guard.alternate,
+                    o.alternate,
                     backend,
                     quality,
                     &mut range.width,
@@ -2028,6 +2181,7 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
             shared.range = range;
             shared.restart_history();
         }
+        self.restage(o);
         unsafe { write_render_size(&range, width_out, height_out) };
         OK
     }
@@ -2051,6 +2205,7 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
         if o.device.is_none() || o.output.is_none() {
             return NOT_RUNNING;
         }
+        self.settle(o);
 
         let (output, current, backend, quality) = {
             let shared = self.shared();
@@ -2070,8 +2225,13 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
         } else if backend == RSF_SR_SPATIAL {
             range = Range::spatial([width, height], quality);
         } else {
-            let (mut result, created) = unsafe { self.create_alternate(o, width, height) };
-            next_alternate = created.cast();
+            // The active backend at the new output, built here: the output texture changes in this
+            // call and the old context cannot serve the new size. No warm-up: this backend's
+            // preparation built its pipelines once already, and the first evaluate's rebuild is
+            // expected to come from the driver's cache (unmeasured; see the backend's next
+            // "SR submitted successfully" line after "output resized").
+            let (mut result, created) = unsafe { o.recipe(self).create([width, height]) };
+            next_alternate = created;
             if result == 0 {
                 result = unsafe {
                     rsf_sr_legacy_select(
@@ -2121,6 +2281,7 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
             "output resized to {width}x{height}; backend {backend} plans {}x{}",
             range.width, range.height
         ));
+        self.restage(o);
         OK
     }
 
@@ -2136,61 +2297,123 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
         OK
     }
 
-    unsafe fn select_alternate(
-        &self,
-        o: &mut Owned,
-        backend: u32,
-        output: [u32; 2],
-        quality: u32,
-        range: &mut Range,
-    ) -> i32 {
-        let mut result = OK;
-        if o.alternate.is_null() {
-            let (created, adapter) = unsafe { self.create_alternate(o, output[0], output[1]) };
-            result = created;
-            o.alternate = adapter.cast();
-        }
-        if result == 0 {
-            // A vendor builds its pipelines at its first dispatch (FSR4: about 25 s on a cold
-            // driver cache). Done here, at the boundary, with a line before and after.
+    /* Starts preparing `request` on a worker, or on this thread for a device that only one thread
+    may use. The vendor builds its pipelines on first use (FSR4: 33 s on a cold driver cache, past
+    Unreal's 30 s render fence), so that build must not happen on the render thread. The latest
+    request wins: a preparation it replaces is abandoned to its worker. */
+    fn stage(&self, o: &mut Owned, request: Request) {
+        let Request {
+            backend,
+            output: [width, height],
+            quality,
+        } = request;
+        if let Some((previous, _)) = o.preparing.take() {
             self.say(format!(
-                "preparing backend {backend}: the vendor builds its pipelines on first use; the game pauses until it is done"
-            ));
-            let started = Instant::now();
-            result = unsafe {
-                rsf_sr_legacy_select(
-                    o.alternate,
-                    backend,
-                    quality,
-                    &mut range.width,
-                    &mut range.height,
-                )
-            };
-            if result == 0
-                && unsafe {
-                    rsf_sr_legacy_warm_up(
-                        o.alternate,
-                        range.width,
-                        range.height,
-                        output[0],
-                        output[1],
-                    )
-                } != 0
-            {
-                self.say(format!(
-                    "backend {backend} warm-up dispatch failed; its first frame may build the pipelines instead"
-                ));
-            }
-            self.say(format!(
-                "backend {backend} prepared in {:.0} ms",
-                started.elapsed().as_secs_f64() * 1000.0
+                "superseding the preparation of backend {}",
+                previous.backend
             ));
         }
-        result
+        let threaded = unsafe { leaf::free_threaded(o.device()) };
+        let active = self.shared().backend;
+        self.say(if threaded {
+            format!(
+                "preparing backend {backend} for {width}x{height} at quality {quality} on a worker thread; backend {active} serves until the vendor has built its pipelines"
+            )
+        } else {
+            format!(
+                "preparing backend {backend} for {width}x{height} at quality {quality} on the render thread, because the device is single-threaded; the game pauses until the vendor has built its pipelines"
+            )
+        });
+        let spawn: Spawn = if threaded {
+            leaf::spawn
+        } else {
+            crate::sr_prepare::inline
+        };
+        let recipe = o.recipe(self);
+        o.preparing = Some((
+            request,
+            Preparation::start(spawn, move || prepare(recipe, request)),
+        ));
+        self.shared().last_switch_result = PENDING;
     }
 
-    // Compatibility selector for the existing frame pipeline, run at the render-thread command
-    // boundary. Refusals preserve the active backend.
+    // A preparation is for one output and quality; a change to either starts it again.
+    fn restage(&self, o: &mut Owned) {
+        let Some(request) = o.preparing.as_ref().map(|(request, _)| *request) else {
+            return;
+        };
+        let (output, quality) = {
+            let shared = self.shared();
+            (shared.output, shared.quality)
+        };
+        if (request.output, request.quality) != (output, quality) {
+            self.stage(
+                o,
+                Request {
+                    output,
+                    quality,
+                    ..request
+                },
+            );
+        }
+    }
+
+    // At a frame boundary on the frame thread: passes on what a preparation logged and, once it
+    // has finished, makes its backend the active one with history restarted, or reports the
+    // refusal and keeps the active backend.
+    fn settle(&self, o: &mut Owned) {
+        let Some((request, preparation)) = &o.preparing else {
+            return;
+        };
+        let request = *request;
+        // Taken first: a finished worker queued every line before it stored its result.
+        let finished = preparation.take();
+        for line in preparation.lines() {
+            self.say(line);
+        }
+        let Some(mut staged) = finished else {
+            return;
+        };
+        o.preparing = None;
+        let backend = request.backend;
+        if staged.result != OK {
+            o.refused = Some(request);
+            let active = {
+                let mut shared = self.shared();
+                shared.last_switch_result = staged.result;
+                shared.backend
+            };
+            self.say(format!(
+                "backend {backend} refused ({}); keeping {active}",
+                staged.result
+            ));
+            return;
+        }
+        // The replaced adapter retires its last frame's GPU work on this thread, which owns the
+        // immediate context that work was issued on.
+        let adapter = std::mem::replace(&mut staged.adapter, null_mut());
+        unsafe { rsf_sr_legacy_destroy(std::mem::replace(&mut o.alternate, adapter)) };
+        let range = staged.range;
+        {
+            let mut shared = self.shared();
+            shared.backend = backend;
+            shared.supported = o.streamline_loaded;
+            shared.range = range;
+            shared.last_switch_result = OK;
+            shared.restart_history();
+        }
+        self.say(format!(
+            "selected backend {backend}: {}x{}",
+            range.width, range.height
+        ));
+    }
+
+    /* Run at the render-thread command boundary. DLSS and FSR1 switch in the call. The others
+    return PENDING and are prepared away from the render thread while the active backend keeps
+    serving; the switch commits after a later frame, which the status shows, and a refusal keeps
+    the active backend. The render size written is the active backend's. Asking again for the
+    backend being prepared returns PENDING without starting over, and for the one last refused at
+    this output and quality returns the refusal without trying again. */
     pub(super) unsafe fn select_backend(
         &self,
         backend: u32,
@@ -2204,6 +2427,7 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
         if o.device.is_none() || o.output.is_none() {
             return NOT_RUNNING;
         }
+        self.settle(o);
         // Auto is the provider this adapter prefers among those the packages serve.
         let backend = if backend == rsf_game_sys::RSF_SR_AUTO {
             let vendor = o.device.as_ref().and_then(|device| unsafe {
@@ -2216,11 +2440,60 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
         if !served(backend) {
             return INVALID;
         }
-        let (output, quality) = {
+        let (output, quality, active) = {
             let mut shared = self.shared();
             shared.requested_backend = backend;
-            (shared.output, shared.quality)
+            (shared.output, shared.quality, shared.backend)
         };
+        if prepared(backend) {
+            let request = Request {
+                backend,
+                output,
+                quality,
+            };
+            let result = if backend == active {
+                // Already serving: whatever else was being prepared is superseded.
+                if let Some((previous, _)) = o.preparing.take() {
+                    self.say(format!(
+                        "abandoning the preparation of backend {}: backend {backend} is active",
+                        previous.backend
+                    ));
+                }
+                self.shared().last_switch_result = OK;
+                OK
+            } else if o.refused == Some(request) {
+                NOT_SUPPORTED
+            } else {
+                if o.preparing
+                    .as_ref()
+                    .is_none_or(|(staged, _)| *staged != request)
+                {
+                    o.refused = None;
+                    self.stage(o, request);
+                    // Already finished when the device kept the preparation on this thread.
+                    self.settle(o);
+                }
+                if self.shared().backend == backend {
+                    OK
+                } else if o.refused == Some(request) {
+                    NOT_SUPPORTED
+                } else {
+                    PENDING
+                }
+            };
+            if result != NOT_SUPPORTED {
+                let range = self.shared().range;
+                unsafe { write_render_size(&range, width_out, height_out) };
+            }
+            return result;
+        }
+        if let Some((previous, _)) = o.preparing.take() {
+            self.say(format!(
+                "abandoning the preparation of backend {}: backend {backend} selected",
+                previous.backend
+            ));
+        }
+        o.refused = None;
         let mut range = Range::alternate(output);
         let result = if backend == RSF_SR_DLSS {
             let was_loaded = o.streamline_loaded;
@@ -2240,11 +2513,9 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
                 unsafe { self.close_dlss(o) };
             }
             result
-        } else if backend == RSF_SR_SPATIAL {
+        } else {
             range = Range::spatial(output, quality);
             self.prepare_spatial(o)
-        } else {
-            unsafe { self.select_alternate(o, backend, output, quality, &mut range) }
         };
         let active = {
             let mut shared = self.shared();

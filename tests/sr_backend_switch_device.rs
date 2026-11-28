@@ -25,6 +25,8 @@ const FSR3: u32 = 3;
 const FSR4: u32 = 4;
 const XESS: u32 = 5;
 const SWITCHES: [u32; 5] = [FSR4, XESS, FSR3, DLSS, FSR4];
+// RSF_DLSS_PIPELINE_PENDING.
+const PENDING: i32 = 1;
 const WIDTH: u32 = 1280;
 const HEIGHT: u32 = 720;
 static ORIGIN: OnceLock<Instant> = OnceLock::new();
@@ -295,15 +297,64 @@ fn warm_up(rig: &mut Rig, runtime: &Runtime) -> bool {
     true
 }
 
+fn status(runtime: &Runtime) -> Status {
+    let mut status: Status = unsafe { std::mem::zeroed() };
+    status.struct_size = size_of::<Status>() as u32;
+    unsafe { (runtime.status)(&mut status) };
+    status
+}
+
+/* Frames until `backend` commits or its preparation ends, as a game keeps rendering while the
+Runtime prepares it: whether it committed, how long that took and the slowest frame meanwhile. */
+fn until_settled(
+    rig: &mut Rig,
+    runtime: &Runtime,
+    backend: u32,
+    failures: &mut u32,
+) -> (bool, f64, f64) {
+    let started = Instant::now();
+    let mut worst = 0.0_f64;
+    loop {
+        let state = status(runtime);
+        if state.backend == backend || state.last_switch_result != PENDING {
+            return (state.backend == backend, milliseconds(started), worst);
+        }
+        if started.elapsed().as_secs() > 180 {
+            println!("backend {backend} still preparing after 180 s");
+            return (false, milliseconds(started), worst);
+        }
+        let frame = Instant::now();
+        let result = rig.run_frame(runtime);
+        rig.present();
+        worst = worst.max(milliseconds(frame));
+        check!(failures, result == 0);
+    }
+}
+
 fn measure_switches(rig: &mut Rig, runtime: &Runtime, baseline: bool, failures: &mut u32) {
     check!(failures, warm_up(rig, runtime));
     let mut first_select = 0.0;
     for backend in SWITCHES {
         let start = Instant::now();
-        let result = unsafe { (runtime.select)(backend, null_mut(), null_mut()) };
+        let mut result = unsafe { (runtime.select)(backend, null_mut(), null_mut()) };
         let select_ms = milliseconds(start);
+        let mut preparing_worst = 0.0;
+        if result == PENDING {
+            let (committed, preparing_ms, worst) = until_settled(rig, runtime, backend, failures);
+            preparing_worst = worst;
+            result = if committed {
+                0
+            } else {
+                status(runtime).last_switch_result
+            };
+            println!(
+                "PREPARE backend {backend}: {preparing_ms:.0} ms on the worker, slowest frame meanwhile {preparing_worst:.1} ms, committed {committed}"
+            );
+        }
         if !baseline {
             check!(failures, result == 0);
+            // Neither the call nor any frame while the backend was prepared may stall.
+            check!(failures, select_ms < 250.0 && preparing_worst < 250.0);
         }
         let (mut first_ms, mut later_ms) = (0.0, 0.0_f64);
         if result == 0 {
@@ -376,9 +427,10 @@ unsafe extern "C" fn rsf_sr_backend_switch_fixture(argc: i32, argv: *const *cons
     let mut failures = 0;
     let tally = &mut failures;
     if alternate_start {
-        let mut pipeline: Status = unsafe { std::mem::zeroed() };
-        pipeline.struct_size = size_of::<Status>() as u32;
-        check!(tally, (unsafe { (runtime.status)(&mut pipeline) }) == 0);
+        // FSR1 serves while FSR3 is prepared.
+        let (committed, _, worst) = until_settled(&mut rig, &runtime, FSR3, tally);
+        check!(tally, committed && worst < 250.0);
+        let pipeline = status(&runtime);
         check!(
             tally,
             pipeline.backend == FSR3 && pipeline.requested_backend == FSR3

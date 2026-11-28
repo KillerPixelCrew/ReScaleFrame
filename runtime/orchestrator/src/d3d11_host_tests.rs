@@ -73,6 +73,10 @@ thread_local! {
     static CONTEXT: Cell<Raw> = const { Cell::new(null_mut()) };
     static EVALUATE: Cell<i32> = const { Cell::new(0) };
     static EVALUATE_ORDERED: Cell<u32> = const { Cell::new(1) };
+    // The fake pipeline: what select answers, then its active and requested backends, last
+    // switch result and render size, as its status reports them.
+    static SELECT: Cell<i32> = const { Cell::new(0) };
+    static PIPELINE: Cell<(u32, u32, i32, [u32; 2])> = const { Cell::new((0, 0, 0, [32, 32])) };
     static RESERVE_OK: Cell<bool> = const { Cell::new(true) };
     static RESERVES: Cell<u32> = const { Cell::new(0) };
     static OWNER_FACADE: Cell<i32> = const { Cell::new(0) };
@@ -111,16 +115,16 @@ pub(super) mod native {
         none as com_identity, nothing as dump_poll, nothing as dump_request,
         observe as observer_install, output as pipeline_output, overlay_configure, overlay_present,
         owner_exists as present_has_owner, pass_fact as fg_frame, pass_fact as fg_submission,
-        pass_result as scene_pass, pass_result as window_scope, poll_toggle as overlay_poll_toggle,
-        present_path as scene_present_path, preset as pipeline_preset,
-        refuse_bridge as present_install, refuse_bridge as present_install_scoped,
-        refuse_bridge as present_prepare, release_count as com_release, resize as pipeline_resize,
-        same as same_object, select as pipeline_quality, select as pipeline_select,
-        sharpen as pipeline_sharpen, start as pipeline_start, status as pipeline_status,
-        texture_binding as scene_texture_binding, translucency as translucency_pass,
-        vendor as device_vendor, window as chain_window, window_end as fg_window_end, window_match,
-        window_present, wrap as wrap_native, yes as device_ok, yes as is_immediate,
-        zero as dump_requested,
+        pass_result as scene_pass, pass_result as window_scope, pipeline_select,
+        poll_toggle as overlay_poll_toggle, present_path as scene_present_path,
+        preset as pipeline_preset, refuse_bridge as present_install,
+        refuse_bridge as present_install_scoped, refuse_bridge as present_prepare,
+        release_count as com_release, resize as pipeline_resize, same as same_object,
+        select as pipeline_quality, sharpen as pipeline_sharpen, start as pipeline_start,
+        status as pipeline_status, texture_binding as scene_texture_binding,
+        translucency as translucency_pass, vendor as device_vendor, window as chain_window,
+        window_end as fg_window_end, window_match, window_present, wrap as wrap_native,
+        yes as device_ok, yes as is_immediate, zero as dump_requested,
     };
 }
 
@@ -252,11 +256,23 @@ pub(super) unsafe extern "C" fn cpu_event(_: *const rsf_game_cpu_event) {}
 pub(super) unsafe extern "C" fn native_present(_: Raw, _: u32, _: u32, _: u32) -> i32 {
     0
 }
-pub(super) unsafe extern "C" fn start(_: Raw, _: *const rsf_dlss_pipeline_setup, _: u32) -> i32 {
+pub(super) unsafe extern "C" fn start(
+    _: Raw,
+    _: *const rsf_dlss_pipeline_setup,
+    backend: u32,
+) -> i32 {
+    PIPELINE.set((backend, backend, 0, [32, 32]));
     0
 }
 pub(super) unsafe extern "C" fn resize(_: u32, _: u32, _: *mut u32, _: *mut u32) -> i32 {
     0
+}
+pub(super) unsafe extern "C" fn pipeline_select(backend: u32, _: *mut u32, _: *mut u32) -> i32 {
+    let result = SELECT.get();
+    let (active, _, _, render) = PIPELINE.get();
+    let active = if result == 0 { backend } else { active };
+    PIPELINE.set((active, backend, result, render));
+    result
 }
 pub(super) unsafe extern "C" fn select(_: u32, _: *mut u32, _: *mut u32) -> i32 {
     0
@@ -267,9 +283,12 @@ pub(super) unsafe extern "C" fn preset(_: u32) -> i32 {
 pub(super) extern "C" fn sharpen(_: &rsf_render_settings) {}
 pub(super) unsafe extern "C" fn status(output: *mut rsf_dlss_pipeline_status) -> i32 {
     let output = unsafe { &mut *output };
+    let (backend, requested, switched, render) = PIPELINE.get();
     output.running = 1;
     [output.output_width, output.output_height] = [64, 64];
-    [output.render_width, output.render_height] = [32, 32];
+    [output.render_width, output.render_height] = render;
+    (output.backend, output.requested_backend) = (backend, requested);
+    output.last_switch_result = switched;
     0
 }
 pub(super) extern "C" fn colour(_: u32) {}
@@ -595,6 +614,36 @@ fn first_scene_lease_configures_and_evaluates() {
         (sampling.phases, sampling.lod_bias)
     );
     assert_eq!(planned.jitter_phases, 32);
+}
+
+#[test]
+fn a_pending_backend_plans_the_active_one_until_the_pipeline_commits() {
+    let fixture = Fixture::new();
+    assert_eq!(fixture.evaluate(), OK);
+    let plan = |fixture: &Fixture| {
+        let planned = fixture.host.shared().planned;
+        (planned.enabled, planned.sr_backend, planned.render_width)
+    };
+    SELECT.set(PIPELINE_PENDING);
+    fixture.host.shared().desired.sr_backend = 4;
+    fixture.evaluate();
+    assert_eq!(
+        plan(&fixture),
+        (1, RSF_SR_DLSS, 32),
+        "DLSS plans while 4 is prepared"
+    );
+    assert_eq!(fixture.host.lock_graphics().backend, 4, "not asked again");
+    // The pipeline commits after a frame; the next plan is the new backend's size.
+    PIPELINE.set((4, 4, 0, [24, 24]));
+    fixture.evaluate();
+    assert_eq!(plan(&fixture), (1, 4, 24));
+    // A refused preparation plans nothing, as a refused selection does.
+    fixture.host.shared().desired.sr_backend = 5;
+    fixture.evaluate();
+    assert_eq!(plan(&fixture), (1, 4, 24));
+    PIPELINE.set((4, 5, -7, [24, 24]));
+    fixture.evaluate();
+    assert_eq!(plan(&fixture).0, 0);
 }
 
 #[test]

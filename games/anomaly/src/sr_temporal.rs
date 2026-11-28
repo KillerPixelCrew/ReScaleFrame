@@ -34,6 +34,8 @@ type Raw = *mut c_void;
 const OK: i32 = 0;
 const STREAMLINE_FAILED: i32 = -5;
 const NOT_SUPPORTED: i32 = -6;
+// RSF_DLSS_PIPELINE_PENDING: accepted, being prepared while the active backend serves.
+const PENDING: i32 = 1;
 pub(crate) const DLSS: u32 = 1;
 pub(crate) const FSR3: u32 = 3;
 pub(crate) const FSR4: u32 = 4;
@@ -57,6 +59,7 @@ fn backend_name(backend: u32) -> &'static str {
 fn result_name(result: i32) -> &'static str {
     match result {
         OK => "ok",
+        PENDING => "pending",
         -1 => "invalid argument",
         -2 => "ABI mismatch",
         -3 => "already running",
@@ -226,7 +229,6 @@ struct Counters {
     bilinear_failed: u64,
     motion_missing: u64,
     prepared: u64,
-    select_announced: u64,
     longest_select_ms: u64,
 }
 
@@ -429,7 +431,6 @@ struct RenderState {
     refused_request: Option<Settings>,
     resets: ResetFacts,
     pending_backend: Option<u32>,
-    prepared_backends: u32,
     session: u64,
 }
 
@@ -455,7 +456,12 @@ impl Driver {
         status.pipeline = pipeline;
         status.running = !render.device.is_null();
         status.applied = render.applied;
-        status.pending_backend = render.pending_backend.unwrap_or(0);
+        // From the Runtime, which also prepares the backend a start names (serving FSR1 meanwhile).
+        status.pending_backend = if pipeline.last_switch_result == PENDING {
+            pipeline.requested_backend
+        } else {
+            0
+        };
     }
 
     fn bind(
@@ -553,7 +559,6 @@ impl Driver {
         render.device = request.device;
         render.failed_start = None;
         render.resets.first = true;
-        render.prepared_backends |= 1 << backend;
         render.applied = Settings {
             backend,
             preset: 0,
@@ -584,37 +589,37 @@ impl Driver {
                 ));
             }
         }
-        if render
-            .pending_backend
-            .is_some_and(|backend| backend != wanted.backend)
+        // Going back to the active backend still asks, so that the Runtime drops the other one.
+        if wanted.backend != render.applied.backend
+            || render
+                .pending_backend
+                .is_some_and(|pending| pending != wanted.backend)
         {
-            render.pending_backend = None;
-        }
-        if wanted.backend != render.applied.backend {
-            let bit = 1 << wanted.backend;
             let name = backend_name(wanted.backend);
-            if render.prepared_backends & bit == 0 && render.pending_backend.is_none() {
-                // Let the current Present show the pending backend before blocking at the next boundary.
-                render.pending_backend = Some(wanted.backend);
-                self.published().counters.select_announced += 1;
-                render.say(&format!(
-                    "Anomaly SR stage 5: preparing {name}. The first use makes the vendor build its pipelines and the game pauses until it is done (tens of seconds for FSR4 on a cold driver cache); the select runs at the next boundary."
-                ));
-                render.refused_request = None;
-                return;
-            }
-            render.pending_backend = None;
+            // Asked again at each boundary while pending: the Runtime answers PENDING until the
+            // switch commits (OK) or its preparation is refused, without starting over.
+            let asked = render.pending_backend == Some(wanted.backend);
             let begun = Instant::now();
             let result = unsafe { (api.select_backend)(wanted.backend, null_mut(), null_mut()) };
             let took = begun.elapsed().as_millis() as u64;
             let mut published = self.published();
-            published.counters.selects += 1;
+            if !asked {
+                published.counters.selects += 1;
+            }
             published.counters.longest_select_ms = published.counters.longest_select_ms.max(took);
             published.status.select_result = result;
-            if result == OK {
+            render.pending_backend = (result == PENDING).then_some(wanted.backend);
+            if result == PENDING {
+                drop(published);
+                if !asked {
+                    render.say(&format!(
+                        "Anomaly SR stage 5: preparing {name} away from the render thread; {} serves until it is ready.",
+                        backend_name(render.applied.backend)
+                    ));
+                }
+            } else if result == OK {
                 render.applied.backend = wanted.backend;
                 render.resets.settings = true;
-                render.prepared_backends |= bit;
                 drop(published);
                 render.say(&format!(
                     "Anomaly SR stage 5: {name} selected, the boundary took {took} ms."
@@ -1103,7 +1108,7 @@ fn rsf_anomaly_sr_overlay_report(driver: &Driver, out: &mut rsf_overlay_sr_repor
     let detail;
     let reason = if status.pending_backend != 0 {
         detail = format!(
-            "Preparing {}: first use loads its model; the game pauses until it is ready",
+            "Preparing {}: the current upscaler serves until it is ready",
             backend_name(status.pending_backend)
         );
         &detail
@@ -1202,7 +1207,7 @@ fn rsf_anomaly_sr_report(
         say(&format!(
             "Anomaly SR stage 5 pipeline bound={} running={} backend={} requested={} switch={} quality={}/{} preset={} \
              render={}x{} output={}x{} frames_evaluated={} frames_refused={} last={} ({}) | starts={} start_failed={} \
-             (last {}) stops={} selects={}/{} qualities={}/{} presets={} resizes={}/{} | announced={} longest_select_ms={} \
+             (last {}) stops={} selects={}/{} qualities={}/{} presets={} resizes={}/{} | longest_select_ms={} \
              pending={} | SR={} exposure={} first_person_zero={} | {}",
             u8::from(status.bound),
             pipeline.running,
@@ -1231,7 +1236,6 @@ fn rsf_anomaly_sr_report(
             now.presets,
             now.resizes - now.resize_failures,
             now.resizes,
-            now.select_announced,
             now.longest_select_ms,
             backend_name(status.pending_backend),
             u8::from(status.requested.enabled),

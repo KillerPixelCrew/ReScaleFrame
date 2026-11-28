@@ -336,6 +336,14 @@ pub(super) unsafe fn alternate_create(
     }
 }
 
+pub(super) use crate::sr_prepare::thread as spawn;
+
+// A device created D3D11_CREATE_DEVICE_SINGLETHREADED may be called from one thread only.
+pub(super) unsafe fn free_threaded(device: Raw) -> bool {
+    let flags = unsafe { borrow::<ID3D11Device>(&device).GetCreationFlags() };
+    flags & D3D11_CREATE_DEVICE_SINGLETHREADED.0 == 0
+}
+
 pub(super) fn preset_valid(preset: u32) -> i32 {
     i32::from(crate::streamline_sr::preset_valid(preset))
 }

@@ -18,6 +18,53 @@ not here.
 | Godot | Standard and .NET engines, Vulkan SR and FG provider fixtures | Controller and export fixtures | Not a shipped game path | Generated-image comparisons against independent midpoints; some FSR2/FSR3 object-motion cases fail | [Godot developer integration](#godot-developer-integration-in-progress-25-october-2026) |
 | Minecraft (OpenGL) | Java mod with SR and FG and motion producers | Java and offscreen OpenGL checks | World geometry confirmed in the 1.1.8-dev correction; shader-pack acceptance open | None recorded | [Minecraft OpenGL SR and FG](#minecraft-opengl-sr-and-fg-17-october-2026) |
 
+## SR backends prepared off the render thread, D3D11 pipeline ABI 6, 28 November 2026
+
+Built and unit-tested (orchestrator and Anomaly), not game-run. The D3D12 and Vulkan hosts are not
+changed yet (see the end of this entry).
+
+- The defect, from the user's AC7 run (`rsf-dump.log`, 28 November 2026 21:35): selecting FSR4 from
+  the panel ran `select_alternate` on the render thread; "SR backend 4 context created in 173 ms",
+  "SR warm-up dispatch done in 33286 ms", "backend 4 prepared in 33471 ms", "selected backend 4",
+  one evaluated frame, then the process exited. UE 4.18 exits when the game thread waits on the
+  render fence for more than 30 s (`g.TimeoutForBlockOnRenderFence`, 30000 ms). The switch itself
+  succeeded; the 33 s first-use pipeline build is what no render thread may pay.
+- `sr_prepare.rs` is the core mechanism: a preparation runs on a worker thread, queues its log lines
+  (vendor lines included) for the frame thread, and hands a finished result to whoever takes it; a
+  preparation dropped before it finishes is abandoned and its worker releases what it built.
+- `dlss_pipeline.rs`: FSR2/3/4 and XeSS selections return `RSF_DLSS_PIPELINE_PENDING` (1) at once.
+  The worker builds a new legacy adapter (bridge, D3D12 session, vendor context), selects the backend
+  and runs the warm-up dispatch that builds the pipelines. That adapter becomes the active one at
+  commit, so the pipelines are built once. The worker never reaches the D3D11 immediate context: a
+  fresh bridge has issued no D3D11 signal for its select to flush, and the warm-up records on the
+  bridge's own D3D12 queue. A device created `D3D11_CREATE_DEVICE_SINGLETHREADED` prepares on the
+  render thread as before. The commit runs after `on_frame` (or inside a later select): the replaced
+  adapter is destroyed there, history restarts and the status reports the new backend and render
+  range, which the callers plan from. A refusal keeps the active backend and is remembered for that
+  backend, output and quality so a caller asking every frame does not start a worker every frame.
+  The latest selection wins; a quality change or resize restarts the preparation; stop abandons it.
+  DLSS and FSR1 still switch in the call. A start on a prepared backend starts on FSR1 and prepares
+  it the same way.
+- Callers: the D3D11 host (AC7 and every D3D11 game) records a pending backend as accepted and plans
+  the status's active backend and size; Anomaly asks again at each boundary while pending and no
+  longer announces a pause before a blocking select.
+- `rescaleframe/dlss_pipeline.h` ABI 6: the pending result and its status contract.
+- Tests: `sr_prepare` (3), `dlss_pipeline` `a_switch_is_prepared_on_a_worker_while_the_active_backend_serves_every_frame`,
+  `the_latest_selection_wins_and_every_superseded_adapter_is_released_once`,
+  `a_resize_or_quality_change_restarts_the_preparation_and_stop_abandons_it`,
+  `a_prepared_backend_starts_on_fsr1_until_it_commits`, `a_single_threaded_device_prepares_in_the_call`,
+  `d3d11_host` `a_pending_backend_plans_the_active_one_until_the_pipeline_commits`, the Anomaly
+  runtime fixture's `pending` case; `tests/sr_backend_switch_device.rs` now drives frames through
+  each preparation and fails on a select or frame slower than 250 ms (not run here).
+- Still synchronous on the D3D11 render thread: a resize with an alternate backend active creates the
+  new-size context there and its first evaluate rebuilds the pipelines (expected from the driver
+  cache, unmeasured), and a quality change on an active alternate recreates its vendor context.
+- Not changed: the D3D12 render host and the Vulkan host build the same way on the recording thread
+  (`render_host/callback.rs` `create_view` -> `sr12_create`, first `sr12_evaluate`;
+  `render_host.rs` `sr12_create`; `vulkan_host.rs` `Sr::open` -> `linked::open`, first evaluate). They
+  need the same preparation (the vendor session created and warmed on a worker, adopted at a drained
+  pass), which also needs a warm-up path for sessions on the game's own D3D12 device.
+
 ## Frame dump projection without camera matrices, input dump ABI 2, 27 November 2026
 
 Built and unit-tested (orchestrator `input_dump::abi` tests), not game-run.

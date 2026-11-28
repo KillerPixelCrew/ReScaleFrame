@@ -435,6 +435,7 @@ pub(super) mod fake {
         pub(in crate) static EVALUATE_RESULT: Cell<i32> = const { Cell::new(0) };
         pub(in crate) static EVALUATIONS: Cell<u32> = const { Cell::new(0) };
         pub(in crate) static DESTROYED: Cell<u32> = const { Cell::new(0) };
+        pub(in crate) static WARM_UPS: Cell<u32> = const { Cell::new(0) };
     }
     const BRIDGE: *mut Bridge = ptr::without_provenance_mut(0x40);
     const RESOLVE: *mut Resolve = ptr::without_provenance_mut(0x80);
@@ -481,6 +482,7 @@ pub(super) mod fake {
         _: u32,
         _: u32,
     ) -> i32 {
+        WARM_UPS.set(WARM_UPS.get() + 1);
         0
     }
     pub(super) unsafe extern "C" fn destroy(_: *mut Bridge) {

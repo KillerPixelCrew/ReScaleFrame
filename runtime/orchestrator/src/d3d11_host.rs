@@ -55,6 +55,8 @@ const NOT_READY: i32 = -3;
 const BUSY: i32 = -4;
 const NATIVE_REFUSED: i32 = -5;
 const DLSS_OK: i32 = 0;
+// RSF_DLSS_PIPELINE_PENDING: a backend accepted and being prepared off the render thread.
+const PIPELINE_PENDING: i32 = 1;
 const SOFTWARE_ADAPTER: u32 = 0x1414;
 const FG_BACKEND_FSR3: u32 = 3;
 const FG_BACKEND_FSR4: u32 = 4;
@@ -1016,10 +1018,12 @@ impl Host {
                 if g.backend != backend {
                     g.last_result =
                         unsafe { native::pipeline_select(backend, null_mut(), null_mut()) };
-                    if g.last_result == OK {
+                    // Pending is accepted: the pipeline commits it after a later frame, restarting
+                    // history itself, and the plan below follows its status until then.
+                    if g.last_result == OK || g.last_result == PIPELINE_PENDING {
                         g.backend = backend;
                         g.dlss_started |= g.backend == RSF_SR_DLSS;
-                        g.reset = true;
+                        g.reset |= g.last_result == OK;
                     }
                 }
                 if g.quality != settings.sr_quality {
@@ -1046,6 +1050,9 @@ impl Host {
             struct_size: size_of::<rsf_dlss_pipeline_status>() as u32,
             ..unsafe { std::mem::zeroed() }
         };
+        // The plan is for the backend that will evaluate the frame: the requested one, or the
+        // active one while the requested one is being prepared. A refused preparation plans
+        // nothing, as a refused selection does.
         let ready = g.running
             && unsafe { native::pipeline_status(&mut status) } == OK
             && status.running != 0
@@ -1053,11 +1060,14 @@ impl Host {
             && status.output_height == height
             && g.quality == settings.sr_quality
             && g.backend == backend
+            && (status.backend == backend
+                || (status.requested_backend == backend
+                    && status.last_switch_result == PIPELINE_PENDING))
             && g.present_result == DLSS_OK;
         self.shared().planned = if ready {
             rsf_game_render_config::plan(
                 settings.sr_enabled != 0,
-                backend,
+                status.backend,
                 [width, height],
                 [status.render_width, status.render_height],
             )

@@ -54,6 +54,9 @@ struct World {
     dumps: Vec<(String, u32, &'static str, Raw)>,
     reentered: Option<i32>,
     reenter: bool,
+    // Preparations spawned and not yet run: the worker thread, under the test's control.
+    held: Vec<Box<dyn FnOnce() + Send>>,
+    single_threaded: bool,
 }
 
 impl World {
@@ -90,7 +93,24 @@ impl World {
             dumps: Vec::new(),
             reentered: None,
             reenter: false,
+            held: Vec::new(),
+            single_threaded: false,
         }
+    }
+}
+
+pub(super) fn spawn(work: Box<dyn FnOnce() + Send>) {
+    call("spawn");
+    with(|world| world.held.push(work));
+}
+pub(super) unsafe fn free_threaded(_: Raw) -> bool {
+    with(|world| !world.single_threaded)
+}
+
+// The held preparations run to the end, oldest first, as their workers would.
+fn finish_preparations() {
+    for work in with(|world| std::mem::take(&mut world.held)) {
+        work();
     }
 }
 
@@ -398,8 +418,8 @@ pub(super) unsafe extern "C" fn alternate_create(
     _: f32,
     _: u32,
     _: u32,
-    _: rsf_dlss_pipeline_log_fn,
-    _: Raw,
+    log: rsf_dlss_pipeline_log_fn,
+    user: Raw,
     out: *mut Raw,
 ) -> i32 {
     let fsr3 = unsafe { CStr::from_ptr(*directories.add(1)) };
@@ -407,6 +427,8 @@ pub(super) unsafe extern "C" fn alternate_create(
         "alternate_create {width}x{height} {}",
         fsr3.to_string_lossy()
     ));
+    // As a vendor's own line arrives: through the sink the adapter was given.
+    unsafe { log.expect("an alternate sink")(user, c"vendor: context created".as_ptr()) };
     unsafe { out.write(legacy::adapter().cast()) };
     0
 }
@@ -985,51 +1007,118 @@ fn resize_leaves_a_cold_viewport_alone_until_dlss_has_seen_a_frame() {
     assert_eq!(status(&pipeline).output_width, 1600);
 }
 
+fn switch(pipeline: &Pipeline) -> (u32, u32, i32) {
+    let state = status(pipeline);
+    (
+        state.backend,
+        state.requested_backend,
+        state.last_switch_result,
+    )
+}
+
 #[test]
-fn backend_switches_reuse_the_legacy_owner_and_refusals_keep_the_active_backend() {
+fn a_switch_is_prepared_on_a_worker_while_the_active_backend_serves_every_frame() {
     let pipeline = Pipeline::new();
     started(&pipeline);
+    let camera = camera();
     let (mut width, mut height) = (0, 0);
     unsafe {
         assert_eq!(pipeline.select_backend(9, &mut width, &mut height), INVALID);
         legacy::SELECT.set(-7);
-        assert_eq!(
-            pipeline.select_backend(3, &mut width, &mut height),
-            NOT_SUPPORTED
-        );
+        assert_eq!(pipeline.select_backend(3, &mut width, &mut height), PENDING);
     }
-    let state = status(&pipeline);
+    assert_eq!((width, height), (640, 360), "the active backend's size");
+    assert_eq!(switch(&pipeline), (RSF_SR_DLSS, 3, PENDING));
+    assert_eq!(
+        calls("alternate_create 1280x720 C:\\ffx"),
+        0,
+        "nothing is built in the call"
+    );
+    // However long the worker takes, frames keep evaluating on DLSS.
+    for _ in 0..3 {
+        assert_eq!(run(&pipeline, &frame(&camera, [640, 360])), OK);
+    }
+    assert_eq!(with(|world| world.frames.len()), 3);
+    assert_eq!(switch(&pipeline), (RSF_SR_DLSS, 3, PENDING));
+
+    finish_preparations();
+    assert_eq!(calls("alternate_create 1280x720 C:\\ffx"), 1);
+    assert_eq!(
+        logged("vendor: context created"),
+        0,
+        "a worker's line waits for the frame thread"
+    );
+    assert_eq!(run(&pipeline, &frame(&camera, [640, 360])), OK);
+    assert_eq!(logged("vendor: context created"), 1);
+    assert_eq!(switch(&pipeline), (RSF_SR_DLSS, 3, -7));
+    assert_eq!(logged("backend 3 refused (-7); keeping 1"), 1);
+    assert_eq!(
+        legacy::DESTROYED.get(),
+        1,
+        "the refused adapter is released"
+    );
+    // The refused request is answered without another worker.
+    assert_eq!(
+        unsafe { pipeline.select_backend(3, &mut width, &mut height) },
+        NOT_SUPPORTED
+    );
+    assert_eq!(calls("spawn"), 1);
+
+    // Another quality is another request.
+    legacy::SELECT.set(0);
+    assert_eq!(
+        unsafe { pipeline.set_quality(1, &mut width, &mut height) },
+        OK
+    );
+    assert_eq!(
+        unsafe { pipeline.select_backend(3, &mut width, &mut height) },
+        PENDING
+    );
+    assert_eq!(
+        unsafe { pipeline.select_backend(3, &mut width, &mut height) },
+        PENDING
+    );
+    assert_eq!(calls("spawn"), 2, "asking again does not start over");
+    finish_preparations();
+    assert_eq!(legacy::WARM_UPS.get(), 1, "the worker built the pipelines");
+    let frames = with(|world| world.frames.len());
+    assert_eq!(run(&pipeline, &frame(&camera, [640, 360])), OK);
+    assert_eq!(
+        with(|world| world.frames.len()),
+        frames + 1,
+        "the frame rendered for DLSS is evaluated by DLSS"
+    );
+    assert_eq!(switch(&pipeline), (3, 3, OK));
     assert_eq!(
         (
-            state.backend,
-            state.requested_backend,
-            state.last_switch_result
+            status(&pipeline).render_width,
+            status(&pipeline).render_height
         ),
-        (RSF_SR_DLSS, 3, -7)
+        (320, 180)
     );
-    assert_eq!(calls("alternate_create 1280x720 C:\\ffx"), 1);
-
-    legacy::SELECT.set(0);
+    assert_eq!(logged("selected backend 3: 320x180"), 1);
+    assert_eq!(logged("backend 3 prepared in"), 2);
     assert_eq!(
         unsafe { pipeline.select_backend(3, &mut width, &mut height) },
         OK
     );
     assert_eq!((width, height), (320, 180));
     assert_eq!(
-        calls("alternate_create 1280x720 C:\\ffx"),
-        1,
-        "the adapter is kept"
+        calls("spawn"),
+        2,
+        "the active backend is not prepared again"
     );
-    assert_eq!(logged("backend 3 prepared in"), 2);
-    let camera = camera();
+
     let evaluations = legacy::EVALUATIONS.get();
+    let frames = with(|world| world.frames.len());
     assert_eq!(run(&pipeline, &frame(&camera, [320, 180])), OK);
     assert_eq!(legacy::EVALUATIONS.get(), evaluations + 1);
-    assert!(
-        with(|world| world.frames.is_empty()),
+    assert_eq!(
+        with(|world| world.frames.len()),
+        frames,
         "the DLSS feature is not asked"
     );
-    let capture = with(|world| world.captures[0]);
+    let capture = with(|world| *world.captures.last().unwrap());
     assert_eq!(
         (capture.depth, capture.motion),
         (legacy::DEPTH, legacy::MOTION)
@@ -1202,7 +1291,7 @@ fn alternate_start_skips_streamline_and_can_lazily_switch_to_dlss() {
     assert_eq!(unsafe { pipeline.start_backend(device, &setup(), 3) }, OK);
     assert_eq!(
         (status(&pipeline).backend, status(&pipeline).dlss_supported),
-        (3, 0)
+        (RSF_SR_SPATIAL, 0)
     );
     assert!(!with(|world| world
         .calls
@@ -1210,6 +1299,9 @@ fn alternate_start_skips_streamline_and_can_lazily_switch_to_dlss() {
         .any(|call| call.starts_with("load"))));
     let camera = camera();
     let frame = frame(&camera, [320, 180]);
+    finish_preparations();
+    assert_eq!(run(&pipeline, &frame), OK);
+    assert_eq!(status(&pipeline).backend, 3);
     assert_eq!(run(&pipeline, &frame), OK);
     let output = pipeline.output_texture();
     assert_eq!(
@@ -1238,6 +1330,9 @@ fn alternate_quality_change_restarts_after_failure_limit() {
     assert_eq!(unsafe { pipeline.start_backend(fake(), &setup(), 3) }, OK);
     let camera = camera();
     let frame = frame(&camera, [320, 180]);
+    finish_preparations();
+    assert_eq!(run(&pipeline, &frame), OK, "FSR1 serves the commit frame");
+    assert_eq!(status(&pipeline).backend, 3);
     legacy::EVALUATE_RESULT.set(-7);
     for _ in 0..FAILURE_LIMIT {
         assert_eq!(run(&pipeline, &frame), EVALUATE_FAILED);
@@ -1313,4 +1408,132 @@ fn spatial_serves_fsr1_from_the_runtime_kernel() {
     assert_eq!(unsafe { pipeline.stop() }, OK);
     assert_eq!(calls("spatial_destroy"), 1);
     PIPE.set(ptr::null());
+}
+
+#[test]
+fn the_latest_selection_wins_and_every_superseded_adapter_is_released_once() {
+    let pipeline = Pipeline::new();
+    started(&pipeline);
+    let camera = camera();
+    let render = frame(&camera, [640, 360]);
+    unsafe {
+        assert_eq!(pipeline.select_backend(3, null_mut(), null_mut()), PENDING);
+        assert_eq!(pipeline.select_backend(4, null_mut(), null_mut()), PENDING);
+    }
+    assert_eq!(logged("superseding the preparation of backend 3"), 1);
+    assert_eq!(switch(&pipeline), (RSF_SR_DLSS, 4, PENDING));
+    finish_preparations();
+    assert_eq!(
+        legacy::DESTROYED.get(),
+        1,
+        "the superseded worker released its own adapter"
+    );
+    assert_eq!(run(&pipeline, &render), OK);
+    assert_eq!(switch(&pipeline), (4, 4, OK));
+    assert_eq!(logged("selected backend 3"), 0);
+    assert_eq!(
+        logged("vendor: context created"),
+        1,
+        "an abandoned preparation's lines are dropped with it"
+    );
+
+    // A switch made in the call supersedes a preparation as well.
+    unsafe {
+        assert_eq!(pipeline.select_backend(5, null_mut(), null_mut()), PENDING);
+        assert_eq!(
+            pipeline.select_backend(RSF_SR_DLSS, null_mut(), null_mut()),
+            OK
+        );
+    }
+    assert_eq!(
+        logged("abandoning the preparation of backend 5: backend 1 selected"),
+        1
+    );
+    finish_preparations();
+    assert_eq!(legacy::DESTROYED.get(), 2);
+    assert_eq!(run(&pipeline, &render), OK);
+    assert_eq!(switch(&pipeline), (RSF_SR_DLSS, RSF_SR_DLSS, OK));
+    assert_eq!(unsafe { pipeline.stop() }, OK);
+    assert_eq!(
+        legacy::DESTROYED.get(),
+        3,
+        "the committed adapter, idle under DLSS, goes with the pipeline"
+    );
+}
+
+#[test]
+fn a_resize_or_quality_change_restarts_the_preparation_and_stop_abandons_it() {
+    let pipeline = Pipeline::new();
+    started(&pipeline);
+    unsafe {
+        assert_eq!(pipeline.select_backend(3, null_mut(), null_mut()), PENDING);
+        assert_eq!(pipeline.set_quality(1, null_mut(), null_mut()), OK);
+        assert_eq!(
+            pipeline.resize_output(1920, 1080, null_mut(), null_mut()),
+            OK
+        );
+    }
+    assert_eq!(calls("spawn"), 3);
+    finish_preparations();
+    assert_eq!(calls("alternate_create 1920x1080 C:\\ffx"), 1);
+    assert_eq!(legacy::DESTROYED.get(), 2, "both superseded adapters");
+    let camera = camera();
+    assert_eq!(run(&pipeline, &frame(&camera, [640, 360])), OK);
+    assert_eq!(switch(&pipeline), (3, 3, OK));
+    assert_eq!(status(&pipeline).output_width, 1920);
+
+    assert_eq!(
+        unsafe { pipeline.select_backend(4, null_mut(), null_mut()) },
+        PENDING
+    );
+    assert_eq!(unsafe { pipeline.stop() }, OK);
+    assert_eq!(logged("abandoning the preparation of backend 4"), 1);
+    let (lines, destroyed) = (with(|world| world.logs.len()), legacy::DESTROYED.get());
+    finish_preparations();
+    assert_eq!(
+        legacy::DESTROYED.get(),
+        destroyed + 1,
+        "released by its worker after stop"
+    );
+    assert_eq!(with(|world| world.logs.len()), lines, "no line after stop");
+}
+
+#[test]
+fn a_prepared_backend_starts_on_fsr1_until_it_commits() {
+    let pipeline = Pipeline::new();
+    PIPE.set(&pipeline);
+    assert_eq!(unsafe { pipeline.start_backend(fake(), &setup(), 4) }, OK);
+    assert_eq!(switch(&pipeline), (RSF_SR_SPATIAL, 4, PENDING));
+    let state = status(&pipeline);
+    assert_eq!((state.render_width, state.render_height), (752, 423));
+    let camera = camera();
+    assert_eq!(run(&pipeline, &frame(&camera, [752, 423])), OK);
+    assert_eq!(calls("alternate_create 1280x720 C:\\ffx"), 0);
+    finish_preparations();
+    assert_eq!(run(&pipeline, &frame(&camera, [752, 423])), OK);
+    assert_eq!(switch(&pipeline), (4, 4, OK));
+    let state = status(&pipeline);
+    assert_eq!((state.render_width, state.render_height), (320, 180));
+    assert_eq!(unsafe { pipeline.stop() }, OK);
+    PIPE.set(ptr::null());
+}
+
+#[test]
+fn a_single_threaded_device_prepares_in_the_call() {
+    let pipeline = Pipeline::new();
+    with(|world| world.single_threaded = true);
+    started(&pipeline);
+    let (mut width, mut height) = (0, 0);
+    assert_eq!(
+        unsafe { pipeline.select_backend(3, &mut width, &mut height) },
+        OK
+    );
+    assert_eq!((width, height), (320, 180));
+    assert_eq!(switch(&pipeline), (3, 3, OK));
+    assert_eq!(calls("spawn"), 0);
+    assert_eq!(
+        logged("on the render thread, because the device is single-threaded"),
+        1
+    );
+    assert_eq!(logged("vendor: context created"), 1);
 }

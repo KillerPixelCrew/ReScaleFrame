@@ -29,6 +29,10 @@ struct Fake {
     render: [u32; 2],
     running: bool,
     refuse_fsr4: bool,
+    // Selections other than DLSS answer PENDING until `ready`, as the Runtime prepares them.
+    prepare: bool,
+    ready: bool,
+    pending: Option<u32>,
     start_result: i32,
     evaluate_result: i32,
     flags: u32,
@@ -102,6 +106,7 @@ fn table() -> rsf_d3d11_sr_api {
         FAKE.with_borrow_mut(|f| {
             f.stops += 1;
             f.running = false;
+            f.pending = None;
         });
         OK
     }
@@ -114,7 +119,8 @@ fn table() -> rsf_d3d11_sr_api {
             render_width: f.render[0],
             render_height: f.render[1],
             backend: f.backend,
-            requested_backend: f.backend,
+            requested_backend: f.pending.unwrap_or(f.backend),
+            last_switch_result: if f.pending.is_some() { PENDING } else { OK },
             ..fresh_pipeline_status()
         });
         unsafe { out.write(status) };
@@ -124,8 +130,14 @@ fn table() -> rsf_d3d11_sr_api {
         FAKE.with_borrow_mut(|f| {
             f.selects += 1;
             if value == FSR4 && f.refuse_fsr4 {
+                f.pending = None;
                 return NOT_SUPPORTED;
             }
+            if f.prepare && value != DLSS && value != f.backend && !f.ready {
+                f.pending = Some(value);
+                return PENDING;
+            }
+            f.pending = None;
             f.backend = value;
             OK
         })
@@ -430,11 +442,9 @@ pub(super) fn lifecycle() {
     request(&driver, true, XESS, 2, 4);
     FAKE.with_borrow(|f| assert_eq!(f.selects, 0));
     boundary(&driver, a, OUTPUT);
-    FAKE.with_borrow(|f| assert_eq!((f.selects, f.qualities), (0, 1)));
-    assert_eq!(driver.published().status.pending_backend, XESS);
+    // The report is the last evaluated frame's until another is evaluated.
     let view = report(&driver);
     assert_eq!((view.effective_quality, view.render_width), (1, 1280));
-    boundary(&driver, a, OUTPUT);
     FAKE.with_borrow(|f| {
         assert_eq!(
             (
@@ -599,10 +609,11 @@ pub(super) fn refused_start() {
     stop(&driver);
 }
 
-pub(super) fn announce() {
+pub(super) fn pending() {
     FAKE.with_borrow_mut(|f| {
         f.reset();
         f.refuse_fsr4 = false;
+        f.prepare = true;
     });
     LINES.with_borrow_mut(Vec::clear);
     let driver = driver(5, c"C:\\sl", true);
@@ -623,9 +634,9 @@ pub(super) fn announce() {
     want(&driver, FSR4);
     assert_eq!(
         (selects(), applied(&driver), pending(&driver)),
-        (0, DLSS, FSR4)
+        (1, DLSS, FSR4)
     );
-    assert_eq!(driver.published().counters.select_announced, 1);
+    // DLSS keeps evaluating while FSR4 is prepared, and the overlay says why.
     accept(
         &driver,
         &mut frame(QUALITY, 2, false),
@@ -637,15 +648,22 @@ pub(super) fn announce() {
     let details = reason(&view);
     assert!(
         details.contains("Preparing FSR4")
-            && details.contains("pauses")
+            && details.contains("serves")
             && details.len() < view.reason.len() - 1
     );
+    // Asked again at the boundary until the Runtime commits; counted once.
     boundary(&driver, a, OUTPUT);
     assert_eq!(
         (selects(), applied(&driver), pending(&driver)),
-        (1, FSR4, 0)
+        (2, DLSS, FSR4)
     );
-    FAKE.with_borrow(|f| assert_eq!(f.backend, FSR4));
+    FAKE.with_borrow_mut(|f| f.ready = true);
+    boundary(&driver, a, OUTPUT);
+    assert_eq!(
+        (selects(), applied(&driver), pending(&driver)),
+        (3, FSR4, 0)
+    );
+    assert_eq!(driver.published().counters.selects, 1);
     accept(
         &driver,
         &mut frame(QUALITY, 3, false),
@@ -655,48 +673,47 @@ pub(super) fn announce() {
     let view = report(&driver);
     assert_eq!(view.effective_backend, FSR4);
     assert!(reason(&view).is_empty());
-    want(&driver, DLSS);
-    assert_eq!((selects(), pending(&driver)), (2, 0));
-    want(&driver, FSR4);
-    assert_eq!((selects(), pending(&driver)), (3, 0));
-    assert_eq!(driver.published().counters.select_announced, 1);
-
-    want(&driver, XESS);
-    assert_eq!((selects(), pending(&driver)), (3, XESS));
-    want(&driver, FSR4);
-    assert_eq!(
-        (selects(), pending(&driver), applied(&driver)),
-        (3, 0, FSR4)
-    );
-    FAKE.with_borrow_mut(|f| f.refuse_fsr4 = true);
-    want(&driver, DLSS);
-    let other = self::driver(5, c"C:\\sl", false);
-    FAKE.with_borrow_mut(|f| f.backend = DLSS);
-    boundary(&other, a, OUTPUT);
-    want(&other, FSR4);
-    boundary(&other, a, OUTPUT);
-    let asked = selects();
-    boundary(&other, a, OUTPUT);
-    boundary(&other, a, OUTPUT);
-    // Read under its own guard: a guard temporary inside the assert would still hold the lock when
-    // pending() takes it again.
-    let select_failures = other.published().counters.select_failures;
-    assert_eq!((selects(), select_failures, pending(&other)), (asked, 1, 0));
     assert!(logged(
-        "preparing FSR4. The first use makes the vendor build its pipelines"
+        "preparing FSR4 away from the render thread; DLSS serves until it is ready"
     ));
     assert!(logged("FSR4 selected, the boundary took"));
 
-    want(&other, DLSS);
+    // Going back to the active backend drops the one being prepared.
+    FAKE.with_borrow_mut(|f| f.ready = false);
+    want(&driver, XESS);
+    assert_eq!((applied(&driver), pending(&driver)), (FSR4, XESS));
+    want(&driver, FSR4);
+    assert_eq!((applied(&driver), pending(&driver)), (FSR4, 0));
+    FAKE.with_borrow(|f| assert_eq!((f.backend, f.pending), (FSR4, None)));
+
+    // A refused preparation keeps the active backend and is not asked again.
+    want(&driver, DLSS);
+    assert_eq!(applied(&driver), DLSS);
+    want(&driver, FSR4);
+    assert_eq!(pending(&driver), FSR4);
+    FAKE.with_borrow_mut(|f| f.refuse_fsr4 = true);
+    boundary(&driver, a, OUTPUT);
+    let asked = selects();
+    boundary(&driver, a, OUTPUT);
+    let select_failures = driver.published().counters.select_failures;
+    assert_eq!(
+        (
+            selects(),
+            select_failures,
+            applied(&driver),
+            pending(&driver)
+        ),
+        (asked, 1, DLSS, 0)
+    );
+    assert!(logged("backend FSR4 refused"));
+
+    // Stopping while one is prepared leaves nothing pending.
     FAKE.with_borrow_mut(|f| f.refuse_fsr4 = false);
-    want(&other, FSR4);
-    boundary(&other, a, OUTPUT);
-    assert_eq!((selects(), applied(&other)), (asked + 1, FSR4));
     want(&driver, XESS);
     assert_eq!(pending(&driver), XESS);
     stop(&driver);
     assert!(!rsf_anomaly_sr_running(&driver));
     assert_eq!(pending(&driver), 0);
-    periodic(&other);
-    assert!(logged("announced=") && logged("longest_select_ms="));
+    periodic(&driver);
+    assert!(logged("longest_select_ms="));
 }

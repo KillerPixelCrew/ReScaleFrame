@@ -42,11 +42,18 @@ extern "C" {
 #endif
 
 /* 2: a second feature for a layer at one to one, and its counts in the status.
-   5: setup.standard_depth. */
-#define RSF_DLSS_PIPELINE_ABI_VERSION 5u
+   5: setup.standard_depth.
+   6: RSF_DLSS_PIPELINE_PENDING from select_backend, and a start on a prepared backend serving
+      FSR1 until that backend commits. */
+#define RSF_DLSS_PIPELINE_ABI_VERSION 6u
 
 typedef int32_t rsf_dlss_pipeline_result;
 #define RSF_DLSS_PIPELINE_OK ((rsf_dlss_pipeline_result)0)
+/* Accepted and not yet in effect: the backend is being prepared away from the render thread while
+   the active one keeps serving. The status follows it: `requested_backend` names it and
+   `last_switch_result` stays PENDING until it commits (`backend` becomes it, after a frame) or is
+   refused (`last_switch_result` becomes the refusal and `backend` is unchanged). */
+#define RSF_DLSS_PIPELINE_PENDING ((rsf_dlss_pipeline_result)1)
 /* A missing argument, a short structure, or a frame whose render size is outside the range DLSS
    reported for this quality level. */
 #define RSF_DLSS_PIPELINE_ERROR_INVALID_ARGUMENT ((rsf_dlss_pipeline_result)-1)
@@ -78,7 +85,8 @@ typedef int32_t rsf_dlss_pipeline_result;
    other sink in this project: this runs inside a game's render thread, where a returned code often
    never arrives, so each line is written before the step it names rather than after it.
 
-   Called only from the thread that drives the frame. `rsf_dlss_pipeline_request_dump` and
+   Called only from the thread that drives the frame. Lines from a backend being prepared on a
+   worker thread are held and written by that thread's next pipeline call. `rsf_dlss_pipeline_request_dump` and
    `rsf_dlss_pipeline_get_status` deliberately log nothing, so the sink never has to be reentrant
    or thread safe. It is also never called at frame rate: a per-frame failure is written once and
    again only when it changes, since a frame that fails usually fails the same way on the next one
@@ -259,7 +267,11 @@ RSF_RUNTIME_API rsf_dlss_pipeline_result rsf_dlss_pipeline_start(
     void* d3d11_device, const rsf_dlss_pipeline_setup* setup);
 
 /* Start on a concrete Runtime-selected SR backend. The selected provider owns
-   hardware validation and load failures. Device ownership matches legacy start. */
+   hardware validation and load failures. Device ownership matches legacy start.
+   DLSS and RSF_SR_SPATIAL start in the call. The others build their pipelines on first use, which
+   can take longer than an engine lets its render thread stall, so they start on FSR1
+   (RSF_SR_SPATIAL) and are prepared as `rsf_dlss_pipeline_select_backend` prepares them: the status
+   reports the pending backend, and the caller plans each frame's render size from the status. */
 RSF_RUNTIME_API rsf_dlss_pipeline_result rsf_dlss_pipeline_start_backend(
     void* d3d11_device, const rsf_dlss_pipeline_setup* setup, uint32_t backend);
 
@@ -330,7 +342,19 @@ RSF_RUNTIME_API rsf_dlss_pipeline_result rsf_dlss_pipeline_resize_output(uint32_
 
 /* Compatibility selector for the existing frame pipeline. Run at the render-thread command
    boundary. RSF_SR_DLSS through RSF_SR_XESS (sr_session.h). Refusals preserve the active backend.
-   New integrations can use sr_session.h/sr_bridge.h directly with SDK frame records. */
+   New integrations can use sr_session.h/sr_bridge.h directly with SDK frame records.
+
+   DLSS and FSR1 switch in the call and return OK. The FSR and XeSS backends build their pipelines
+   on first use (FSR4 has taken over 30 s on a cold driver cache), so the call returns
+   RSF_DLSS_PIPELINE_PENDING at once and they are prepared on a worker thread while the active
+   backend keeps evaluating every frame. The switch commits after a later
+   `rsf_dlss_pipeline_on_frame`, or inside a later call to this function for the same backend,
+   with history restarted. The render size written is the active backend's: keep rendering at the
+   size the status reports, which changes when the switch commits and not before. Asking again for
+   the backend being prepared returns PENDING without starting over; asking for another one
+   supersedes it; asking for the one whose preparation was refused at this output and quality
+   returns the refusal without trying again. A quality change or a resize while one is prepared
+   starts that preparation again for the new settings. */
 RSF_RUNTIME_API rsf_dlss_pipeline_result rsf_dlss_pipeline_select_backend(uint32_t backend,
     uint32_t* render_width, uint32_t* render_height);
 
