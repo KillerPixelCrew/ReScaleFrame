@@ -1493,8 +1493,12 @@ impl Host {
 unsafe extern "C" fn process(user: *mut c_void, commands: Handle, pass: *const Pass) -> i32 {
     let host = host_from(user);
     let result = host.process(commands, pass);
+    // A RECONFIGURE pass only plans and always keeps the engine's evaluation; the render plan line
+    // reports it. The dispatch line follows evaluations.
+    let planning =
+        unsafe { checked(pass) }.is_some_and(|pass| pass.flags & RSF_GAME_RENDER_RECONFIGURE != 0);
     let mut s = host.lock();
-    if result != s.last_dispatch {
+    if !planning && result != s.last_dispatch {
         host.log(&format!(
             "Native renderer SR host dispatch result={result}; {}.",
             if result == 0 {
