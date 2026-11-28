@@ -323,6 +323,21 @@ fn gpu(warp: &Device) -> TestResult {
         }
         check(changed, "colored HDR changes brightness")?;
     }
+    // A scene-linear sky above one keeps its level and colour under the output clamp.
+    let sky = pixels(|_| [2.0, 3.0, 5.0]);
+    for mode in DEPTH_FILTERS {
+        let (_, actual) = fixture.run(&sky, mode, 0.4, true, &facts)?;
+        for (got, source) in actual.chunks_exact(4).zip(sky.chunks_exact(4)) {
+            check(
+                got[3] == source[3]
+                    && got[..3]
+                        .iter()
+                        .zip(&source[..3])
+                        .all(|(got, source)| (got - source).abs() < source * 1e-3),
+                "HDR clamp keeps a sky above one",
+            )?;
+        }
+    }
     facts.hdr = 0;
     let oversized = pixels(|_| [2.0, 1.0, 0.5]);
     let clamped = pixels(|_| [1.0, 1.0, 0.5]);
