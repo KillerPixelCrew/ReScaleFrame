@@ -226,8 +226,8 @@ pub(super) unsafe extern "C" fn hooked_visibility(
             }
             // FSR1 has no history (`rsf_game_render_config::jitters`): the view keeps the engine's
             // own anti-aliasing mode and is never jittered, so the stock temporal preparation is
-            // not selected. The native graph then refuses the unjittered view and the engine's
-            // own scaling presents it.
+            // not selected. The native graph admits the unjittered view for it
+            // (graph.rs `jitter_admitted`) and the Runtime's FSR1 pass reconstructs before FXAA.
             if !temporal_preparation(&config) {
                 if LAST_PHASES.swap(1, Ordering::Relaxed) != 1 {
                     owner.log_bounded(

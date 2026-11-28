@@ -17,7 +17,7 @@ use rsf_game_sys::ffi_util::{ascii_wide, try_box};
 use rsf_game_sys::{
     RSF_GAME_CAMERA_ABI_VERSION, RSF_GAME_RENDER_FINAL_SCENE, RSF_GAME_RENDER_PRIMARY,
     RSF_GAME_RENDER_RESET, RSF_GAME_RENDER_UI_COMPOSITE, RSF_GAME_RENDER_VELOCITY_FINALIZE,
-    rsf_camera_frame,
+    rsf_camera_frame, rsf_game_render_config,
 };
 use std::cell::Cell;
 use std::ffi::c_void;
@@ -694,6 +694,14 @@ fn bloom_scene_input(bloom: u64, scene: NativeRef) -> Result<*mut NativeRef, Exh
 
 static ORDERING_REPORTS: AtomicU32 = AtomicU32::new(0);
 
+/// Whether the view's jitter suits the plan's backend. A temporal backend needs the jittered view
+/// its history resolves. FSR1 reads the unjittered view the visibility hook keeps for it
+/// (views.rs `temporal_preparation`): FXAA stays the engine's AA after the reconstruction, and
+/// velocity still renders through the temporal velocity patch (patches.rs `VELOCITY`).
+fn jitter_admitted(has_jitter: bool, config: &rsf_game_render_config) -> bool {
+    has_jitter || !config.jitters()
+}
+
 // Row and column index two matrices and the axes together.
 #[allow(clippy::needless_range_loop)]
 pub(super) fn make_plan(
@@ -746,7 +754,7 @@ pub(super) fn make_plan(
         return false;
     }
     let Some(view) = cached_view(cached).filter(|view| {
-        view.has_jitter != 0
+        jitter_admitted(view.has_jitter != 0, &config)
             && view.view_width == (p.render_rect[2] - p.render_rect[0]) as u32
             && view.view_height == (p.render_rect[3] - p.render_rect[1]) as u32
     }) else {
@@ -1202,4 +1210,24 @@ pub(super) unsafe extern "C" fn hooked_postprocess(
     }
     POSTPROCESS_VIEW.set(old_view);
     POSTPROCESS_VELOCITY.set(old_velocity);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::jitter_admitted;
+    use rsf_game_sys::{RSF_SR_DLSS, RSF_SR_SPATIAL, rsf_game_render_config};
+
+    #[test]
+    fn fsr1_admits_the_unjittered_view_and_a_temporal_backend_does_not() {
+        let plan = |backend| rsf_game_render_config::plan(true, backend, [1920, 1080], [1280, 720]);
+        assert!(jitter_admitted(true, &plan(RSF_SR_DLSS)));
+        assert!(
+            !jitter_admitted(false, &plan(RSF_SR_DLSS)),
+            "a temporal backend needs jitter"
+        );
+        assert!(
+            jitter_admitted(false, &plan(RSF_SR_SPATIAL)),
+            "FSR1 reads the unjittered view"
+        );
+    }
 }
