@@ -61,7 +61,7 @@ use rsf_game_sys::{
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::ffi::{CString, c_char, c_int, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr::{self, null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -71,6 +71,7 @@ use windows_sys::Win32::System::WindowsProgramming::GetPrivateProfileStringW;
 use windows_sys::core::w;
 
 mod callback;
+mod prepare;
 #[cfg(test)]
 mod tests;
 
@@ -132,6 +133,13 @@ use crate::render_host_native as leaf;
 #[cfg(test)]
 use tests as leaf;
 
+// The leaves this host prepares FSR and XeSS contexts with (render_host/prepare.rs).
+const LEAVES: prepare::Leaves = prepare::Leaves {
+    spawn: leaf::spawn,
+    create: |setup, out| unsafe { leaf::sr12_create(setup, out) },
+    warm_up: |context| unsafe { leaf::sr12_warm_up(context) },
+    destroy: |context| unsafe { leaf::sr12_destroy(context) },
+};
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub(super) struct Adapter {
@@ -316,6 +324,10 @@ struct State {
     submitting_scenes: HashMap<u64, Vec<u64>>,
     last_result: i32,
     last_dispatch: i32,
+    // The FSR or XeSS context being prepared off the recording thread, and the key whose
+    // preparation was refused with its result, which is not tried again.
+    preparing: Option<prepare::Pending<ContextKey>>,
+    refused: Option<(ContextKey, i32)>,
 }
 
 pub(crate) struct Host {
@@ -397,6 +409,11 @@ fn frontend<'a>() -> Option<&'a Host> {
 }
 
 unsafe extern "C" fn backend_log(user: *mut c_void, message: *const c_char) {
+    // A context being prepared logs from its worker: queued for the recording thread.
+    if !message.is_null() && crate::sr_prepare::defer(unsafe { CStr::from_ptr(message) }.to_bytes())
+    {
+        return;
+    }
     let host = host_from(user);
     if let Some(logger) = host.logger {
         unsafe { logger(host.logger_user, message) };
@@ -452,6 +469,8 @@ impl State {
             submitting_scenes: HashMap::new(),
             last_result: i32::MAX,
             last_dispatch: i32::MAX,
+            preparing: None,
+            refused: None,
         }
     }
 }
@@ -693,6 +712,16 @@ impl Host {
             }
             setup.dlss_registration = s.dlss_registration.cast();
         }
+        // FSR and XeSS build their pipelines at the first dispatch: prepared off this thread.
+        if prepare::prepared(s.backend) {
+            return self.stage(s, &setup, key);
+        }
+        if let Some(previous) = s.preparing.take() {
+            self.log(&format!(
+                "Native renderer abandons the SR context prepared for backend={}.",
+                previous.key.backend
+            ));
+        }
         // Retire this SR feature's resources after GPU completion. Its registration remains
         // alive for native evaluation and for a later SR context on the same device.
         if !s.context.is_null() {
@@ -704,7 +733,12 @@ impl Host {
         if result != BACKEND_OK {
             return result;
         }
-        s.context = replacement;
+        self.adopt(s, replacement, key);
+        BACKEND_OK
+    }
+
+    fn adopt(&self, s: &mut State, context: Handle, key: ContextKey) {
+        s.context = context;
         let _ = unsafe { leaf::sr12_set_sharpening(s.context, &s.sharpening) };
         s.capture_update = s.capture_enabled;
         s.key = key;
@@ -713,7 +747,88 @@ impl Host {
             "Native renderer SR context backend={} quality={} input={}x{} output={}x{}.",
             key.backend, key.quality, key.render.0, key.render.1, key.output.0, key.output.1
         ));
+    }
+
+    /* An FSR or XeSS context for `key`, created and warmed on a worker (render_host/prepare.rs)
+    while the current context keeps serving. PENDING until it is built; the first pass after that
+    which finds the slots drained replaces the current context with it. The latest key wins, and
+    a refused key answers its refusal without being tried again. */
+    fn stage(&self, s: &mut State, setup: &SrSetup, key: ContextKey) -> i32 {
+        if let Some((refused, result)) = s.refused
+            && refused == key
+        {
+            return result;
+        }
+        if s.preparing
+            .as_ref()
+            .is_none_or(|pending| pending.key != key)
+        {
+            if let Some(previous) = s.preparing.take() {
+                self.log(&format!(
+                    "Native renderer supersedes the SR context prepared for backend={}.",
+                    previous.key.backend
+                ));
+            }
+            s.refused = None;
+            self.log(&format!(
+                "Native renderer preparing SR backend={} quality={} output={}x{} on a worker \
+                 thread; the current context serves until the vendor has built its pipelines.",
+                key.backend, key.quality, key.output.0, key.output.1
+            ));
+            s.preparing = Some(prepare::Pending::start(key, setup, &LEAVES));
+        }
+        let say = |line: &[u8]| self.log(&String::from_utf8_lossy(line));
+        let Some(pending) = &s.preparing else {
+            return prepare::PENDING;
+        };
+        // Replacing the current context needs its submitted work retired.
+        if !pending.finished() || !self.drain(s) {
+            let _ = pending.settle(say);
+            return prepare::PENDING;
+        }
+        let Some(staged) = pending.settle(say) else {
+            return prepare::PENDING;
+        };
+        s.preparing = None;
+        if staged.result != BACKEND_OK {
+            s.refused = Some((key, staged.result));
+            self.log(&format!(
+                "Native renderer SR backend={} refused ({}); keeping the current context.",
+                key.backend, staged.result
+            ));
+            return staged.result;
+        }
+        if !s.context.is_null() {
+            unsafe { leaf::sr12_destroy(s.context) };
+        }
+        self.adopt(s, staged.into_context(), key);
+        // A context prepared for a RECONFIGURE plan publishes that plan now.
+        if key.render == (0, 0) {
+            self.publish_plan(s, key);
+        }
         BACKEND_OK
+    }
+
+    // Publishes a planned context's render extent (rsf_sr12_plan) with its vendor's sampling.
+    fn publish_plan(&self, s: &mut State, key: ContextKey) -> bool {
+        let output = [key.output.0, key.output.1];
+        let (mut width, mut height) = (0, 0);
+        let planned = unsafe { leaf::sr12_plan(s.context, &mut width, &mut height) };
+        if planned != BACKEND_OK
+            || !(1..=output[0]).contains(&width)
+            || !(1..=output[1]).contains(&height)
+        {
+            return false;
+        }
+        s.key.render = (width, height);
+        s.plan = Config::plan(true, key.backend, output, [width, height]);
+        s.plan_quality = key.quality;
+        self.log(&format!(
+            "Native renderer render plan backend={} quality={} {width}x{height} -> {}x{}, \
+             jitter phases {}, LOD bias {:.3}.",
+            key.backend, key.quality, output[0], output[1], s.plan.jitter_phases, s.plan.lod_bias
+        ));
+        true
     }
 
     // A RECONFIGURE pass: plans the saved backend and quality at the pass's output extent and
@@ -732,38 +847,27 @@ impl Host {
         if !served {
             return NOT_READY;
         }
-        if !self.drain(s) {
+        // A prepared backend drains only to commit (stage).
+        if !prepare::prepared(s.backend) && !self.drain(s) {
             return BUSY;
         }
-        let quality = s.settings.sr_quality;
         let key = ContextKey {
             backend: s.backend,
-            quality,
+            quality: s.settings.sr_quality,
             preset: s.preset,
             exposure: !pass.exposure.is_null(),
             render: (0, 0),
             output: (output[0], output[1]),
         };
+        // Pending: the plan stays native, and is published when the context commits.
         let result = self.configure(s, pass, key, true);
+        if result == prepare::PENDING {
+            return NOT_READY;
+        }
         if result != BACKEND_OK {
             return result;
         }
-        let (mut width, mut height) = (0, 0);
-        let planned = unsafe { leaf::sr12_plan(s.context, &mut width, &mut height) };
-        if planned != BACKEND_OK
-            || !(1..=output[0]).contains(&width)
-            || !(1..=output[1]).contains(&height)
-        {
-            return NOT_READY;
-        }
-        s.key.render = (width, height);
-        s.plan = Config::plan(true, s.backend, output, [width, height]);
-        s.plan_quality = quality;
-        self.log(&format!(
-            "Native renderer render plan backend={} quality={quality} {width}x{height} -> {}x{}, \
-             jitter phases {}, LOD bias {:.3}.",
-            s.backend, output[0], output[1], s.plan.jitter_phases, s.plan.lod_bias
-        ));
+        self.publish_plan(s, key);
         NOT_READY
     }
 
@@ -852,12 +956,36 @@ impl Host {
             render,
             output,
         };
+        // A context being prepared for a RECONFIGURE plan stays the target until it commits.
+        let key = match &s.preparing {
+            Some(pending)
+                if pending.key.render == (0, 0)
+                    && (
+                        pending.key.backend,
+                        pending.key.output,
+                        pending.key.exposure,
+                    ) == (key.backend, key.output, key.exposure) =>
+            {
+                pending.key
+            }
+            _ => key,
+        };
         if s.context.is_null() || s.key != key {
-            if !self.drain(s) {
+            // A prepared backend drains only to commit (stage); the others replace it here.
+            if !prepare::prepared(s.backend) && !self.drain(s) {
                 return BUSY;
             }
-            let result = self.configure(s, pass, key, false);
-            if result != BACKEND_OK {
+            let result = self.configure(s, pass, key, key.render == (0, 0));
+            // While another context is built, or after it was refused, the current one serves
+            // inputs at its own extents.
+            let serves = !s.context.is_null()
+                && (s.key.render, s.key.output, s.key.exposure)
+                    == (key.render, key.output, key.exposure);
+            if result != BACKEND_OK && !(serves && prepare::prepared(s.backend)) {
+                if result == prepare::PENDING {
+                    s.reset = true;
+                    return NOT_READY;
+                }
                 return result;
             }
         }

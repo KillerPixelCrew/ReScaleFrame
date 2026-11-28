@@ -216,6 +216,12 @@ pub(super) unsafe fn sr12_create(setup: *const rsf_sr12_setup, out: *mut Handle)
     unsafe { sr12::rsf_core_sr12_create(setup, out.cast()) }
 }
 
+// Builds the context's vendor pipelines with one throwaway dispatch (sr12 warm-up); a worker's.
+pub(super) unsafe fn sr12_warm_up(context: Handle) -> i32 {
+    unsafe { sr12::rsf_core_sr12_warm_up(context.cast()) }
+}
+
+pub(super) use crate::sr_prepare::thread as spawn;
 pub(super) unsafe fn sr12_plan(context: Handle, width: *mut u32, height: *mut u32) -> i32 {
     unsafe { sr12::rsf_core_sr12_plan(context.cast(), width, height) }
 }

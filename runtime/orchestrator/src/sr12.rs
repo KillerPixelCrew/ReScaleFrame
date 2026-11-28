@@ -797,6 +797,29 @@ unsafe fn create(setup: *const Setup) -> Result<Sr12, i32> {
 }
 
 impl Sr12 {
+    /* One throwaway dispatch through the vendor session on a queue of its own, so that the vendor
+    builds its pipelines here (FSR4: 33 s on a cold driver cache) and not in the first evaluate on
+    the engine's command list. Run by a preparation worker before the context is handed to the
+    recording thread; it returns once the GPU has retired the dispatch. DLSS, FSR1 and backend
+    zero have no session and build nothing here. */
+    unsafe fn warm_up(&self) -> i32 {
+        let Vendor::Session(session) = self.native.vendor else {
+            return OK;
+        };
+        // The session opened with auto exposure only for HDR input without an engine exposure.
+        let manual_exposure = self.input_sdr || self.external_exposure;
+        unsafe {
+            native::warm_up_session(
+                self.device.as_raw(),
+                session.as_ptr(),
+                (self.width, self.height),
+                (self.output_width, self.output_height),
+                manual_exposure,
+                &self.log,
+            )
+        }
+    }
+
     fn capture(&self) -> Handle {
         self.native.capture
     }
@@ -1722,6 +1745,14 @@ pub(super) unsafe extern "C" fn rsf_core_sr12_set_sharpening(
 pub(super) unsafe extern "C" fn rsf_core_sr12_destroy(owner: *mut Sr12) {
     if !owner.is_null() {
         drop(unsafe { Box::from_raw(owner) });
+    }
+}
+
+// The context's pipeline build, for a host preparing it off its recording thread (Sr12::warm_up).
+pub(super) unsafe fn rsf_core_sr12_warm_up(owner: *mut Sr12) -> i32 {
+    match unsafe { owner.as_ref() } {
+        Some(owner) => unsafe { owner.warm_up() },
+        None => INVALID_ARGUMENT,
     }
 }
 

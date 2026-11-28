@@ -83,6 +83,11 @@ impl<T: Send + 'static> Preparation<T> {
         std::mem::take(&mut *lock(&self.lines))
     }
 
+    /// Whether the work has finished and its result is waiting to be taken.
+    pub(crate) fn finished(&self) -> bool {
+        lock(&self.slot).outcome.is_some()
+    }
+
     /// The result, once the work has finished; None while it runs.
     pub(crate) fn take(&self) -> Option<T> {
         lock(&self.slot).outcome.take()

@@ -128,6 +128,32 @@ struct PendingWarmUp {
     signaled: bool,
 }
 
+impl PendingWarmUp {
+    // How the dispatch ended once its own fence, signalled behind its list on `queue`, reaches 1
+    // or the device is removed; None while it runs. A failed first signal is retried here: the
+    // queue runs nothing else while a warm-up is pending, so a retried signal follows the list.
+    fn retired(
+        &mut self,
+        queue: &IUnknown,
+        device12: &IUnknown,
+        timeout_ms: u32,
+    ) -> Option<&'static str> {
+        let fence = com(&self.fence);
+        if !self.signaled {
+            self.signaled = unsafe { native::queue_signal(com(queue), fence, 1) } != 0;
+        }
+        let completed = self.signaled
+            && unsafe { native::wait_fence(fence, 1, self.event.get(), timeout_ms) } != 0;
+        if completed {
+            Some("completed")
+        } else if unsafe { native::device_ready(com(device12)) } == 0 {
+            Some("abandoned with the removed device")
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum SignalSource {
     Context,
@@ -417,21 +443,10 @@ impl Bridge {
         let Some(pending) = &mut self.warm_up else {
             return true;
         };
-        let fence = com(&pending.fence);
-        if !pending.signaled {
-            pending.signaled = unsafe { native::queue_signal(com(&self.queue), fence, 1) } != 0;
-        }
-        let completed = pending.signaled
-            && unsafe { native::wait_fence(fence, 1, pending.event.get(), timeout_ms) } != 0;
-        if !completed && unsafe { native::device_ready(com(&self.device12)) } != 0 {
+        let Some(state) = pending.retired(&self.queue, &self.device12, timeout_ms) else {
             return false;
-        }
-        self.warm_up = None;
-        let state = if completed {
-            "completed"
-        } else {
-            "abandoned with the removed device"
         };
+        self.warm_up = None;
         self.say(&format!(
             "SR warm-up GPU work {state}; releasing its resources"
         ));
@@ -665,8 +680,8 @@ impl Bridge {
         result
     }
 
-    // One throwaway dispatch on the bridge's D3D12 queue with blank resources of its own, so no
-    // D3D11 context is touched.
+    // One throwaway dispatch on the bridge's D3D12 queue (dispatch_warm_up), so no D3D11 context
+    // is touched.
     fn warm_up(&mut self, render: (u32, u32), output: (u32, u32), manual_exposure: bool) -> i32 {
         if self.faulted {
             return NOT_READY;
@@ -675,111 +690,13 @@ impl Bridge {
         if !self.reap_warm_up(FENCE_TIMEOUT_MS) {
             return NOT_READY;
         }
-        let device = com(&self.device12);
-        let inputs = [
-            (render.0, render.1, COLOR_FORMAT),
-            (render.0, render.1, SCALAR_FORMAT),
-            (render.0, render.1, MOTION_FORMAT),
-            (1, 1, SCALAR_FORMAT),
-        ];
-        let count = if manual_exposure { 4 } else { 3 };
-        let mut resources: [Option<IUnknown>; 4] = Default::default();
-        for (resource, &(width, height, format)) in resources.iter_mut().zip(&inputs).take(count) {
-            *resource = owned_com(unsafe { native::create_texture(device, width, height, format) });
-            if resource.is_none() {
-                return INIT_FAILED;
-            }
-        }
-        let target = unsafe { native::create_output(device, output.0, output.1, COLOR_FORMAT) };
-        let Some(target) = owned_com(target) else {
-            return INIT_FAILED;
-        };
-        let Some(commands) = create_commands(&self.device12) else {
-            return INIT_FAILED;
-        };
-        let list = com(&commands.list);
-        if unsafe { native::reset_commands(com(&commands.allocator), list) } == 0 {
-            return INIT_FAILED;
-        }
-        let Some(fence) = owned_com(unsafe { native::create_fence(device) }) else {
-            return INIT_FAILED;
-        };
-        let Some(event) = Owned::new(unsafe { native::create_event() }, native::close_event) else {
-            return INIT_FAILED;
-        };
-
-        let mut record: rsf_frame_record = unsafe { std::mem::zeroed() };
-        record.struct_size = size_of::<rsf_frame_record>() as u32;
-        record.abi_version = RSF_GAME_FRAME_ABI_VERSION;
-        record.frame_id = 1;
-        record.flags = RSF_FRAME_FLAG_RESET;
-        (record.render_width, record.render_height) = render;
-        (record.output_width, record.output_height) = output;
-        record.frame_time_ms = 16.6;
-        record.camera.struct_size = size_of_val(&record.camera) as u32;
-        record.camera.abi_version = RSF_GAME_CAMERA_ABI_VERSION;
-        record.camera.near_plane = 0.1;
-        record.camera.far_plane = 10000.0;
-        record.camera.vertical_fov_radians = 1.0;
-        record.camera.depth_inverted = 1;
-        let mut frame: rsf_sr_frame = unsafe { std::mem::zeroed() };
-        frame.struct_size = size_of::<rsf_sr_frame>() as u32;
-        frame.record = &record;
-        frame.motion_scale_x = 1.0;
-        frame.motion_scale_y = 1.0;
-        frame.pre_exposure = 1.0;
-        frame.view_space_to_meters = 1.0;
-        frame.reset = 1;
-        let slots = [
-            &mut frame.color,
-            &mut frame.depth,
-            &mut frame.motion,
-            &mut frame.exposure,
-        ];
-        for ((slot, resource), &(width, height, _)) in
-            slots.into_iter().zip(&resources).zip(&inputs)
-        {
-            let Some(resource) = resource else { continue };
-            slot.struct_size = size_of::<rsf_backend_resource>() as u32;
-            slot.resource = com(resource);
-            slot.width = width;
-            slot.height = height;
-            slot.state = STATE_SHADER_RESOURCE;
-            unsafe { native::transition(list, com(resource), STATE_COMMON, STATE_SHADER_RESOURCE) };
-        }
-        frame.output.struct_size = size_of::<rsf_backend_resource>() as u32;
-        frame.output.resource = com(&target);
-        (frame.output.width, frame.output.height) = output;
-        frame.output.state = STATE_UNORDERED_ACCESS;
-
-        let started = Instant::now();
-        let mut result = unsafe { native::session_warm_up(self.session.get(), list, &frame) };
-        let queue = com(&self.queue);
-        let mut pending = None;
-        if unsafe { native::submit(queue, list) } != 0 {
-            let signaled = unsafe { native::queue_signal(queue, com(&fence), 1) } != 0;
-            let completed = signaled
-                && unsafe { native::wait_fence(com(&fence), 1, event.get(), WARM_UP_TIMEOUT_MS) }
-                    != 0;
-            if !completed && result == OK {
-                result = FEATURE_FAILED;
-            }
-            if !completed && unsafe { native::device_ready(device) } != 0 {
-                pending = Some(PendingWarmUp {
-                    _resources: resources,
-                    _target: target,
-                    _commands: commands,
-                    fence,
-                    event,
-                    signaled,
-                });
-            }
-        } else if result == OK {
-            result = FEATURE_FAILED;
-        }
-        let elapsed = started.elapsed().as_millis();
-        let state = if result == OK { "done" } else { "failed" };
-        self.say(&format!("SR warm-up dispatch {state} in {elapsed} ms"));
+        let (result, pending) = dispatch_warm_up(
+            &self.device12,
+            &self.queue,
+            self.session.get(),
+            (render, output, manual_exposure),
+            &self.log,
+        );
         if pending.is_some() {
             // The submitted list may still reference these resources and the SDK context, and
             // the fence may still signal the event. Operations that would change or use the
@@ -796,6 +713,154 @@ impl Bridge {
     }
 }
 
+/* One throwaway dispatch through an SR session on `queue`, with blank resources of its own: a
+vendor builds its pipelines at its first dispatch (FSR4: 33 s on a cold driver cache). Returns the
+result and, when the dispatch's GPU completion was not observed, what its list still references,
+which must outlive the dispatch together with the session. */
+fn dispatch_warm_up(
+    device12: &IUnknown,
+    queue: &IUnknown,
+    session: Handle,
+    (render, output, manual_exposure): ((u32, u32), (u32, u32), bool),
+    log: &Log,
+) -> (i32, Option<PendingWarmUp>) {
+    let device = com(device12);
+    let inputs = [
+        (render.0, render.1, COLOR_FORMAT),
+        (render.0, render.1, SCALAR_FORMAT),
+        (render.0, render.1, MOTION_FORMAT),
+        (1, 1, SCALAR_FORMAT),
+    ];
+    let count = if manual_exposure { 4 } else { 3 };
+    let mut resources: [Option<IUnknown>; 4] = Default::default();
+    for (resource, &(width, height, format)) in resources.iter_mut().zip(&inputs).take(count) {
+        *resource = owned_com(unsafe { native::create_texture(device, width, height, format) });
+        if resource.is_none() {
+            return (INIT_FAILED, None);
+        }
+    }
+    let target = unsafe { native::create_output(device, output.0, output.1, COLOR_FORMAT) };
+    let Some(target) = owned_com(target) else {
+        return (INIT_FAILED, None);
+    };
+    let Some(commands) = create_commands(device12) else {
+        return (INIT_FAILED, None);
+    };
+    let list = com(&commands.list);
+    if unsafe { native::reset_commands(com(&commands.allocator), list) } == 0 {
+        return (INIT_FAILED, None);
+    }
+    let Some(fence) = owned_com(unsafe { native::create_fence(device) }) else {
+        return (INIT_FAILED, None);
+    };
+    let Some(event) = Owned::new(unsafe { native::create_event() }, native::close_event) else {
+        return (INIT_FAILED, None);
+    };
+
+    let mut record: rsf_frame_record = unsafe { std::mem::zeroed() };
+    record.struct_size = size_of::<rsf_frame_record>() as u32;
+    record.abi_version = RSF_GAME_FRAME_ABI_VERSION;
+    record.frame_id = 1;
+    record.flags = RSF_FRAME_FLAG_RESET;
+    (record.render_width, record.render_height) = render;
+    (record.output_width, record.output_height) = output;
+    record.frame_time_ms = 16.6;
+    record.camera.struct_size = size_of_val(&record.camera) as u32;
+    record.camera.abi_version = RSF_GAME_CAMERA_ABI_VERSION;
+    record.camera.near_plane = 0.1;
+    record.camera.far_plane = 10000.0;
+    record.camera.vertical_fov_radians = 1.0;
+    record.camera.depth_inverted = 1;
+    let mut frame: rsf_sr_frame = unsafe { std::mem::zeroed() };
+    frame.struct_size = size_of::<rsf_sr_frame>() as u32;
+    frame.record = &record;
+    frame.motion_scale_x = 1.0;
+    frame.motion_scale_y = 1.0;
+    frame.pre_exposure = 1.0;
+    frame.view_space_to_meters = 1.0;
+    frame.reset = 1;
+    let slots = [
+        &mut frame.color,
+        &mut frame.depth,
+        &mut frame.motion,
+        &mut frame.exposure,
+    ];
+    for ((slot, resource), &(width, height, _)) in slots.into_iter().zip(&resources).zip(&inputs) {
+        let Some(resource) = resource else { continue };
+        slot.struct_size = size_of::<rsf_backend_resource>() as u32;
+        slot.resource = com(resource);
+        slot.width = width;
+        slot.height = height;
+        slot.state = STATE_SHADER_RESOURCE;
+        unsafe { native::transition(list, com(resource), STATE_COMMON, STATE_SHADER_RESOURCE) };
+    }
+    frame.output.struct_size = size_of::<rsf_backend_resource>() as u32;
+    frame.output.resource = com(&target);
+    (frame.output.width, frame.output.height) = output;
+    frame.output.state = STATE_UNORDERED_ACCESS;
+
+    let started = Instant::now();
+    let mut result = unsafe { native::session_warm_up(session, list, &frame) };
+    let queue = com(queue);
+    let mut pending = None;
+    if unsafe { native::submit(queue, list) } != 0 {
+        let signaled = unsafe { native::queue_signal(queue, com(&fence), 1) } != 0;
+        let completed = signaled
+            && unsafe { native::wait_fence(com(&fence), 1, event.get(), WARM_UP_TIMEOUT_MS) } != 0;
+        if !completed && result == OK {
+            result = FEATURE_FAILED;
+        }
+        if !completed && unsafe { native::device_ready(device) } != 0 {
+            pending = Some(PendingWarmUp {
+                _resources: resources,
+                _target: target,
+                _commands: commands,
+                fence,
+                event,
+                signaled,
+            });
+        }
+    } else if result == OK {
+        result = FEATURE_FAILED;
+    }
+    let elapsed = started.elapsed().as_millis();
+    let state = if result == OK { "done" } else { "failed" };
+    log.say(&format!("SR warm-up dispatch {state} in {elapsed} ms"));
+    (result, pending)
+}
+
+/* The warm-up for a session outside a bridge (the D3D12 hosts' sr12 contexts, the Vulkan FSR4
+split), on a queue of its own on `device12`. For a preparation worker: it waits until the GPU has
+retired the dispatch or the device is gone, because until then the session may be neither used
+nor released. Unit tests reach it through their hosts' fakes instead. */
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) unsafe fn warm_up_session(
+    device12: Handle,
+    session: Handle,
+    render: (u32, u32),
+    output: (u32, u32),
+    manual_exposure: bool,
+    log: &Log,
+) -> i32 {
+    let device12 = unsafe { com_ref::retain(device12) };
+    let Some(queue) = owned_com(unsafe { native::create_queue(com(&device12)) }) else {
+        return INIT_FAILED;
+    };
+    let (result, mut pending) = dispatch_warm_up(
+        &device12,
+        &queue,
+        session,
+        (render, output, manual_exposure),
+        log,
+    );
+    while let Some(waiting) = &mut pending {
+        if let Some(state) = waiting.retired(&queue, &device12, WARM_UP_TIMEOUT_MS) {
+            log.say(&format!("SR warm-up GPU work {state}"));
+            pending = None;
+        }
+    }
+    result
+}
 fn create_commands(device12: &IUnknown) -> Option<Commands> {
     let (mut allocator, mut list) = (ptr::null_mut(), ptr::null_mut());
     if unsafe { native::create_commands(com(device12), &mut allocator, &mut list) } == 0 {

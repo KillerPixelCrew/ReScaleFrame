@@ -157,6 +157,24 @@ discover; the REA, Ghidra and IDA servers were unavailable, so no database was o
 - Open: Skyrim SE and Fallout 4 keep no engine AA under FSR1 (native TAA runs after the
   reconstruction seam and is excluded/bypassed there). Keeping it needs an FSR1 seam after the
   engine's image-space processing, with native TAA at render scale; not built.
+- D3D12 hosts (same day): both create their FSR/XeSS sr12 contexts on the engine's recording thread
+  and the first `sr12_evaluate` built the pipelines on the engine's list. `render_host/prepare.rs`
+  now creates the context on a worker with its own copy of the vendor directories and warms it with
+  `Sr12::warm_up` (one dispatch through the session on a queue of its own, the same
+  `sr_bridge::dispatch_warm_up` the D3D11 bridge uses, waiting until the GPU retires it). The RDR2
+  host (`render_host.rs`, engine-owned extents) keeps evaluating with its current context while the
+  new one is built, commits at the first pass whose slots are drained, keeps the current context
+  after a refusal and does not retry it, and publishes a RECONFIGURE plan at commit. The Unity host
+  (`render_host/callback.rs`) already turns SR off and drains while a change applies; it now builds
+  the first view's context on a worker (and later views one at a time), publishes the plan when it
+  commits, which Unity reads every frame (`ReScaleFrameUpscaler.GetResolutionInfo`), and drops a
+  context finished for a configuration a change has replaced. Both hosts' log callbacks queue lines
+  from a worker. DLSS, FSR1 and backend zero are still created in the call. Tests:
+  `an_fsr_context_is_prepared_on_a_worker_while_the_current_one_serves`, the updated callback tests
+  (`provider_changes_respect_policy_and_wait_for_the_flagged_pass` covers drop-on-change and
+  resize), `a_session_warms_up_at_its_own_extents_and_other_vendors_build_nothing`.
+- Not changed yet: the Vulkan host builds the same way on the recording thread (`vulkan_host.rs`
+  `Sr::open` -> `linked::open`, first evaluate).
 
 ## Frame dump projection without camera matrices, input dump ABI 2, 27 November 2026
 

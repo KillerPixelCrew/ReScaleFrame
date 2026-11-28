@@ -70,6 +70,7 @@ pub(super) use crate::input_dump::abi::{
     rsf_input_dump_pass_metadata as dump_pass_metadata, rsf_input_dump_result as dump_result,
     rsf_input_dump_sr_frame as dump_sr_frame,
 };
+pub(super) use crate::sr_bridge::warm_up_session;
 pub(super) use crate::sr_session::{
     rsf_sr_session_create as session_create, rsf_sr_session_destroy as session_destroy,
     rsf_sr_session_evaluate as session_evaluate, rsf_sr_session_get_status as session_get_status,

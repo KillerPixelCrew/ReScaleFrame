@@ -228,6 +228,20 @@ pub(super) unsafe extern "C" fn session_get_status(
     }
     OK
 }
+pub(super) unsafe fn warm_up_session(
+    _: Handle,
+    _: Handle,
+    render: (u32, u32),
+    output: (u32, u32),
+    manual_exposure: bool,
+    _: &Log,
+) -> i32 {
+    event(format!(
+        "warm-up {}x{} -> {}x{} manual {manual_exposure}",
+        render.0, render.1, output.0, output.1
+    ));
+    OK
+}
 pub(super) unsafe extern "C" fn session_destroy(_: Handle) {
     event("session-destroy".into());
 }
@@ -488,7 +502,8 @@ pub(super) mod native {
         dlss_evaluate_borrowed, dlss_plan, dlss_present, dlss_set_sdr, dump_begin_record,
         dump_pass_metadata, dump_result, dump_sr_frame, fg_handoff, map, owned_by, session_create,
         session_destroy, session_get_status, session_select, sharpen_create, sharpen_destroy,
-        sharpen_run, transition, unmap, write_exposure_upload, write_srv, write_uav,
+        sharpen_run, transition, unmap, warm_up_session, write_exposure_upload, write_srv,
+        write_uav,
     };
 }
 unsafe extern "C" fn log(user: *mut c_void, message: *const c_char) {
@@ -1101,6 +1116,41 @@ fn sdr_session_initializes_unit_exposure_once() {
     );
     unsafe { rsf_core_sr12_destroy(owner) };
     assert!(take_events().contains(&"session-destroy".to_owned()));
+    scene.release();
+}
+
+#[test]
+fn a_session_warms_up_at_its_own_extents_and_other_vendors_build_nothing() {
+    let scene = Scene::new(RENDER, OUTPUT);
+    let mut setup = scene.setup(RSF_SR_XESS, 1, OUTPUT);
+    setup.input_sdr = 1;
+    let (result, owner) = create_with(&setup);
+    assert_eq!(result, OK);
+    take_events();
+    assert_eq!(unsafe { rsf_core_sr12_warm_up(owner) }, OK);
+    let width = |extent: (u32, u32)| format!("{}x{}", extent.0, extent.1);
+    let owned = unsafe { &*owner };
+    assert_eq!(
+        take_events(),
+        [format!(
+            "warm-up {} -> {} manual true",
+            width((owned.width, owned.height)),
+            width(OUTPUT)
+        )],
+        "an SDR session has no auto exposure"
+    );
+    unsafe { rsf_core_sr12_destroy(owner) };
+    take_events();
+    let (result, spatial) = create_with(&scene.setup(RSF_SR_SPATIAL, 1, OUTPUT));
+    assert_eq!(result, OK);
+    take_events();
+    assert_eq!(unsafe { rsf_core_sr12_warm_up(spatial) }, OK);
+    assert!(take_events().is_empty());
+    unsafe { rsf_core_sr12_destroy(spatial) };
+    assert_eq!(
+        unsafe { rsf_core_sr12_warm_up(ptr::null_mut()) },
+        INVALID_ARGUMENT
+    );
     scene.release();
 }
 

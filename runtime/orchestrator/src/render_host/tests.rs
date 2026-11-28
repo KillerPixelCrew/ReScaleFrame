@@ -57,6 +57,7 @@ struct World {
     explicit_install_result: i32,
     chain_result: i32,
     plan: (u32, u32),
+    held: Vec<Box<dyn FnOnce() + Send>>,
 }
 
 thread_local! {
@@ -798,6 +799,85 @@ fn process_resolves_auto_configures_and_reserves_slots() {
         BUSY
     );
     assert!(host.lock().reset);
+}
+
+#[test]
+fn an_fsr_context_is_prepared_on_a_worker_while_the_current_one_serves() {
+    let packages = crate::sr_choices::Packages::all("render-host-prepare");
+    let mut ini = Temporary::new("prepare");
+    ini.directory = crate::settings_store::wide(packages.0.to_str().unwrap());
+    let host = host(&ini, 0);
+    let device = fake("device", null_mut());
+    let list = fake("list", device);
+    let queue = fake("direct queue", device);
+    let lists = [list];
+    let submitted = std::cell::Cell::new(0);
+    // One frame: the pass, then the engine submits its list.
+    let frame = |native: u64| {
+        let result = host.process(list, &pass(native, (960, 540), (1920, 1080)));
+        let id = submitted.get() + 1;
+        submitted.set(id);
+        host.submit(queue, id, 1, lists.as_ptr(), true);
+        host.submit(queue, id, 1, lists.as_ptr(), false);
+        result
+    };
+    let evaluated = |log: &[String], context: u32| {
+        log.iter()
+            .any(|event| event.starts_with(&format!("evaluate {context} ")))
+    };
+    assert_eq!(frame(10), BACKEND_OK);
+    assert!(evaluated(&events(), 1), "Auto runs DLSS on this adapter");
+
+    // The saved choice becomes FSR3: prepared on a worker, DLSS keeps evaluating.
+    ini.write("SrBackend", "3");
+    with(|world| world.now += 1000);
+    assert_eq!(frame(11), BACKEND_OK);
+    let log = events();
+    assert!(log.contains(&"spawn".to_owned()), "{log:#?}");
+    assert!(evaluated(&log, 1) && !has_event(&log, "create"));
+    assert!(has_event(
+        &log,
+        "log Native renderer preparing SR backend=3"
+    ));
+    assert_eq!(frame(12), BACKEND_OK);
+    let log = events();
+    assert!(
+        evaluated(&log, 1) && !log.contains(&"spawn".to_owned()),
+        "asked once"
+    );
+    finish_preparations();
+    assert_eq!(
+        events(),
+        [
+            "create backend=3 quality=3 960x540->1920x1080 exposure=0 registration=0",
+            "warm-up 2"
+        ]
+    );
+    // The next frame boundary with the slots retired commits it.
+    assert_eq!(frame(13), BACKEND_OK);
+    let log = events();
+    assert!(log.contains(&"destroy 1".to_owned()), "{log:#?}");
+    assert!(evaluated(&log, 2));
+    assert!(has_event(&log, "log SR backend 3 context prepared in"));
+
+    // A refused preparation keeps the current context and is not tried again.
+    ini.write("SrBackend", "5");
+    with(|world| {
+        world.now += 1000;
+        world.create_result = -7;
+    });
+    assert_eq!(frame(14), BACKEND_OK);
+    finish_preparations();
+    events();
+    assert_eq!(frame(15), BACKEND_OK);
+    let log = events();
+    assert!(evaluated(&log, 2), "{log:#?}");
+    assert!(has_event(
+        &log,
+        "log Native renderer SR backend=5 refused (-7)"
+    ));
+    assert_eq!(frame(16), BACKEND_OK);
+    assert!(!events().contains(&"spawn".to_owned()));
 }
 
 #[test]

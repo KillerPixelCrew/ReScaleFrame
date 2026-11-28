@@ -15,6 +15,7 @@
 //! choice, quality and DLSS model it starts the host with, and the generation options it
 //! installed generation with. The generation provider stays in fg_choice's key, which the
 //! adapter's install reads at the next start.
+use super::prepare::{self, Pending};
 use super::{Adapter, ResourceDesc, Vendors, sr_card};
 use crate::com_ref;
 use crate::copy_c_string;
@@ -96,6 +97,14 @@ use crate::render_host_native as leaf;
 #[cfg(test)]
 use tests as leaf;
 
+// The leaves this host prepares FSR and XeSS contexts with (render_host/prepare.rs).
+const LEAVES: prepare::Leaves = prepare::Leaves {
+    spawn: leaf::spawn,
+    create: |setup, out| unsafe { leaf::sr12_create(setup, out) },
+    warm_up: |context| unsafe { leaf::sr12_warm_up(context) },
+    destroy: |context| unsafe { leaf::sr12_destroy(context) },
+};
+
 // One engine view's vendor SR context. `serial` is its latest recording on `slot`, zero before one.
 struct View {
     key: u64,
@@ -158,6 +167,10 @@ struct State {
     save_target: u32,
     // The owning adapter's PCI vendor, from the last panel frame; zero before one.
     vendor: u32,
+    // An FSR or XeSS context being prepared off the recording thread for one view, and the
+    // refusal of one for this configuration, which later views answer without trying again.
+    preparing: Option<Pending<u64>>,
+    context_refused: Option<i32>,
 }
 
 pub(crate) struct Host {
@@ -311,6 +324,8 @@ impl Host {
             leaf::overlay_stop();
         }
         let mut state = self.lock();
+        // Not waited for: its worker releases what it built.
+        state.preparing = None;
         self.release_views(&mut state);
         self.destroy(&mut state.inputs);
     }
@@ -687,6 +702,8 @@ impl Host {
         {
             // The adapter's submission path joins its previous frame-fence values before this.
             self.release_views(s);
+            s.preparing = None;
+            s.context_refused = None;
             self.destroy(&mut s.inputs);
             s.input_width = 0;
             s.input_height = 0;
@@ -704,7 +721,11 @@ impl Host {
         }
         if !s.attempted {
             let prepared = self.prepare(s, commands, pass);
-            if !s.dirty && s.sr_change_status == RSF_OVERLAY_SR_CHANGE_PENDING {
+            // A context being prepared settles the change when it commits (settle_view).
+            if !s.dirty
+                && s.sr_change_status == RSF_OVERLAY_SR_CHANGE_PENDING
+                && s.preparing.is_none()
+            {
                 s.sr_change_status = if prepared || s.last_result == BACKEND_OK {
                     RSF_OVERLAY_SR_CHANGE_APPLIED
                 } else {
@@ -754,6 +775,7 @@ impl Host {
             }
             return;
         }
+        self.settle_view(s, pass);
         // The engine's scaler, native rendering and a refused plan have no vendor context.
         if s.views.is_empty() || pass.camera_valid == 0 {
             return;
@@ -765,6 +787,13 @@ impl Host {
         self.reap(s, pass.view_key, pass.source_frame_id);
         let index = match s.views.iter().position(|view| view.key == pass.view_key) {
             Some(index) => index,
+            // Another view's FSR or XeSS context is prepared like the first; one at a time.
+            None if prepare::prepared(s.backend) && s.context_refused.is_none() => {
+                if s.preparing.is_none() {
+                    self.stage_view(s, commands, pass);
+                }
+                return;
+            }
             None => match self.create_view(s, commands, pass) {
                 Ok(index) => index,
                 Err(result) => {
@@ -851,6 +880,76 @@ impl Host {
         Some(slot)
     }
 
+    // Starts preparing the pass's view's FSR or XeSS context on a worker (render_host/prepare.rs).
+    fn stage_view(&self, s: &mut State, commands: Handle, pass: &Pass) {
+        let Some(device) = (unsafe { com_ref::owned(leaf::child_device(commands)) }) else {
+            return;
+        };
+        let setup = self.vendor_setup(s, device.as_raw(), pass.camera.depth_inverted);
+        self.log(&format!(
+            "Native D3D12 provider {} preparing view {} on a worker thread; the engine renders natively until the vendor has built its pipelines.",
+            s.backend, pass.view_key
+        ));
+        s.preparing = Some(Pending::start(pass.view_key, &setup, &LEAVES));
+    }
+
+    // At a pass: adopts the context a worker finished for its view, planning from it when it is
+    // the first, or keeps the refusal for this configuration. A context finished for a
+    // configuration a change has since replaced is dropped.
+    fn settle_view(&self, s: &mut State, pass: &Pass) {
+        let Some(pending) = &s.preparing else {
+            return;
+        };
+        let Some(staged) = pending.settle(|line| self.log_bytes(line)) else {
+            return;
+        };
+        let key = pending.key;
+        s.preparing = None;
+        if s.dirty {
+            return;
+        }
+        let first = s.views.is_empty();
+        let result = staged.result;
+        let sr = if result == BACKEND_OK {
+            staged.into_context()
+        } else {
+            s.context_refused = Some(result);
+            drop(staged);
+            null_mut()
+        };
+        // A refused view is kept without a context, so it is refused once until it is reaped.
+        s.views.push(View {
+            key,
+            sr,
+            seen: pass.source_frame_id,
+            slot: 0,
+            serial: 0,
+        });
+        if !sr.is_null() {
+            let _ = unsafe { leaf::sr12_set_sharpening(sr, &s.sharpening) };
+        }
+        if first {
+            if !sr.is_null() {
+                let _ = unsafe {
+                    leaf::sr12_plan(sr, &mut s.plan.render_width, &mut s.plan.render_height)
+                };
+                s.plan.enabled = 1;
+            }
+            s.last_result = result;
+            if s.sr_change_status == RSF_OVERLAY_SR_CHANGE_PENDING {
+                s.sr_change_status = if result == BACKEND_OK {
+                    RSF_OVERLAY_SR_CHANGE_APPLIED
+                } else {
+                    RSF_OVERLAY_SR_CHANGE_REFUSED
+                };
+            }
+        }
+        self.log(&format!(
+            "Native D3D12 provider {} preparation result {result} for view {key}, {}x{} -> {}x{}",
+            s.backend, s.plan.render_width, s.plan.render_height, s.width, s.height
+        ));
+    }
+
     // The pass's view's vendor context for the planned backend, or the creation's refusal.
     fn create_view(&self, s: &mut State, commands: Handle, pass: &Pass) -> Result<usize, i32> {
         let Some(device) = (unsafe { com_ref::owned(leaf::child_device(commands)) }) else {
@@ -933,6 +1032,14 @@ impl Host {
             s.sharpening = self.read_sharpening();
             s.sharpening_poll = now.saturating_add(SHARPENING_POLL_MS);
         }
+        // FSR and XeSS build their pipelines at the first dispatch: the context is prepared off
+        // this thread, and the plan follows when it commits (settle_view). Until then the engine
+        // renders natively, as it does while a change drains.
+        if prepare::prepared(s.backend) {
+            self.stage_view(s, commands, pass);
+            s.last_result = prepare::PENDING;
+            return true;
+        }
         let created = match self.create_view(s, commands, pass) {
             Ok(index) => {
                 let sr = s.views[index].sr;
@@ -956,8 +1063,13 @@ impl Host {
 // Service callbacks. `owner` is the host published by start.
 
 unsafe extern "C" fn log(owner: *mut c_void, message: *const c_char) {
-    if !message.is_null() {
-        host_from(owner).log_bytes(unsafe { CStr::from_ptr(message) }.to_bytes());
+    if message.is_null() {
+        return;
+    }
+    let line = unsafe { CStr::from_ptr(message) }.to_bytes();
+    // A context being prepared logs from its worker: queued for the recording thread.
+    if !crate::sr_prepare::defer(line) {
+        host_from(owner).log_bytes(line);
     }
 }
 
@@ -1107,6 +1219,8 @@ unsafe fn describe(setup: *const Setup) -> Result<Host, u32> {
             save_backend: 0,
             save_target: 0,
             vendor: 0,
+            preparing: None,
+            context_refused: None,
         }),
         log_file: Mutex::new(log_file),
         plugin: AtomicPtr::new(null_mut()),

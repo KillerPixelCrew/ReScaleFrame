@@ -58,6 +58,7 @@ struct World {
     quiesce_result: i32,
     stop_result: i32,
     services: Option<Services>,
+    held: Vec<Box<dyn FnOnce() + Send>>,
 }
 
 impl Default for World {
@@ -89,6 +90,7 @@ impl Default for World {
             quiesce_result: OK,
             stop_result: OK,
             services: None,
+            held: Vec::new(),
         }
     }
 }
@@ -615,6 +617,11 @@ fn an_attached_adapter_gets_services_settings_and_status_without_a_plugin() {
     let mut status: HostStatus = unsafe { std::mem::zeroed() };
     status.struct_size = size_of::<HostStatus>() as u32;
     let list = fake(fake(null_mut()));
+    // FSR3 is prepared on a worker; the pass after it finishes commits and evaluates.
+    unsafe { (services.render_pass.unwrap())(services.user, list, &sr((1920, 1080)), 1) };
+    assert_eq!(unsafe { rsf_callback_host_status_get(&mut status) }, 1);
+    assert_eq!((status.evaluated_frames, status.render_width), (0, 0));
+    finish_preparations();
     unsafe { (services.render_pass.unwrap())(services.user, list, &sr((1920, 1080)), 1) };
     assert_eq!(unsafe { rsf_callback_host_status_get(&mut status) }, 1);
     assert_eq!(
@@ -717,6 +724,8 @@ fn start_publishes_services_and_stop_retires_in_order() {
     let list = fake(device);
     let pass = sr((1920, 1080));
     unsafe { (services.render_pass.unwrap())(services.user, list, &pass, 1) };
+    finish_preparations();
+    unsafe { (services.render_pass.unwrap())(services.user, list, &pass, 1) };
     let mut cpu: CpuEvent = unsafe { std::mem::zeroed() };
     cpu.source_frame_id = 77;
     unsafe { (services.cpu_event.unwrap())(services.user, &cpu) };
@@ -764,7 +773,14 @@ fn start_publishes_services_and_stop_retires_in_order() {
     assert!(
         log.contains("Adapter lifecycle activated; awaiting actual D3D12 render callback.\r\n")
     );
-    assert!(log.contains("Native D3D12 provider 3 preparation result 0, 1280x720 -> 1920x1080"));
+    assert!(log.contains("Native D3D12 provider 3 preparing view "));
+    let committed = log
+        .lines()
+        .find(|line| line.contains("Native D3D12 provider 3 preparation result 0 for view"));
+    assert!(
+        committed.is_some_and(|line| line.ends_with("1280x720 -> 1920x1080")),
+        "{log}"
+    );
     assert!(log.ends_with("Native renderer SR stopped after managed/native/GPU retirement.\r\n"));
 }
 
@@ -853,17 +869,36 @@ fn auto_resolves_from_the_owning_adapter_and_prepares_the_vendor_context() {
         let list = fake(device);
         assert_eq!(config(&host).enabled, 0);
         run(&host, list, &sr((1920, 1080)), true);
-        assert_eq!(
-            events(),
-            [
-                "policy 0 2".to_owned(),
-                format!(
-                    "create abi=1 backend={backend} quality=2 0x0->1920x1080 depth=1 preset=6 signature=1 interposer={interposer} engine=4 6000.0 project fsr={fsr_text} xess={xess_text}"
-                ),
-                "sharpen 1 0.4".into(),
-                "evaluate 1 slot=0".into(),
-            ]
-        );
+        if backend == RSF_SR_DLSS {
+            assert_eq!(
+                events(),
+                [
+                    "policy 0 2".to_owned(),
+                    format!(
+                        "create abi=1 backend={backend} quality=2 0x0->1920x1080 depth=1 preset=6 signature=1 interposer={interposer} engine=4 6000.0 project fsr={fsr_text} xess={xess_text}"
+                    ),
+                    "sharpen 1 0.4".into(),
+                    "evaluate 1 slot=0".into(),
+                ]
+            );
+        } else {
+            // FSR and XeSS are created and warmed on a worker with their own copy of the
+            // directories and none of DLSS's setup; the plan follows the commit.
+            assert_eq!(events(), ["policy 0 2", "spawn"]);
+            assert_eq!(config(&host).enabled, 0, "native until it commits");
+            finish_preparations();
+            assert_eq!(
+                events(),
+                [
+                    format!(
+                        "create abi=1 backend={backend} quality=2 0x0->1920x1080 depth=1 preset=0 signature=0 interposer=- engine=0 - - fsr={fsr_text} xess={xess_text}"
+                    ),
+                    "warm-up 1".to_owned(),
+                ]
+            );
+            run(&host, list, &sr((1920, 1080)), true);
+            assert_eq!(events(), ["sharpen 1 0.4", "evaluate 1 slot=0"]);
+        }
         let plan = config(&host);
         assert_eq!(
             (
@@ -1106,19 +1141,19 @@ fn generation_inputs_use_a_backend_zero_context_at_render_extent() {
     let inputs = pass(RSF_GAME_RENDER_FG_INPUTS, (1920, 1080), (1280, 720));
     run(&host, list, &inputs, true);
     let created = events();
-    assert_eq!(created.len(), 4);
-    assert!(created[0].starts_with("create abi=1 backend=3 quality=1 0x0->1920x1080"));
-    assert_eq!(created[1], "sharpen 1 0.4");
-    assert!(created[2].starts_with("create abi=1 backend=0 quality=0 1280x720->1920x1080"));
-    assert_eq!(created[3], "evaluate 2 slot=0");
+    // FSR3's context is prepared on a worker; the backend-zero inputs context needs no vendor.
+    assert_eq!(created.len(), 3);
+    assert_eq!(created[0], "spawn");
+    assert!(created[1].starts_with("create abi=1 backend=0 quality=0 1280x720->1920x1080"));
+    assert_eq!(created[2], "evaluate 1 slot=0");
     run(&host, list, &inputs, true);
-    assert_eq!(events(), ["evaluate 2 slot=0"]);
+    assert_eq!(events(), ["evaluate 1 slot=0"]);
     let smaller = pass(RSF_GAME_RENDER_FG_INPUTS, (1920, 1080), (960, 540));
     run(&host, list, &smaller, true);
     let recreated = events();
-    assert_eq!(recreated[0], "destroy 2");
+    assert_eq!(recreated[0], "destroy 1");
     assert!(recreated[1].starts_with("create abi=1 backend=0 quality=0 960x540->1920x1080"));
-    assert_eq!(recreated[2], "evaluate 3 slot=0");
+    assert_eq!(recreated[2], "evaluate 2 slot=0");
     // Without a camera the pass is neither normalized nor upscaled.
     let mut invalid = smaller;
     invalid.camera_valid = 0;
@@ -1454,17 +1489,32 @@ fn provider_changes_respect_policy_and_wait_for_the_flagged_pass() {
     let mut flagged = sr((1920, 1080));
     flagged.flags = RSF_GAME_RENDER_RECONFIGURE;
     run(&host, list, &flagged, true);
+    // FSR3 is prepared on a worker: the engine renders natively until it commits.
+    assert_eq!(events(), ["destroy 1", "spawn"]);
+    assert_eq!(config(&host).enabled, 0);
+    run(&host, list, &sr((1920, 1080)), true);
+    assert!(events().is_empty(), "nothing evaluates meanwhile");
+    finish_preparations();
     let rebuilt = events();
-    assert_eq!(rebuilt[0], "destroy 1");
-    assert!(rebuilt[1].starts_with("create abi=1 backend=3 quality=3 "));
-    assert_eq!(rebuilt.last().unwrap(), "evaluate 2 slot=0");
+    assert!(rebuilt[0].starts_with("create abi=1 backend=3 quality=3 "));
+    assert_eq!(rebuilt[1], "warm-up 2");
+    run(&host, list, &sr((1920, 1080)), true);
+    assert_eq!(events(), ["sharpen 2 0.4", "evaluate 2 slot=0"]);
     assert_eq!(config(&host).enabled, 1);
     assert!(!host.lock().automatic);
-    // An output resize rebuilds without a flag.
+    // An output resize rebuilds without a flag, prepared the same way.
     run(&host, list, &sr((2560, 1440)), true);
-    let resized = events();
-    assert_eq!(resized[0], "destroy 2");
-    assert!(resized[1].contains("->2560x1440"));
+    assert_eq!(events(), ["destroy 2", "spawn"]);
+    finish_preparations();
+    assert!(events()[0].contains("->2560x1440"));
+    // A change before the worker finishes drops what it built.
+    run(&host, list, &sr((1920, 1080)), true);
+    assert_eq!(events(), ["destroy 3", "spawn"]);
+    run(&host, list, &sr((2560, 1440)), true);
+    assert_eq!(events(), ["spawn"]);
+    finish_preparations();
+    let dropped = events();
+    assert!(dropped.contains(&"destroy 4".to_owned()), "{dropped:?}");
     assert_eq!(refs(device), 1);
 }
 
