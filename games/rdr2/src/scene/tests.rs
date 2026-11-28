@@ -69,22 +69,64 @@ fn ring_slots_wrap_by_frame() {
 }
 
 #[test]
-fn window_pass_uses_the_buffer_that_present_actually_received() {
+fn window_pass_matches_the_buffer_about_to_be_presented() {
     let mut scene = Scene::EMPTY;
     scene.pass = pass(70, 70);
     scene.surface = 0x1000;
-    let mut receipt = PresentReceipt {
-        chain: 0x3333,
-        index: 1,
+    let mut presenting = Presenting {
         surface: 0x2000,
         generation: scene.pass.resource_generation,
     };
-    assert!(window_pass(&mut scene, 70, receipt.chain, receipt).is_none());
-    receipt.index = 0;
-    receipt.surface = 0x1000;
-    let chain = receipt.chain;
-    let window = window_pass(&mut scene, 70, chain, receipt).unwrap();
+    assert_eq!(
+        window_pass(&mut scene, 70, presenting).err(),
+        Some(WindowRefusal::Surface)
+    );
+    presenting.surface = 0x1000;
+    let window = window_pass(&mut scene, 70, presenting).unwrap();
     assert_eq!(window.source_frame_id, 70);
     assert_eq!(window.role, RSF_GAME_RENDER_WINDOW);
-    assert!(window_pass(&mut scene, 70, chain, receipt).is_none());
+    // One window per scene: the surface is consumed.
+    assert_eq!(
+        window_pass(&mut scene, 70, presenting).err(),
+        Some(WindowRefusal::NoBlit)
+    );
+}
+
+#[test]
+fn window_refusals_name_the_missing_fact() {
+    let mut scene = Scene::EMPTY;
+    scene.pass = pass(70, 70);
+    let presenting = Presenting {
+        surface: 0x1000,
+        generation: scene.pass.resource_generation,
+    };
+    // The slot holds another frame: no accepted SR pass for this one.
+    assert_eq!(
+        window_pass(&mut scene, 134, presenting).err(),
+        Some(WindowRefusal::NoScene)
+    );
+    // SR accepted, but the completed-scene blit never matched a swapchain buffer.
+    assert_eq!(
+        window_pass(&mut scene, 70, presenting).err(),
+        Some(WindowRefusal::NoBlit)
+    );
+    scene.surface = 0x1000;
+    let stale = Presenting {
+        generation: presenting.generation + 1,
+        ..presenting
+    };
+    assert_eq!(
+        window_pass(&mut scene, 70, stale).err(),
+        Some(WindowRefusal::Generation)
+    );
+    let refusals = [
+        WindowRefusal::NoScene,
+        WindowRefusal::NoBlit,
+        WindowRefusal::Generation,
+        WindowRefusal::Surface,
+    ];
+    let bits = refusals
+        .iter()
+        .fold(0, |bits, refusal| bits | refusal.bit());
+    assert_eq!(bits.count_ones(), 4);
 }

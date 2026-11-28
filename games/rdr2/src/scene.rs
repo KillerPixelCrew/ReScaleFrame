@@ -34,10 +34,13 @@ type OutputFn = unsafe extern "C" fn(*mut c_void, *mut c_void, u32) -> usize;
 type SleepFn = unsafe extern "C" fn() -> bool;
 type ModeFn = unsafe extern "C" fn(*mut c_void, *const c_void) -> i32;
 
-/// Native marker kinds 0..=6 share the SDK latency marker numbering.
+/// Native marker kinds 0..=6 share the SDK latency marker numbering: the wrapper passes its kind
+/// to NV_LATENCY_MARKER_PARAMS unchanged, and the present path emits 4, 5, then 3.
 const LAST_MARKER: u32 = 6;
-const INPUT_SAMPLE: u32 = 1;
-const PRESENT_END: u32 = 4;
+/// Simulation end closes the input window of its frame.
+const SIMULATION_END: u32 = 1;
+/// Emitted by the present path immediately before IDXGISwapChain::Present.
+const PRESENT_START: u32 = 4;
 /// Simulation start/end, input sample and render submit start must all be observed for a frame
 /// to carry a source identity.
 const REQUIRED_MARKERS: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 6);
@@ -57,9 +60,13 @@ static ORIGINAL_OUTPUT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static ORIGINAL_SLEEP: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static ORIGINAL_MODE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 
+/// Window passes withheld at PRESENT_START, one bit per named reason, each logged once.
+static WINDOW_REFUSALS: AtomicU32 = AtomicU32::new(0);
+/// Set once an accepted SR pass recorded a scene identity.
+static UPSCALED: AtomicBool = AtomicBool::new(false);
+
 thread_local! {
     static OUTPUT_SCOPE: Cell<bool> = const { Cell::new(false) };
-    static PRESENT_RECEIPT: Cell<Option<PresentReceipt>> = const { Cell::new(None) };
 }
 
 #[derive(Clone, Copy)]
@@ -371,63 +378,120 @@ fn completed_scene(image: usize) {
     host.render_pass(target.commands as *mut c_void, &pass, 0);
 }
 
-/// Thread-local receipt from the same native Present call path as marker4. A stored identity
-/// carries no COM reference across callbacks; marker4 reacquires the exact indexed buffer.
+/// The buffer the observed swapchain is about to present, read on the presenting thread at
+/// PRESENT_START. It carries no COM reference beyond the marker callback.
 #[derive(Clone, Copy)]
-pub(crate) struct PresentReceipt {
-    chain: usize,
-    index: u32,
+struct Presenting {
     surface: usize,
     generation: u32,
 }
 
-pub(crate) fn before_present(
-    chain: *mut c_void,
-    flags: u32,
-    generation: u32,
-) -> Option<PresentReceipt> {
-    PRESENT_RECEIPT.set(None);
-    if flags & 1 != 0 {
-        return None; // DXGI_PRESENT_TEST does not present a buffer.
-    }
-    let index = unsafe { platform::back_buffer_index(chain) };
-    let buffer = Retained(unsafe { platform::swapchain_buffer(chain, index) });
-    (!buffer.0.is_null()).then_some(PresentReceipt {
-        chain: chain as usize,
-        index,
-        surface: buffer.0 as usize,
-        generation,
-    })
+/// Why a frame's window pass was withheld at PRESENT_START.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowRefusal {
+    /// No accepted SR pass was recorded for this native frame.
+    NoScene,
+    /// The frame's SR pass was accepted, but no completed-scene blit matched a swapchain buffer.
+    NoBlit,
+    /// The scene belongs to an earlier swapchain/observer generation.
+    Generation,
+    /// The scene's colour target is not the buffer this Present shows.
+    Surface,
 }
 
-pub(crate) fn after_present(receipt: Option<PresentReceipt>, result: i32) {
-    PRESENT_RECEIPT.set(receipt.filter(|_| result == 0));
+impl WindowRefusal {
+    fn bit(self) -> u32 {
+        1 << self as u32
+    }
+
+    fn text(self) -> &'static str {
+        match self {
+            Self::NoScene => "no accepted SR pass was recorded for this frame",
+            Self::NoBlit => "its SR pass was accepted but no completed-scene blit matched",
+            Self::Generation => "the scene belongs to an earlier swapchain generation",
+            Self::Surface => "the scene's colour target is not the buffer being presented",
+        }
+    }
 }
 
 fn window_pass(
     scene: &mut Scene,
     frame: u64,
-    active: usize,
-    receipt: PresentReceipt,
-) -> Option<rsf_game_render_pass> {
-    if receipt.chain != active
-        || scene.pass.native_frame != frame
-        || receipt.generation != scene.pass.resource_generation
-        || scene.surface == 0
-        || scene.surface != receipt.surface
-    {
-        return None;
+    presenting: Presenting,
+) -> Result<rsf_game_render_pass, WindowRefusal> {
+    if scene.pass.native_frame != frame {
+        return Err(WindowRefusal::NoScene);
+    }
+    if scene.surface == 0 {
+        return Err(WindowRefusal::NoBlit);
+    }
+    if presenting.generation != scene.pass.resource_generation {
+        return Err(WindowRefusal::Generation);
+    }
+    if scene.surface != presenting.surface {
+        return Err(WindowRefusal::Surface);
     }
     let mut pass = scene.pass;
     pass.role = RSF_GAME_RENDER_WINDOW;
     scene.surface = 0;
-    Some(pass)
+    Ok(pass)
+}
+
+/// The window pass of `frame`, published before the engine's Present so the presentation owner
+/// can pair it with that Present. The buffer is the swapchain's current back buffer, read on the
+/// presenting thread.
+fn publish_window(host: &Host, frame: u64) {
+    let (chain, generation) = {
+        let state = lock(&STATE);
+        (state.swapchain, state.generation)
+    };
+    if chain == 0 {
+        return;
+    }
+    let chain = chain as *mut c_void;
+    let index = unsafe { platform::back_buffer_index(chain) };
+    let buffer = Retained(unsafe { platform::swapchain_buffer(chain, index) });
+    if buffer.0.is_null() {
+        return;
+    }
+    let presenting = Presenting {
+        surface: buffer.0 as usize,
+        generation,
+    };
+    let (pass, held) = {
+        let mut state = lock(&STATE);
+        if state.swapchain != chain as usize {
+            return;
+        }
+        let scene = slot(&mut state.scenes, frame);
+        let held = scene.pass.native_frame;
+        (window_pass(scene, frame, presenting), held)
+    };
+    match pass {
+        Ok(mut pass) => {
+            pass.swapchain = chain;
+            pass.scene_surface = buffer.0;
+            host.render_pass(ptr::null_mut(), &pass, 1);
+        }
+        // Menus and loading screens have no accepted SR pass; that refusal names a defect only
+        // once SR has been accepted for some frame.
+        Err(WindowRefusal::NoScene) if !UPSCALED.load(Ordering::SeqCst) => {}
+        Err(refusal) => {
+            if WINDOW_REFUSALS.fetch_or(refusal.bit(), Ordering::SeqCst) & refusal.bit() == 0 {
+                host.log(&format!(
+                    "RDR2 window pass withheld at Present start, frame {frame} (scene slot holds \
+                     frame {held}): {}.",
+                    refusal.text()
+                ));
+            }
+        }
+    }
 }
 
 unsafe extern "C" fn marker(kind: u32, frame: u64) -> bool {
     let _scope = Scope::enter(&READERS);
     let handled = kind <= LAST_MARKER && latency(kind, frame);
-    if kind == INPUT_SAMPLE {
+    if kind == SIMULATION_END {
         let _ = INPUT_SOURCE.compare_exchange(frame, 0, Ordering::SeqCst, Ordering::SeqCst);
     }
     if ACTIVE.load(Ordering::SeqCst) && frame != 0 && kind <= LAST_MARKER {
@@ -438,26 +502,13 @@ unsafe extern "C" fn marker(kind: u32, frame: u64) -> bool {
         }
         markers.mask |= 1 << kind;
     }
-    if kind == PRESENT_END
-        && let Some(receipt) = PRESENT_RECEIPT.take()
+    if kind == PRESENT_START
+        && frame != 0
         && ACTIVE.load(Ordering::SeqCst)
         && let Some(host) = HOST.get()
         && host.0.render_pass.is_some()
     {
-        let pass = {
-            let mut state = lock(&STATE);
-            let active = state.swapchain;
-            window_pass(slot(&mut state.scenes, frame), frame, active, receipt)
-        };
-        if let Some(mut pass) = pass {
-            let chain = receipt.chain as *mut c_void;
-            let presented = Retained(unsafe { platform::swapchain_buffer(chain, receipt.index) });
-            if presented.0 as usize == receipt.surface {
-                pass.swapchain = chain;
-                pass.scene_surface = presented.0;
-                host.render_pass(ptr::null_mut(), &pass, 1);
-            }
-        }
+        publish_window(&host, frame);
     }
     if handled {
         return true;
@@ -641,6 +692,7 @@ pub(crate) fn upscale(commands: usize, pass: &rsf_game_render_pass) {
     let mut state = lock(&STATE);
     if state.generation == pass.resource_generation {
         record_upscale(&mut state, commands, pass);
+        UPSCALED.store(true, Ordering::SeqCst);
     }
 }
 

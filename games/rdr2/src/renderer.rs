@@ -40,6 +40,7 @@ type NgxGetIntFn = unsafe extern "C" fn(*mut c_void, *const c_char, *mut i32) ->
 
 /// Returned only if a detour runs without its trampoline, which MinHook never allows.
 const NO_TRAMPOLINE: i32 = i32::MIN;
+const DXGI_PRESENT_TEST: u32 = 1;
 const FSR_CREATE_REPORTS: u32 = 4;
 
 static PREPARED: AtomicBool = AtomicBool::new(false);
@@ -687,18 +688,14 @@ unsafe extern "system" fn present(owner: *mut c_void, interval: u32, flags: u32)
     if let Some((user, present)) = report {
         unsafe { present(user, owner, interval, flags, 1) };
     }
-    let receipt = active
-        .then(|| scene::before_present(owner, flags, generation))
-        .flatten();
     let result = unsafe { native(owner, interval, flags) };
-    let observed = {
+    // DXGI_PRESENT_TEST shows no buffer. The window pass for this Present was already published
+    // at the engine's PRESENT_START marker.
+    if active && flags & DXGI_PRESENT_TEST == 0 && result == 0 {
         let mut observers = lock(&OBSERVERS);
-        let observed = observers.generation == generation && receipt.is_some() && result == 0;
-        observers.swapchain.observed |= observed;
-        observed
-    };
-    if active {
-        scene::after_present(receipt.filter(|_| observed), result);
+        if observers.generation == generation {
+            observers.swapchain.observed = true;
+        }
     }
     if let Some((user, present)) = report {
         unsafe { present(user, owner, interval, flags, 0) };
