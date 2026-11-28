@@ -103,6 +103,53 @@ A run must show, per game: no "FSR1 input is jittered" line with FSR1 selected; 
 temporal sampling off"; Anomaly "the selected backend takes no jitter (FSR1)" and "Halton jitter
 resumes" after switching back.
 
+### Follow-up from the game binaries, 29 November 2026
+
+Built and unit-tested, not game-run. Each finding was read in the installed (or, for RDR2, the
+decrypted dumped) executable with targeted capstone disassembly around sites the adapters already
+discover; the REA, Ghidra and IDA servers were unavailable, so no database was opened.
+
+- `rsf_game_render_config::unjittered()`: an enabled plan with one phase, the fact an engine that
+  jitters by itself acts on (RDR2, Fallout 4). No plan keeps the engine's own sampling.
+- AC7: the native graph now admits the unjittered view for a backend that takes no jitter
+  (`graph.rs` `jitter_admitted`), so the Runtime's FSR1 pass runs at the pre-tonemap seam with the
+  core sharpening, and FXAA (reviewed AA role between the root and the tonemapper) stays on after
+  it. Velocity still renders without TAA through the temporal velocity patch at
+  `ShouldRenderVelocities` 0x118a4e3 (`patches.rs`, [velocity gates](research/ue418-hook-map.md#velocity-gates-mapped-4-october)).
+  Translucency mesh scopes keep their jitter gate: FSR1 reads no translucency mask.
+- RDR2 (1.0.1491.50, `dumps/rdr2-20261025/RDR2.exe.dump`; the on-disk code is encrypted): the
+  pixel-jitter setter +26f7b1c returns unless byte +0x670 is set, otherwise stores x*-2/round(w)
+  at +0x664 and 2y/round(h) at +0x668 and rebuilds the projection (+26f63fc). Of its 17 callers only
+  +31828f and +5fe1ce pass a non-zero pair; +31828f takes it from the generator +5a6a38, which zeroes
+  its result and then copies the current sample of the active DLSS state (0x45913a0, reader
+  +7bf05c), else FSR2 (0x4591a60, +7bf0b4), else TAA (0x3f28fe0, +7bf104). The same generator feeds
+  the upscaler evaluate (+5c7c57, scaled, then +7ac044 with the DLSS state). The carrier must stay
+  DLSS/FSR2 (it is RSF's only input route), and in that mode the jitter is the carrier's, so a mode
+  switch cannot remove it. The adapter now hooks the generator (new `camera jitter` site, unique in
+  both dumps) and writes zero for an unjittered plan, which unjitters projection and carrier
+  parameters together and keeps the adapter's projection/NGX jitter agreement. Logs "RDR2 camera
+  jitter off: the selected backend takes no jitter (FSR1)." The game's own TAA is not running in the
+  carrier mode, so RDR2 has no engine AA to keep under FSR1 (inferred from the generator's source
+  order, not traced to the TAA pass).
+- Fallout 4 (1.11.240.0): the temporal update +182d580 writes the TAA jitter to State+4/+8
+  (0x3d871a4) only with State+ac (0x3d8724c, the TAA flag the TAA query +2214fc0 also reads) set and
+  State+b0 clear, from an 8-phase Halton index; otherwise it stores zero. It is the last call of
+  WorldBegin +21f0ac0 (at +21f0e4c); the camera cache updates (+21f32a5...) then run builder
+  +182d750, which adds the jitter to P only with State+ac and the entry's useJitter byte set, and the
+  TAA effect reads the pair (+2214b73, +2218c4b). The WorldBegin detour now clears State+4/+8 after
+  the original returns for an unjittered plan; the offset is the verified `temporal size` site's two
+  stores. Logs "Fallout4 camera jitter off: the selected backend takes no jitter (FSR1)." The site
+  formerly named "jitter store" (+165ba9f) is the frame-delta bookkeeping, not jitter.
+- Skyrim SE: the process function +14edbf0 runs the effect loop (+14ee060), then effect 0x1e/0x22
+  (+14edd68), then native TAA +1544da0 (call +14eddbf); TAA returns its input when byte +0x18 is clear.
+  The adapter reinserts the reconstructed output before that function and sets the ratios to 1 for
+  its output scope (`resolution.rs` `enter`), so native TAA there would run at output scale over
+  render-scale motion and history; this is why `postprocess.rs` bypasses it on reconstructed frames,
+  FSR1 included. Jitter is already zero for one phase.
+- Open: Skyrim SE and Fallout 4 keep no engine AA under FSR1 (native TAA runs after the
+  reconstruction seam and is excluded/bypassed there). Keeping it needs an FSR1 seam after the
+  engine's image-space processing, with native TAA at render scale; not built.
+
 ## Frame dump projection without camera matrices, input dump ABI 2, 27 November 2026
 
 Built and unit-tested (orchestrator `input_dump::abi` tests), not game-run.
