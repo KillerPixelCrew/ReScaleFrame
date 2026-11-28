@@ -496,8 +496,9 @@ fn with_world<R>(name: &'static str, refused: R, step: impl FnOnce(&mut World) -
             static REPORTED: AtomicBool = AtomicBool::new(false);
             if !REPORTED.swap(true, Relaxed) {
                 report(&message(format!(
-                    "Fallout4 render step {name} refused: re-entered on this thread while {} holds its World.",
-                    HOLDER.get()
+                    "Fallout4 render step {name} refused: re-entered on this thread while {} holds its World; native stack {}.",
+                    HOLDER.get(),
+                    native_stack(),
                 )));
             }
             return refused;
@@ -507,6 +508,41 @@ fn with_world<R>(name: &'static str, refused: R, step: impl FnOnce(&mut World) -
         HOLDER.set(outer);
         result
     })
+}
+
+/// The calling thread's return addresses as `module+0xoffset`, innermost first: the path that
+/// re-entered a step, which static reading of the game and its wrappers cannot settle.
+fn native_stack() -> String {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        GetModuleFileNameW, GetModuleHandleExW,
+    };
+    let mut frames = [null_mut(); 32];
+    let count = unsafe {
+        RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), null_mut())
+    };
+    let mut text = String::new();
+    for &frame in &frames[..usize::from(count)] {
+        let mut module = null_mut();
+        let flags =
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+        let name = if unsafe { GetModuleHandleExW(flags, frame.cast(), &mut module) } != 0 {
+            let mut path = [0u16; 260];
+            let length =
+                unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
+            let path = String::from_utf16_lossy(&path[..length as usize]);
+            let file = path.rsplit('\\').next().unwrap_or_default().to_owned();
+            format!("{file}+0x{:x}", frame as usize - module as usize)
+        } else {
+            format!("{frame:p}")
+        };
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(&name);
+    }
+    text
 }
 
 fn raw<T: Interface>(object: &Option<T>) -> *mut c_void {
@@ -1865,5 +1901,8 @@ mod tests {
         assert_eq!(nested, 7);
         assert!(with_world("next", false, |world| world.refused));
         assert_eq!(HOLDER.get(), "");
+        // The refusal's receipt names the re-entry path by module and offset.
+        let stack = native_stack();
+        assert!(stack.contains(".exe+0x"), "{stack}");
     }
 }

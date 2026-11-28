@@ -674,3 +674,20 @@ The layout comparison, individual and combined MSVC C11 syntax checks,
 MSVC C++20 syntax checks, pinned Rust 1.94.1 formatting, byte-identical
 bindgen 0.72.1 regeneration and locked offline Windows Cargo metadata all
 passed. Build, link, fixture and runtime checks remain open.
+
+## 2026-11-28: nested World step on the new presentation owner (unresolved)
+
+The 28 Nov run aborted with "RefCell already borrowed" on thread 25032, the main and window
+thread (it runs PeekMessageA and the window-message receipts), right after it became the
+presentation owner and logged `screen facts` inside the Effects step. That step holds the World
+while it calls the host (FG_INPUTS notify, then the first admitted `process_upscale`, which starts
+the SR SDK). Read in the installed Fallout4.exe (1.11.240, the recorded build) with
+pefile/capstone, not run: the window procedure is `0xc3a5f0` (the only `DefWindowProcA` caller),
+and within five direct calls it reaches only the raw-input Keyboard `0x1675140` and Mouse
+`0x16754d0` hooks (from `0xc3a98d` and `0xc3a96b`), which take no World. ENB's `d3d11.dll`
+(3,020,288 bytes, not packed) holds no absolute or RVA reference to any hooked function, though
+it is TAA-aware (`IMPROVED_TAA`, `WATER_TAA`, `DeblurGameTAA`). The adapter calls no engine
+function; it only verifies them. Not followed: virtual calls from the window procedure, ENB's
+runtime pattern scans and proxy-method code, and vectored handlers. The path is therefore not
+identified. `with_world` refuses the nested step with a per-step fallback and its first refusal
+logs both step names and the native stack as module+offset, which names the path in the next run.
