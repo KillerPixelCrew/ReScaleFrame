@@ -41,7 +41,12 @@ and others consume as given (for example frame generators that rebuild camera mo
 versus ones that use the motion texture alone).
 
 When judging a regression, the reference is the build that was last installed and working in that
-game (its deploy backup), mapped to a commit, not the tip of the main branch.
+game (its deploy backup), mapped to a commit, not the tip of the main branch. That reference only
+dates a change. It is never the definition of correct: code that equals the old build is a
+faithful port, not correct inputs, and a fact neither version carries (a texture's row order, a
+pass that runs later than assumed) is invisible to a diff. Establish what the game produces from
+the game itself first: its installed assemblies, assets and shaders, the passes that write each
+input, and each input's orientation, format, extent and space. Then check our code against that.
 
 ## Resume from evidence
 
