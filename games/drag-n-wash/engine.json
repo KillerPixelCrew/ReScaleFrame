@@ -1,4 +1,10 @@
 {
+  "skin_motion_79893524": {
+    "finding": "18 of 19 character motion region probes contained a non-finite operand. The installed private pixel program reproduced half NaN on an invalid projection.",
+    "checked": "All 64 variants rebuilt, asset object isolation checked, old and new base pixel programs and the common normalizer exercised headlessly.",
+    "game_tested_after_fix": false,
+    "research": "../../docs/research/drag-n-wash-20261129-run.md"
+  },
   "dlssg_phase_20261129": {
     "provider": "NGX DLSS-G 310.9.1",
     "device": "RTX 4070 Laptop, driver 617.42",

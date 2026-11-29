@@ -164,12 +164,12 @@ pub(super) unsafe extern "C" fn write_uav(
     };
 }
 
-pub(super) unsafe extern "C" fn dispatch(
+pub(super) unsafe fn dispatch(
     list: Handle,
     heap: Handle,
     root: Handle,
     pipeline: Handle,
-    constants: *const u32,
+    constants: &[u32],
     groups_x: u32,
     groups_y: u32,
 ) {
@@ -180,7 +180,12 @@ pub(super) unsafe extern "C" fn dispatch(
         commands.SetComputeRootSignature(borrow::<ID3D12RootSignature>(&root));
         commands.SetComputeRootDescriptorTable(0, descriptors.GetGPUDescriptorHandleForHeapStart());
         commands.SetPipelineState(borrow::<ID3D12PipelineState>(&pipeline));
-        commands.SetComputeRoot32BitConstants(1, 6, constants.cast(), 0);
+        commands.SetComputeRoot32BitConstants(
+            1,
+            constants.len() as u32,
+            constants.as_ptr().cast(),
+            0,
+        );
         commands.Dispatch(groups_x, groups_y, 1);
     }
 }

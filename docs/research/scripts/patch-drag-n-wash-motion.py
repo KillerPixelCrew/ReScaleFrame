@@ -105,41 +105,53 @@ def wrap_source(source, vertex):
     initializers = "".join(f"\n  {name} = 0;" for name, arg in zip(names, arguments) if arg.startswith("out "))
     source = source[:entry_brace+1] + initializers + source[entry_brace+1:]
     if vertex:
-        # The selected DepthOnly variants all expose their actual deformed world position
-        # as o1.xyz/TEXCOORD0. Keep every original input, output, clip and deformation call.
-        if "out float4 o1 : TEXCOORD0" not in match[1] or "register(t31)" in source or "register(u1)" in source:
+        # SV_POSITION contains the exact deformation and projection used for this draw.
+        if "out float4 o0 : SV_POSITION" not in match[1] or "register(t31)" in source or "register(u1)" in source:
             raise ValueError("Unexpected character vertex signature or reserved binding collision")
-        source = re.sub(r"float4 cb0\[(\d+)\];", "float4 cb0[265];", source, count=1)
+        source = re.sub(r"float4 cb0\[(\d+)\];", "float4 cb0[258];", source, count=1)
         declarations = """
 StructuredBuffer<float4> rsf_previous : register(t31);
 RWStructuredBuffer<float4> rsf_current : register(u1);
-float4 rsf_project(float3 p, uint baseRegister) {
-    return cb0[baseRegister] * p.x + cb0[baseRegister+1] * p.y +
-        cb0[baseRegister+2] * p.z + cb0[baseRegister+3];
-}
 """
-        extra = ["uint rsf_vertex : SV_VertexID", "out float4 rsf_now : TEXCOORD14",
+        extra = ["uint rsf_vertex : SV_VertexID", "out noperspective float rsf_missing : TEXCOORD13", "out float4 rsf_now : TEXCOORD14",
                  "out float4 rsf_before : TEXCOORD15"]
         body = """
     uint4 control = asuint(cb0[256]);
-    rsf_now = rsf_project(o1.xyz, 257);
+    rsf_now = o0;
+    rsf_now.xy -= cb0[257].xy * o0.w;
     rsf_before = rsf_now;
+    rsf_missing = 1;
+    bool writable = all(isfinite(rsf_now)) && rsf_now.w > 0;
     if (rsf_vertex < control.z) {
         if ((control.w & 1) != 0) {
             float4 previous = rsf_previous[rsf_vertex];
-            if (asuint(previous.w) == control.x)
-                rsf_before = rsf_project(previous.xyz, 261);
+            if (asuint(previous.w) == control.x && all(isfinite(previous.xyz)) && previous.z > 0) {
+                rsf_before = float4(previous.xy, 0, previous.z);
+                rsf_missing = 0;
+            }
         }
-        rsf_current[rsf_vertex] = float4(o1.xyz, asfloat(control.y));
+        rsf_current[rsf_vertex] = writable ? float4(rsf_now.xy, rsf_now.w, asfloat(control.y)) : 0;
     }
-    if ((control.w & 2) != 0) rsf_before = rsf_now;
+    if ((control.w & 2) != 0) {
+        rsf_before = rsf_now;
+        rsf_missing = 0;
+    }
+    if (!all(isfinite(rsf_now)) || !all(isfinite(rsf_before)) ||
+            rsf_now.w <= 0 || rsf_before.w <= 0) {
+        rsf_missing = 1;
+        rsf_now = rsf_before = float4(0, 0, 0, 1);
+    }
 """
     else:
         declarations = ""
-        extra = ["float4 rsf_now : TEXCOORD14", "float4 rsf_before : TEXCOORD15"]
+        extra = ["noperspective float rsf_missing : TEXCOORD13", "float4 rsf_now : TEXCOORD14", "float4 rsf_before : TEXCOORD15"]
         body = """
-    o0 = float4((rsf_now.xy / rsf_now.w - rsf_before.xy / rsf_before.w)
-        * float2(0.5, -0.5), 0, 0);
+    // The attachment already contains camera/opaque motion. An invalid private
+    // contribution must preserve that sample, including on a first or clipped frame.
+    if (rsf_missing > 0 || !(rsf_now.w > 0 && rsf_before.w > 0)) discard;
+    float2 velocity = (rsf_now.xy / rsf_now.w - rsf_before.xy / rsf_before.w) * float2(0.5, -0.5);
+    if (!all(isfinite(velocity)) || any(abs(velocity) > 65504.0)) discard;
+    o0 = float4(velocity, 0, 0);
 """
     return source + declarations + "\nvoid main(\n" + ",\n".join(arguments + extra) + ") {\n" + \
         "    rsf_original(" + ", ".join(names) + ");\n" + body + "}\n"
@@ -196,14 +208,16 @@ def build_shader(data, decompiler, output, reuse_compiled=False):
     globals_buffer = next(c for c in vertex_params["m_ConstantBuffers"] if c["m_NameIndex"] == globals_index)
     if globals_buffer["m_Size"] > CONTROL_REGISTER * 16:
         raise ValueError("Reserved constants overlap original globals")
-    globals_buffer["m_Size"] = 265 * 16
+    globals_buffer["m_Size"] = 258 * 16
     globals_buffer["m_VectorParams"].append(dict(m_NameIndex=name_index("_RSFMotionControl"),
         m_Index=4096, m_ArraySize=0, m_Type=0, m_Dim=4))
-    for name, offset in [("_RSFMotionCurrentVP", 4112), ("_RSFMotionPreviousVP", 4176)]:
-        globals_buffer["m_MatrixParams"].append(dict(m_NameIndex=name_index(name), m_Index=offset,
-            m_ArraySize=0, m_Type=0, m_RowCount=4))
+    globals_buffer["m_VectorParams"].append(dict(m_NameIndex=name_index("_RSFMotionClipJitter"),
+        m_Index=4112, m_ArraySize=0, m_Type=0, m_Dim=4))
     vertex_params["m_BufferParams"].append(dict(m_NameIndex=name_index("_RSFMotionPrevious"), m_Index=31, m_ArraySize=1))
     vertex_params["m_UAVParams"].append(dict(m_NameIndex=name_index("_RSFMotionCurrent"), m_Index=1, m_OriginalIndex=1))
+    # Unity serializes this name-to-index map in key order. Keep the new indices
+    # and restore the ordering present in every original character shader pass.
+    all_names.sort(key=lambda item: item[0])
 
     for stage, profile in [("progVertex", "vs_5_0"), ("progFragment", "ps_5_0")]:
         variants = motion[stage]["m_PlayerSubPrograms"][3]

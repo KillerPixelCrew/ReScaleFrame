@@ -1,5 +1,7 @@
 # Implementation tracker
 
+The [November 29 Drag'n Wash run](research/drag-n-wash-20261129-run.md) reproduced a non-finite skin-motion write and verified finite camera fallback on a headless D3D12 device. The updated material shader and managed helper await player validation.
+
 The [29 November DLSS-G experiment](research/dlssg-31091-phase-20261129.md) found thin-edge residue with correct guides on RTX 40. All 24 generated 3× images matched the provider's multi-frame kernel control. The offscreen fixture reproduced the result without launching a game.
 Fallout 4 now releases its World borrow across the SR host calls. A Windows callback fixture covers synchronous re-entry and successful publication. The historical inner detour has no recorded stack. [Native investigation](research/rust-fallout4-render-hooks.md#29-november-2026-releasing-the-world-across-sr-callbacks)
 

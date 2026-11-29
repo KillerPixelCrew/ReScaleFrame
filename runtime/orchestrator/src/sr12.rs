@@ -73,6 +73,7 @@ const NORMALIZED_FORMATS: [u32; 3] = [RGBA16_FLOAT, R32_FLOAT, RG16_FLOAT];
 const EXPOSURE_SRV: u32 = 3;
 const NORMALIZED_UAV: u32 = 4;
 const EXPOSURE_UAV: u32 = 7;
+const REJECTION_UAV: u32 = 8;
 const EXPOSURE_UPLOAD_BYTES: u64 = 256;
 
 // 8x8 tiles of four bytes per texel, each in a 256-byte row pitch footprint. A motion check
@@ -82,7 +83,9 @@ const TILE: u32 = 8;
 const TILE_BYTES: u64 = 2048;
 const RAW_MOTION_SECTION: u64 = 4 * TILE_BYTES;
 const DEPTH_SECTION: u64 = 8 * TILE_BYTES;
-const READBACK_BYTES: u64 = 12 * TILE_BYTES;
+const REJECTION_SECTION: u64 = 12 * TILE_BYTES;
+const READBACK_BYTES: u64 = REJECTION_SECTION + TILE_BYTES;
+const R32_UINT: u32 = 42;
 // Every evaluation of a new context is checked for this many frames, then one in
 // DIAGNOSTIC_INTERVAL, so a long session keeps reporting while the camera moves.
 const DIAGNOSTIC_FRAMES: u32 = 12;
@@ -443,6 +446,7 @@ struct Gpu {
     pipeline: IUnknown,
     heaps: [IUnknown; SLOTS],
     normalized: [IUnknown; 3],
+    rejection: Option<IUnknown>,
     output: Option<IUnknown>,
     exposure: Option<IUnknown>,
     exposure_upload: Option<IUnknown>,
@@ -477,6 +481,8 @@ struct State {
     motion_readback: [Option<IUnknown>; SLOTS],
     motion_samples: [Option<MotionSample>; SLOTS],
     diagnostic_frames: u32,
+    rejection_initialized: bool,
+    rejection_reported: bool,
     evaluations: u64,
     sharpen_reported: bool,
     // An FSR1 frame arrived jittered (`fsr1::jittered_input`), said once per context.
@@ -690,6 +696,7 @@ unsafe fn create_gpu(
         pipeline,
         heaps,
         normalized,
+        rejection: setup.log.and_then(|_| texture(TILE, TILE, R32_UINT)),
         output,
         exposure,
         exposure_upload,
@@ -894,6 +901,8 @@ unsafe fn create_parts(setup: *const Setup, planned_dlss: Option<(u32, u32)>) ->
             motion_readback: [const { None }; SLOTS],
             motion_samples: [None; SLOTS],
             diagnostic_frames: 0,
+            rejection_initialized: false,
+            rejection_reported: false,
             evaluations: 0,
             sharpen_reported: false,
             spatial_reported: false,
@@ -1049,8 +1058,15 @@ impl Sr12 {
             if !mapped.is_null() {
                 let bytes = unsafe { std::slice::from_raw_parts(mapped, READBACK_BYTES as usize) };
                 let line = motion_check_line(bytes, &sample);
+                let rejected = !state.rejection_reported
+                    && self.gpu.rejection.is_some()
+                    && bytes[REJECTION_SECTION as usize] != 0;
                 unsafe { native::unmap(buffer.as_raw()) };
                 self.log.say(&line);
+                if rejected {
+                    self.log.say("D3D12 motion rejected before SR/FG: non-finite or FP16-overflowing render-pixel motion; using camera reprojection where available.");
+                    state.rejection_reported = true;
+                }
             }
         }
         state.evaluations += 1;
@@ -1081,6 +1097,21 @@ impl Sr12 {
             ),
         ];
         unsafe {
+            if !state.rejection_reported
+                && let Some(flag) = &self.gpu.rejection
+            {
+                native::transition(list, flag.as_raw(), UNORDERED_ACCESS, COPY_SOURCE);
+                native::copy_tile(
+                    list,
+                    buffer.as_raw(),
+                    REJECTION_SECTION,
+                    flag.as_raw(),
+                    R32_UINT,
+                    0,
+                    0,
+                );
+                native::transition(list, flag.as_raw(), COPY_SOURCE, UNORDERED_ACCESS);
+            }
             for (section, source, format) in sources {
                 native::transition(list, source, SHADER_READ, COPY_SOURCE);
                 for tile in 0..4 {
@@ -1173,7 +1204,7 @@ impl Sr12 {
         };
     }
 
-    unsafe fn normalize(&self, state: &State, list: Handle, pass: &Pass, slot: usize) {
+    unsafe fn normalize(&self, state: &mut State, list: Handle, pass: &Pass, slot: usize) {
         let device = self.device.as_raw();
         let heap = self.gpu.heaps[slot].as_raw();
         let inputs = [pass.color_input, pass.depth, pass.motion];
@@ -1203,13 +1234,43 @@ impl Sr12 {
                 ptr::null_mut()
             };
             native::write_uav(device, heap, EXPOSURE_UAV, exposure_output, R32_FLOAT);
-            let constants = self.constants(pass);
+            let mut constants = self.constants(pass);
+            native::write_uav(
+                device,
+                heap,
+                REJECTION_UAV,
+                raw(self.gpu.rejection.as_ref()),
+                R32_UINT,
+            );
+            if let Some(flag) = self
+                .gpu
+                .rejection
+                .as_ref()
+                .filter(|_| !state.rejection_reported)
+            {
+                if !state.rejection_initialized {
+                    constants[7] = 2;
+                    native::dispatch(
+                        list,
+                        heap,
+                        self.gpu.root.as_raw(),
+                        self.gpu.pipeline.as_raw(),
+                        &constants,
+                        1,
+                        1,
+                    );
+                    native::transition(list, flag.as_raw(), UNORDERED_ACCESS, COPY_SOURCE);
+                    native::transition(list, flag.as_raw(), COPY_SOURCE, UNORDERED_ACCESS);
+                    state.rejection_initialized = true;
+                }
+                constants[7] = 1;
+            }
             native::dispatch(
                 list,
                 heap,
                 self.gpu.root.as_raw(),
                 self.gpu.pipeline.as_raw(),
-                constants.as_ptr(),
+                &constants,
                 self.width.div_ceil(8),
                 self.height.div_ceil(8),
             );
@@ -1217,8 +1278,9 @@ impl Sr12 {
     }
 
     // extent, pixel-motion scale, colour bypass and external exposure, in cbuffer order.
-    fn constants(&self, pass: &Pass) -> [u32; 6] {
-        [
+    fn constants(&self, pass: &Pass) -> [u32; 28] {
+        let mut constants = [0; 28];
+        constants[..7].copy_from_slice(&[
             self.width,
             self.height,
             (-(self.width as f32) * pass.motion_to_uv[0]).to_bits(),
@@ -1229,7 +1291,16 @@ impl Sr12 {
                         | rsf_game_sys::RSF_GAME_RENDER_DEPTH_BOTTOM_UP
                         | rsf_game_sys::RSF_GAME_RENDER_MOTION_BOTTOM_UP)),
             u32::from(self.external_exposure),
-        ]
+            pass.motion_camera_included,
+        ]);
+        constants[8..24].copy_from_slice(&pass.camera.clip_to_previous_clip.map(f32::to_bits));
+        let jitter = pass.camera.jitter_pixels;
+        constants[24..26].copy_from_slice(&jitter.map(f32::to_bits));
+        if pass.camera.motion_jittered != 0 {
+            constants[26] = (pass.camera.previous_jitter_pixels[0] - jitter[0]).to_bits();
+            constants[27] = (pass.camera.previous_jitter_pixels[1] - jitter[1]).to_bits();
+        }
+        constants
     }
 
     // FSR1 EASU from the normalized colour into the private output, in place of a vendor call.
@@ -1264,12 +1335,13 @@ impl Sr12 {
                 native::write_srv(device, heap, index, source, RGBA16_FLOAT);
                 native::write_uav(device, heap, NORMALIZED_UAV + index, target, RGBA16_FLOAT);
             }
+            native::write_uav(device, heap, REJECTION_UAV, ptr::null_mut(), R32_UINT);
             native::dispatch(
                 list,
                 heap,
                 self.gpu.root.as_raw(),
                 pipeline.as_raw(),
-                constants.as_ptr(),
+                &constants,
                 self.output_width.div_ceil(8),
                 self.output_height.div_ceil(8),
             );

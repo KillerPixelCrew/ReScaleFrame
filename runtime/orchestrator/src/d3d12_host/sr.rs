@@ -17,7 +17,7 @@ fn create_root(device: &ID3D12Device) -> Option<ID3D12RootSignature> {
         },
         D3D12_DESCRIPTOR_RANGE {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
-            NumDescriptors: 4,
+            NumDescriptors: 5,
             OffsetInDescriptorsFromTableStart: 4,
             ..Default::default()
         },
@@ -39,7 +39,7 @@ fn create_root(device: &ID3D12Device) -> Option<ID3D12RootSignature> {
                 Constants: D3D12_ROOT_CONSTANTS {
                     ShaderRegister: 0,
                     RegisterSpace: 0,
-                    Num32BitValues: 6,
+                    Num32BitValues: 28,
                 },
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
@@ -180,7 +180,7 @@ pub(crate) unsafe extern "C" fn rsf_core_sr12_create_heap(device: Raw) -> Raw {
     let device: &ID3D12Device = unsafe { borrow(&device) };
     let desc = D3D12_DESCRIPTOR_HEAP_DESC {
         Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-        NumDescriptors: 8,
+        NumDescriptors: 9,
         Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
         NodeMask: 0,
     };

@@ -321,16 +321,21 @@ pub(super) unsafe extern "C" fn write_uav(
         name(resource)
     ));
 }
-pub(super) unsafe extern "C" fn dispatch(
+pub(super) unsafe fn dispatch(
     list: Handle,
     heap: Handle,
     _: Handle,
     _: Handle,
-    constants: *const u32,
+    constants: &[u32],
     x: u32,
     y: u32,
 ) {
-    let c = unsafe { std::slice::from_raw_parts(constants, 6) };
+    let c = constants;
+    if c.get(7) == Some(&2) {
+        assert_eq!((x, y), (1, 1));
+        event("initialize motion rejection flag".to_owned());
+        return;
+    }
     event(format!(
         "dispatch {} {} {x}x{y} extent={}x{} scale={},{} inputs_only={} external={}",
         name(list),
@@ -1419,6 +1424,33 @@ fn motion_checks_continue_at_the_interval_after_the_first_frames() {
         .chain([DIAGNOSTIC_INTERVAL])
         .collect();
     assert_eq!(sampled, expected);
+    unsafe { rsf_core_sr12_destroy(owner) };
+    scene.release();
+}
+
+#[test]
+fn whole_frame_motion_rejection_is_reported_once_after_retirement() {
+    let scene = Scene::new(RENDER, OUTPUT);
+    let (_, owner) = create_with(&scene.setup(RSF_SR_DLSS, 1, OUTPUT));
+    for frame in 1..=4 {
+        let pass = scene.pass(frame, RENDER, OUTPUT);
+        assert_eq!(
+            unsafe { rsf_core_sr12_evaluate(owner, scene.list, &pass, 0) },
+            OK
+        );
+        with(|world| {
+            world.readback.resize(READBACK_BYTES as usize, 0);
+            world.readback[REJECTION_SECTION as usize] = 1;
+        });
+    }
+    assert_eq!(
+        with(|world| world
+            .logs
+            .iter()
+            .filter(|line| line.starts_with("D3D12 motion rejected before SR/FG"))
+            .count()),
+        1
+    );
     unsafe { rsf_core_sr12_destroy(owner) };
     scene.release();
 }

@@ -9,7 +9,7 @@ using UnityEngine.Rendering.Universal;
 namespace ReScaleFrame.Unity
 {
     // Drag'n Wash's opt-in pass retains its original depth vertex/fragment programs.
-    // Per-submesh history stores the resulting world positions, including GPU deformation.
+    // Per-submesh history stores the actual raster clip positions with camera jitter removed.
     // Its private LightMode keeps it out of URP's ordinary renderer list: the graph pass
     // below supplies explicit history leases and the vertex-stage UAV for each draw.
     internal static class CharacterMotion
@@ -20,6 +20,7 @@ namespace ReScaleFrame.Unity
         private static readonly int controlId = Shader.PropertyToID("_RSFMotionControl");
         private static readonly int currentVpId = Shader.PropertyToID("_RSFMotionCurrentVP");
         private static readonly int previousVpId = Shader.PropertyToID("_RSFMotionPreviousVP");
+        private static readonly int clipJitterId = Shader.PropertyToID("_RSFMotionClipJitter");
         private sealed class History : IDisposable
         {
             internal Renderer Renderer;
@@ -42,6 +43,7 @@ namespace ReScaleFrame.Unity
             internal Draw[] Draws;
             internal TextureHandle Color, Depth;
             internal Matrix4x4 CurrentVp, PreviousVp;
+            internal Vector4 ClipJitter;
             internal int Width, Height, Frame, View;
             internal uint Generation;
         }
@@ -70,7 +72,9 @@ namespace ReScaleFrame.Unity
             var config = Native.Configuration(camera.camera);
             int view = camera.camera.GetInstanceID();
             bool consecutive = lastFrame == frame - 1 && lastView == view && generation == config.Generation;
-            Matrix4x4 vp = GL.GetGPUProjectionMatrix(UrpAdapter.RawProjection(camera), true) * camera.GetViewMatrix();
+            var projection = GL.GetGPUProjectionMatrix(UrpAdapter.RawProjection(camera), true);
+            var rasterShift = GL.GetGPUProjectionMatrix(camera.GetProjectionMatrix(), true) * projection.inverse;
+            Matrix4x4 vp = projection * camera.GetViewMatrix();
             Matrix4x4 previousVp = consecutive ? lastVp : vp;
             var draws = new List<Draw>();
             foreach (var renderer in UnityEngine.Object.FindObjectsByType<Renderer>(FindObjectsSortMode.None))
@@ -121,6 +125,7 @@ namespace ReScaleFrame.Unity
             {
                 passData.Draws = draws.ToArray(); passData.Color = motionVectorColor; passData.Depth = motionVectorDepth;
                 passData.CurrentVp = vp; passData.PreviousVp = previousVp;
+                passData.ClipJitter = new Vector4(rasterShift.m03, rasterShift.m13, 0, 0);
                 passData.Width = camera.cameraTargetDescriptor.width; passData.Height = camera.cameraTargetDescriptor.height;
                 passData.Frame = frame; passData.View = view; passData.Generation = config.Generation;
                 builder.UseTexture(motionVectorColor, AccessFlags.ReadWrite);
@@ -155,7 +160,9 @@ namespace ReScaleFrame.Unity
                 sample = SampleRegion(data, color, cmd);
             cmd.SetRenderTarget(color.nameID, depth.nameID);
             cmd.SetViewport(new Rect(0, 0, data.Width, data.Height));
+            // Older staged shader assets still read the two matrices during a binary-only update.
             cmd.SetGlobalMatrix(currentVpId, data.CurrentVp); cmd.SetGlobalMatrix(previousVpId, data.PreviousVp);
+            cmd.SetGlobalVector(clipJitterId, data.ClipJitter);
             foreach (var draw in data.Draws)
             {
                 if (draw.Renderer == null || draw.Material == null) continue;
@@ -177,34 +184,54 @@ namespace ReScaleFrame.Unity
         {
             internal int X, Y, Width, Height, Frame, View, RendererId;
             internal uint Generation;
-            private Vector2[] before, after;
+            internal string Material;
+            private ushort[] before, after;
             internal void Read(CommandBuffer cmd, RenderTexture texture, bool first)
             {
-                cmd.RequestAsyncReadback(texture, 0, X, Width, Y, Height, 0, 1,
-                    UnityEngine.Experimental.Rendering.GraphicsFormat.R32G32_SFloat, request => {
+                cmd.RequestAsyncReadback(texture, 0, X, Width, Y, Height, 0, 1, request => {
                     using (var producer = Bootstrap.EnterProducer()) {
                         if (!producer.Valid) return;
                         if (request.hasError) { Native.Log("Character motion readback failed frame=" + Frame); return; }
-                        var values = request.GetData<Vector2>().ToArray();
+                        var values = request.GetData<ushort>().ToArray();
+                        if (values.Length != Width * Height * 2) {
+                            Native.Log("Character RG16F motion readback size mismatch frame=" + Frame);
+                            return;
+                        }
                         if (first) before = values; else after = values;
                         if (before == null || after == null) return;
-                        int changed = 0; float max = 0;
-                        for (int i = 0; i < before.Length; ++i) {
-                            var delta = after[i] - before[i];
-                            if (delta.x == 0 && delta.y == 0) continue;
-                            changed++; max = Mathf.Max(max, delta.magnitude);
+                        int changed = 0, badBefore = 0, badAfter = 0, introduced = 0; float max = 0;
+                        string firstBad = "";
+                        for (int i = 0; i < before.Length; i += 2) {
+                            bool bad0 = Invalid(before[i]) || Invalid(before[i + 1]);
+                            bool bad1 = Invalid(after[i]) || Invalid(after[i + 1]);
+                            if (bad0) ++badBefore;
+                            if (bad1) ++badAfter;
+                            if (bad1 && !bad0) ++introduced;
+                            if (bad0 || bad1) {
+                                if (firstBad.Length == 0)
+                                    firstBad = $" firstBad=({X + i/2 % Width},{Y + i/2 / Width}) {before[i]:X4},{before[i+1]:X4}->{after[i]:X4},{after[i+1]:X4}";
+                                continue;
+                            }
+                            float x = Mathf.HalfToFloat(after[i]) - Mathf.HalfToFloat(before[i]);
+                            float y = Mathf.HalfToFloat(after[i + 1]) - Mathf.HalfToFloat(before[i + 1]);
+                            if (x == 0 && y == 0) continue;
+                            changed++; max = Mathf.Max(max, Mathf.Sqrt(x*x + y*y));
                         }
                         Native.Log("Character motion attachment frame=" + Frame + " view=" + View +
                             " generation=" + Generation + " renderer=" + RendererId + " valid=1 region=" +
-                            X + "," + Y + "," + Width + "," + Height + " changedPixels=" + changed + " maxDeltaUV=" + max);
+                            X + "," + Y + "," + Width + "," + Height + " sampledMaterial=" + Material +
+                            " finiteChanged=" + changed + " maxFiniteDeltaUV=" + max + " invalidBefore=" + badBefore +
+                            " invalidAfter=" + badAfter + " introduced=" + introduced + firstBad);
                     }
                 });
             }
+            private static bool Invalid(ushort bits) => (bits & 0x7c00) == 0x7c00;
         }
         private static MotionReadback SampleRegion(PassData data, RTHandle target, CommandBuffer cmd)
         {
             int width = Math.Min(64, data.Width), height = Math.Min(64, data.Height);
-            if (target.rt == null || width <= 0 || height <= 0) return null;
+            if (target.rt == null || target.rt.graphicsFormat != UnityEngine.Experimental.Rendering.GraphicsFormat.R16G16_SFloat ||
+                width <= 0 || height <= 0) return null;
             foreach (var draw in data.Draws) {
                 if (draw.Renderer == null || (BitConverter.SingleToInt32Bits(draw.Control.w) & 3) != 1) continue;
                 var world = draw.Renderer.bounds.center;
@@ -212,7 +239,7 @@ namespace ReScaleFrame.Unity
                 if (center.w <= 0 || Mathf.Abs(center.x) > center.w || Mathf.Abs(center.y) > center.w) continue;
                 var sample = new MotionReadback {
                     Frame = data.Frame + 1, View = data.View, Generation = data.Generation,
-                    RendererId = draw.Renderer.GetInstanceID(), Width = width, Height = height,
+                    RendererId = draw.Renderer.GetInstanceID(), Material = draw.Material.name, Width = width, Height = height,
                     X = Mathf.Clamp((int)((0.5f + 0.5f * center.x / center.w) * data.Width) - width / 2, 0, data.Width - width),
                     Y = Mathf.Clamp((int)((0.5f - 0.5f * center.y / center.w) * data.Height) - height / 2, 0, data.Height - height)
                 };

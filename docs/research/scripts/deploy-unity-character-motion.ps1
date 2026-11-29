@@ -25,10 +25,11 @@ if ((Get-FileHash -LiteralPath $taskSource).Hash -ne $taskReport.patched_sha256)
 $taskCurrentAsset = (Get-FileHash -LiteralPath $taskAsset).Hash
 $taskExistingPatch = @()
 if ($taskManifest.PSObject.Properties.Name -contains 'game_patches') {
-    $taskExistingPatch = @($taskManifest.game_patches | Where-Object { $_.path -eq $taskAssetRelative -and $_.original_sha256 -eq $taskReport.source_sha256 -and $_.patched_sha256 -eq $taskReport.patched_sha256 })
+    $taskExistingPatch = @($taskManifest.game_patches | Where-Object { $_.path -eq $taskAssetRelative -and $_.original_sha256 -eq $taskReport.source_sha256 -and $_.patched_sha256 -eq $taskCurrentAsset })
 }
 $taskAlreadyPatched = $taskCurrentAsset -eq $taskReport.patched_sha256 -and $taskExistingPatch.Count -eq 1
-if ($taskCurrentAsset -ne $taskReport.source_sha256 -and !$taskAlreadyPatched) { throw 'Game asset differs from the expected original or recorded patch.' }
+if ($taskCurrentAsset -ne $taskReport.source_sha256 -and $taskExistingPatch.Count -ne 1) { throw 'Game asset differs from the expected original or recorded patch.' }
+if ($taskExistingPatch.Count -eq 1 -and (Get-FileHash -LiteralPath $taskExistingPatch[0].backup).Hash -ne $taskReport.source_sha256) { throw 'Recorded original shader backup differs.' }
 $taskOwned = @($taskManifest.files | Where-Object { $_.path.Replace('\','/') -eq 'ReScaleFrame/ReScaleFrame.Unity.Managed.dll' })
 if ($taskOwned.Count -ne 1 -or (Get-FileHash -LiteralPath $taskDestination).Hash -ne $taskOwned[0].sha256) { throw 'Managed helper differs from its deployment manifest.' }
 if (Get-Process DragNWash -ErrorAction SilentlyContinue) { throw 'DragNWash is running. No game files were replaced.' }
@@ -43,7 +44,7 @@ try {
     if ((Get-FileHash -LiteralPath $taskAsset).Hash -ne $taskReport.patched_sha256 -or
         (Get-FileHash -LiteralPath $taskDestination).Hash -ne (Get-FileHash -LiteralPath $taskHelper).Hash) { throw 'Post-copy hash verification failed.' }
     $taskOwned[0].sha256 = (Get-FileHash -LiteralPath $taskDestination).Hash
-    $taskOriginalBackup = if ($taskAlreadyPatched) { $taskExistingPatch[0].backup } else { Join-Path $taskBackup 'globalgamemanagers.assets' }
+    $taskOriginalBackup = if ($taskExistingPatch.Count -eq 1) { $taskExistingPatch[0].backup } else { Join-Path $taskBackup 'globalgamemanagers.assets' }
     $taskRecord = [PSCustomObject]@{ path=$taskAssetRelative; original_sha256=$taskReport.source_sha256;
         patched_sha256=$taskReport.patched_sha256; backup=$taskOriginalBackup; shader='WalkNWashLit'; pass='ReScaleFrameMotion' }
     $taskManifest | Add-Member -NotePropertyName game_patches -NotePropertyValue @($taskRecord) -Force
