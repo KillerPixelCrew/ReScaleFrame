@@ -32,7 +32,7 @@ use crate::sys::{
     RSF_D3D11_FORMAT_RG32_FLOAT, RSF_D3D11_FORMAT_RGBA16_FLOAT, RSF_D3D11_USAGE_DEFAULT,
     rsf_d3d11_texture_desc as TextureDesc,
 };
-use crate::sys::{RSF_DLSS_ABI_VERSION, RSF_SR_DLSS, RSF_SR_NONE, RSF_SR_SPATIAL, RSF_SR_XESS};
+use crate::sys::{RSF_DLSS_ABI_VERSION, RSF_SR_DLSS, RSF_SR_SPATIAL, RSF_SR_XESS};
 use crate::sys::{
     RSF_DLSS_PIPELINE_ABI_VERSION as ABI, rsf_dlss_pipeline_frame as Frame,
     rsf_motion_decode_params as DecodeParams,
@@ -45,7 +45,7 @@ use crate::sys::{
 use std::ffi::{CStr, CString, c_char};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 use windows::core::{IUnknown, Interface};
 
@@ -186,6 +186,7 @@ struct Request {
     backend: u32,
     output: [u32; 2],
     quality: u32,
+    preset: u32,
 }
 
 /// A preparation's result: the adapter it built, or the refusal, and the render range selected.
@@ -194,6 +195,9 @@ struct Staged {
     result: i32,
     adapter: *mut Adapter,
     range: Range,
+    decode: Raw,
+    target: Option<IUnknown>,
+    standby: Option<Arc<leaf::Standby>>,
 }
 
 // SAFETY: the adapter is used by one thread at a time: the worker that builds it, then whoever
@@ -202,6 +206,9 @@ unsafe impl Send for Staged {}
 
 impl Drop for Staged {
     fn drop(&mut self) {
+        if !self.decode.is_null() {
+            unsafe { leaf::decode_destroy(self.decode) };
+        }
         unsafe { rsf_sr_legacy_destroy(self.adapter) };
     }
 }
@@ -256,6 +263,7 @@ fn prepare(recipe: Recipe, request: Request) -> Staged {
         backend,
         output,
         quality,
+        ..
     } = request;
     let note = |line: String| crate::sr_prepare::defer(line.as_bytes());
     let started = Instant::now();
@@ -264,6 +272,9 @@ fn prepare(recipe: Recipe, request: Request) -> Staged {
         result,
         adapter,
         range: Range::alternate(output),
+        decode: null_mut(),
+        target: None,
+        standby: None,
     };
     let range = &mut staged.range;
     if result == OK {
@@ -291,6 +302,54 @@ fn prepare(recipe: Recipe, request: Request) -> Staged {
         started.elapsed().as_secs_f64() * 1000.0
     ));
     staged.result = result;
+    staged
+}
+
+// Shader compilation and texture creation use the free-threaded device only. Clearing and
+// publishing the output, and replacing the previous viewport, belong to the graphics owner.
+fn stage_dlss(recipe: Recipe, request: Request, plan: Result<Range, i32>, resize: bool) -> Staged {
+    let mut staged = Staged {
+        result: OK,
+        adapter: null_mut(),
+        range: Range::default(),
+        decode: null_mut(),
+        target: None,
+        standby: None,
+    };
+    let range = match plan {
+        Ok(range) => range,
+        Err(result) => {
+            staged.result = result;
+            return staged;
+        }
+    };
+    staged.range = range;
+    let device = recipe.device.as_raw();
+    let created = unsafe {
+        leaf::decode_create(
+            device,
+            range.width,
+            range.height,
+            RSF_D3D11_FORMAT_RG32_FLOAT,
+            Some(forward_decode),
+            &mut staged.decode,
+        )
+    };
+    if created != OK || staged.decode.is_null() {
+        staged.result = RESOURCE_FAILED;
+    } else if resize {
+        let [width, height] = request.output;
+        let desc = texture_desc(
+            width,
+            height,
+            RSF_D3D11_FORMAT_RGBA16_FLOAT,
+            RSF_D3D11_BIND_RENDER_TARGET | RSF_D3D11_BIND_SHADER_RESOURCE | BIND_UNORDERED_ACCESS,
+        );
+        staged.target = unsafe { com_ref::owned(leaf::create_texture(device, &desc)) };
+        if staged.target.is_none() {
+            staged.result = RESOURCE_FAILED;
+        }
+    }
     staged
 }
 
@@ -363,7 +422,7 @@ impl Shared {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct DlssSettings {
     // None until Prepare copies the Streamline directory; the process owner is built in a const.
     directory: Option<CString>,
@@ -375,6 +434,29 @@ struct DlssSettings {
 }
 
 impl DlssSettings {
+    fn with_setup<R>(&self, use_setup: impl FnOnce(&rsf_dlss_setup) -> R) -> R {
+        let mut plugins = self.directory().to_vec();
+        while matches!(plugins.last(), Some(b'\\' | b'/')) {
+            plugins.pop();
+        }
+        let interposer = [plugins.as_slice(), b"\\sl.interposer.dll"].concat();
+        let plugins = CString::new(plugins).unwrap_or_default();
+        let interposer = CString::new(interposer).unwrap_or_default();
+        use_setup(&rsf_dlss_setup {
+            struct_size: size_of::<rsf_dlss_setup>() as u32,
+            abi_version: RSF_DLSS_ABI_VERSION,
+            interposer_path_utf8: interposer.as_ptr(),
+            plugin_directory_utf8: plugins.as_ptr(),
+            log_directory_utf8: self.log_directory.as_ref().map_or(null(), |s| s.as_ptr()),
+            engine: self.engine,
+            engine_version_utf8: self.engine_version.as_ref().map_or(null(), |s| s.as_ptr()),
+            project_id_utf8: self.project_id.as_ref().map_or(null(), |s| s.as_ptr()),
+            require_signature: self.require_signature,
+            log: Some(forward_dlss),
+            ..Default::default()
+        })
+    }
+
     const fn empty() -> Self {
         Self {
             directory: None,
@@ -397,8 +479,8 @@ struct Owned {
     output: Option<IUnknown>,
     streamline_loaded: bool,
     dlss_settings: DlssSettings,
+    standby: Option<Arc<leaf::Standby>>,
     // A cold viewport has no DLSS resources to release.
-    dlss_evaluation_attempted: bool,
     // The decode pass is built for one render size. A size that failed to build is not retried
     // per frame: an HLSL compile and two allocations fail for reasons the next frame cannot fix.
     decode: Raw,
@@ -429,6 +511,7 @@ struct Owned {
     // the active backend serves, while a resize or quality change of a prepared backend is built.
     wanted_output: [u32; 2],
     wanted_quality: u32,
+    wanted_preset: u32,
     // Whether the frames offer an exposure texture, so that an alternate context is created with
     // the policy the first evaluate will ask for.
     exposure_manual: bool,
@@ -460,7 +543,7 @@ impl Owned {
             output: None,
             streamline_loaded: false,
             dlss_settings: DlssSettings::empty(),
-            dlss_evaluation_attempted: false,
+            standby: None,
             decode: null_mut(),
             decode_extent: [0; 2],
             decode_failed: [0; 2],
@@ -485,6 +568,7 @@ impl Owned {
             refused: None,
             wanted_output: [0; 2],
             wanted_quality: QUALITY_NATIVE,
+            wanted_preset: 0,
             exposure_manual: false,
             last_evaluated: [0; 3],
             directories: Vec::new(),
@@ -634,6 +718,15 @@ pub(super) unsafe fn resolved_colour(
     }
 }
 
+// The pass already owns a raster at this extent. Polling an unrelated quality or preset
+// preparation here could change its plan between rasterization and reconstruction.
+pub(crate) fn output_at_extent(extent: [u32; 2]) -> Option<IUnknown> {
+    let owned = PROCESS.owned()?;
+    (PROCESS.shared().output == extent)
+        .then(|| owned.output.clone())
+        .flatten()
+}
+
 // Applies saved settings to the process pipeline; used by the overlay in every build.
 pub(crate) fn rsf_core_dlss_pipeline_apply_sharpening(settings: &crate::sys::rsf_render_settings) {
     let options = crate::settings_store::sharpening_of(settings, &sharpening_policy::defaults());
@@ -689,6 +782,9 @@ impl Pipeline {
     // One line through the caller's sink, cut where rsf_logf cuts it.
     fn say(&self, text: impl AsRef<[u8]>) {
         let text = text.as_ref();
+        if crate::sr_prepare::defer(text) {
+            return;
+        }
         let sink = *lock(&self.sink);
         let Some(log) = sink.log else {
             return;
@@ -806,37 +902,10 @@ impl Pipeline {
             return INVALID;
         }
         let sink = *lock(&self.sink);
-        let mut plugins = settings.directory().to_vec();
-        while matches!(plugins.last(), Some(b'\\' | b'/')) {
-            plugins.pop();
-        }
-        let interposer = [plugins.as_slice(), b"\\sl.interposer.dll"].concat();
-        self.say([b"loading streamline from ".as_slice(), &plugins].concat());
-        let plugins = CString::new(plugins).unwrap_or_default();
-        let interposer = CString::new(interposer).unwrap_or_default();
+        self.say([b"loading streamline from ".as_slice(), settings.directory()].concat());
         let host = leaf::present_host();
         let loaded = if host.is_null() {
-            unsafe {
-                leaf::load(&rsf_dlss_setup {
-                    struct_size: size_of::<rsf_dlss_setup>() as u32,
-                    abi_version: RSF_DLSS_ABI_VERSION,
-                    interposer_path_utf8: interposer.as_ptr(),
-                    plugin_directory_utf8: plugins.as_ptr(),
-                    log_directory_utf8: settings
-                        .log_directory
-                        .as_ref()
-                        .map_or(null(), |s| s.as_ptr()),
-                    engine: settings.engine,
-                    engine_version_utf8: settings
-                        .engine_version
-                        .as_ref()
-                        .map_or(null(), |s| s.as_ptr()),
-                    project_id_utf8: settings.project_id.as_ref().map_or(null(), |s| s.as_ptr()),
-                    require_signature: settings.require_signature,
-                    log: Some(forward_dlss),
-                    ..Default::default()
-                })
-            }
+            unsafe { settings.with_setup(|setup| leaf::load(setup)) }
         } else {
             unsafe { leaf::share_host(host, sink.log, sink.user as Raw) }
         };
@@ -959,9 +1028,9 @@ impl Pipeline {
         unsafe { rsf_sr_legacy_destroy(owned.alternate) };
         owned.alternate = null_mut();
         let shutdown = unsafe { self.close_dlss(owned) };
+        owned.standby = None;
         owned.dlss_settings = DlssSettings::default();
         owned.device = None;
-        owned.dlss_evaluation_attempted = false;
         // Dropped after the last line above, because the DLSS backend keeps forward_dlss as its
         // sink for the life of the process and a later vendor line must not reach a `log_user`
         // the caller stopped owning when it stopped the pipeline.
@@ -1113,6 +1182,7 @@ impl Pipeline {
         ));
         owned.wanted_output = [width, height];
         owned.wanted_quality = setup.quality;
+        owned.wanted_preset = self.shared().preset;
         if active != backend {
             self.pursue(owned, backend);
         }
@@ -1271,17 +1341,13 @@ impl Pipeline {
             return self.finish(o, INVALID);
         }
 
-        // A decode pass is built for one size, and so is the feature behind it. A render scale
-        // change therefore costs both.
+        // Decode resources match the raster. DLSS accepts render sizes inside its planned range.
         if !o.decode.is_null() && o.decode_extent != render {
             self.say(format!(
                 "render size moved from {}x{} to {rw}x{rh}, rebuilding",
                 o.decode_extent[0], o.decode_extent[1]
             ));
             unsafe { o.release_decode() };
-            if o.dlss_evaluation_attempted && unsafe { leaf::release_resources() } == 0 {
-                o.dlss_evaluation_attempted = false;
-            }
         }
         // The first frame a freshly built feature sees has no usable history; reusing it smears.
         // The caller cannot know this: it does not see the rebuild.
@@ -1511,7 +1577,6 @@ impl Pipeline {
             .unwrap_or_else(sharpening_policy::defaults);
         let mut submitted = dlss;
         let evaluated = if backend == RSF_SR_DLSS {
-            o.dlss_evaluation_attempted = true;
             unsafe { leaf::fg_evaluate(context, &dlss) }
         } else if backend == RSF_SR_SPATIAL {
             unsafe {
@@ -2059,17 +2124,13 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
                 "layer size moved from {}x{} to {width}x{height}, rebuilding the layer feature",
                 o.layer_extent[0], o.layer_extent[1]
             ));
-            unsafe { leaf::release_viewport(LAYER_VIEWPORT) };
         }
-        self.release_layer(o);
-
         self.say(format!(
             "creating the {width}x{height} layer output and its zero motion"
         ));
         let Some(output) = (unsafe { self.create_cleared_target(o.device(), width, height) })
         else {
             self.say("the layer output could not be created");
-            self.release_layer(o);
             return RESOURCE_FAILED;
         };
         // Zero motion for the whole layer. Its materials carry no velocity of their own, and the
@@ -2085,14 +2146,14 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
         else {
             drop(output);
             self.say("the layer's zero motion could not be created");
-            self.release_layer(o);
             return RESOURCE_FAILED;
         };
         let raw = output.as_raw();
-        o.layer_output = Some(output);
+        let old_output = o.layer_output.replace(output);
         o.layer_motion = Some(motion);
         o.layer_extent = [width, height];
         self.layer_output.store(raw, Ordering::Release);
+        drop(old_output);
         self.shared().layer_extent = [width, height];
         o.layer_rebuilt = true;
         o.layer_failures = 0;
@@ -2234,19 +2295,20 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
         if leaf::preset_valid(preset) == 0 {
             return INVALID;
         }
-        let changed = {
-            let mut shared = self.shared();
-            let changed = shared.preset != preset;
-            if changed {
-                shared.preset = preset;
-                shared.restart_history();
-            }
-            changed
+        let Some(mut owner) = self.owned() else {
+            return NOT_RUNNING;
         };
-        if changed {
-            self.say(format!(
-                "DLSS model preset requested: {preset} (driver overrides may apply)"
-            ));
+        owner.wanted_preset = preset;
+        let (running, backend) = {
+            let shared = self.shared();
+            (shared.running, shared.requested_backend)
+        };
+        if running && backend == RSF_SR_DLSS {
+            return self.pursue(&mut owner, backend);
+        }
+        let mut shared = self.shared();
+        if !running || shared.backend != RSF_SR_DLSS {
+            shared.preset = preset;
         }
         OK
     }
@@ -2264,25 +2326,17 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
         if !self.shared().running {
             return NOT_RUNNING;
         }
-        self.settle(o);
         let (backend, output) = {
             let shared = self.shared();
             (shared.backend, shared.output)
         };
         // A prepared backend's quality is fixed when its vendor context is created: the new one
         // is prepared like a switch, and the active one serves until it commits.
-        if prepared(backend) {
+        if backend != RSF_SR_SPATIAL || o.preparing.is_some() {
             o.wanted_quality = quality;
             return unsafe { self.pursue_written(o, None, width_out, height_out) };
         }
-        let range = if backend == RSF_SR_SPATIAL {
-            Range::spatial(output, quality)
-        } else {
-            match unsafe { self.plan_dlss(output, quality) } {
-                Ok(plan) => plan,
-                Err(result) => return result,
-            }
-        };
+        let range = Range::spatial(output, quality);
         o.wanted_quality = quality;
         {
             let mut shared = self.shared();
@@ -2314,8 +2368,6 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
         if o.device.is_none() || o.output.is_none() {
             return NOT_RUNNING;
         }
-        self.settle(o);
-
         o.wanted_output = [width, height];
         let (output, current, backend, quality) = {
             let shared = self.shared();
@@ -2325,7 +2377,7 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
         new size: the backend is prepared again for it, and the output texture changes when that
         commits. Until then the status keeps the old output, so a caller that plans from it keeps
         SR out of its frames instead of stalling on a context and pipeline rebuild here. */
-        if prepared(backend) {
+        if backend != RSF_SR_SPATIAL || o.preparing.is_some() {
             return unsafe { self.pursue_written(o, None, width_out, height_out) };
         }
         if output == [width, height] {
@@ -2333,14 +2385,7 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
             unsafe { write_render_size(&current, width_out, height_out) };
             return OK;
         }
-        let range = if backend == RSF_SR_DLSS {
-            match unsafe { self.plan_dlss([width, height], quality) } {
-                Ok(plan) => plan,
-                Err(result) => return result,
-            }
-        } else {
-            Range::spatial([width, height], quality)
-        };
+        let range = Range::spatial([width, height], quality);
         let mut desc = TextureDesc::default();
         unsafe { leaf::texture_desc(o.output(), &mut desc) };
         desc.width = width;
@@ -2350,12 +2395,6 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
         else {
             return RESOURCE_FAILED;
         };
-        if backend == RSF_SR_DLSS && o.dlss_evaluation_attempted {
-            if unsafe { leaf::release_resources() } != 0 {
-                return STREAMLINE_FAILED;
-            }
-            o.dlss_evaluation_attempted = false;
-        }
         unsafe { leaf::clear_black(o.device(), replacement.as_raw()) };
         let previous_output = self.set_output(o, Some(replacement));
         unsafe { o.release_decode() };
@@ -2396,6 +2435,7 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
             backend,
             output: [width, height],
             quality,
+            ..
         } = request;
         if let Some((previous, _)) = o.preparing.take() {
             self.say(format!(
@@ -2407,11 +2447,11 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
         let active = self.shared().backend;
         self.say(if threaded {
             format!(
-                "preparing backend {backend} for {width}x{height} at quality {quality} on a worker thread; backend {active} serves until the vendor has built its pipelines"
+                "preparing backend {backend} for {width}x{height} at quality {quality} on a worker thread; backend {active} serves until preparation finishes"
             )
         } else {
             format!(
-                "preparing backend {backend} for {width}x{height} at quality {quality} on the render thread, because the device is single-threaded; the game pauses until the vendor has built its pipelines"
+                "preparing backend {backend} for {width}x{height} at quality {quality} on the render thread, because the device is single-threaded; the game pauses until preparation finishes"
             )
         });
         let spawn: Spawn = if threaded {
@@ -2420,9 +2460,46 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
             crate::sr_prepare::inline
         };
         let recipe = o.recipe(self);
+        let resize = self.shared().output != request.output;
+        let standby =
+            (backend == RSF_SR_DLSS && !o.streamline_loaded && leaf::present_host().is_null())
+                .then(|| {
+                    (
+                        o.standby.get_or_insert_with(Default::default).clone(),
+                        o.dlss_settings.clone(),
+                    )
+                });
+        let plan = (backend == RSF_SR_DLSS && standby.is_none())
+            .then(|| unsafe { self.prepare_dlss(o, request.output, quality) });
         o.preparing = Some((
             request,
-            Preparation::start(spawn, move || prepare(recipe, request)),
+            Preparation::start(spawn, move || {
+                if let Some((standby, settings)) = standby {
+                    let mut sizes = plan_request(width, height, quality);
+                    let result = if settings.directory().is_empty() {
+                        INVALID
+                    } else {
+                        settings.with_setup(|setup| unsafe {
+                            standby.plan(setup, recipe.device.as_raw(), &mut sizes)
+                        })
+                    };
+                    let range =
+                        if result == OK && sizes.render_width != 0 && sizes.render_height != 0 {
+                            Ok(Range::of(sizes))
+                        } else if result == DLSS_NOT_SUPPORTED {
+                            Err(NOT_SUPPORTED)
+                        } else {
+                            Err(STREAMLINE_FAILED)
+                        };
+                    let mut staged = stage_dlss(recipe, request, range, resize);
+                    staged.standby = Some(standby);
+                    staged
+                } else if let Some(plan) = plan {
+                    stage_dlss(recipe, request, plan, resize)
+                } else {
+                    prepare(recipe, request)
+                }
+            }),
         ));
         self.shared().last_switch_result = PENDING;
     }
@@ -2443,6 +2520,11 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
             backend,
             output: o.wanted_output,
             quality: o.wanted_quality,
+            preset: if backend == RSF_SR_DLSS {
+                o.wanted_preset
+            } else {
+                0
+            },
         };
         let serving = |pipeline: &Self| {
             let shared = pipeline.shared();
@@ -2451,6 +2533,11 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
                     backend: shared.backend,
                     output: shared.output,
                     quality: shared.quality,
+                    preset: if shared.backend == RSF_SR_DLSS {
+                        shared.preset
+                    } else {
+                        0
+                    },
                 }
         };
         if serving(self) {
@@ -2472,6 +2559,12 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
         {
             o.refused = None;
             self.stage(o, request);
+            if !unsafe { leaf::free_threaded(o.device()) } {
+                self.settle(o);
+            }
+        } else {
+            // Polling the same request is a commit boundary. A different request supersedes
+            // even a finished result before it changes the active viewport or output.
             self.settle(o);
         }
         if serving(self) {
@@ -2494,7 +2587,7 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
     ) -> i32 {
         let backend = backend
             .or_else(|| o.preparing.as_ref().map(|(request, _)| request.backend))
-            .unwrap_or_else(|| self.shared().backend);
+            .unwrap_or_else(|| self.shared().requested_backend);
         let result = self.pursue(o, backend);
         if result != NOT_SUPPORTED {
             let range = self.shared().range;
@@ -2511,6 +2604,25 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
             return;
         };
         let request = *request;
+        // Older superseded workers may still be querying this private registration. Defer
+        // adoption until its owner is free. Once published, no worker can access its SDK.
+        let mut install_failed = false;
+        if let Some(Some(standby)) = preparation.inspect(|staged| {
+            if staged.result == OK {
+                staged.standby.clone()
+            } else {
+                None
+            }
+        }) {
+            match standby.install() {
+                None => return,
+                Some(true) => {
+                    o.streamline_loaded = true;
+                    o.standby = None;
+                }
+                Some(false) => install_failed = true,
+            }
+        }
         // Taken first: a finished worker queued every line before it stored its result.
         let finished = preparation.take();
         for line in preparation.lines() {
@@ -2522,9 +2634,23 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
         o.preparing = None;
         let backend = request.backend;
         let [width, height] = request.output;
-        let mut result = staged.result;
+        let mut result = if install_failed {
+            STREAMLINE_FAILED
+        } else {
+            staged.result
+        };
         // A preparation for another output brings the output texture with it.
-        if result == OK && self.shared().output != request.output {
+        if result == OK && backend == RSF_SR_DLSS {
+            // The plugin recreates its NGX feature on output, mode or preset changes,
+            // deferring release of the old handle. Explicit free here would drain Present.
+            if let Some(target) = staged.target.take() {
+                unsafe { leaf::clear_black(o.device(), target.as_raw()) };
+                drop(self.set_output(o, Some(target)));
+            }
+            unsafe { o.release_decode() };
+            o.decode = std::mem::replace(&mut staged.decode, null_mut());
+            o.decode_extent = [staged.range.width, staged.range.height];
+        } else if result == OK && self.shared().output != request.output {
             match unsafe { self.create_cleared_target(o.device(), width, height) } {
                 Some(target) => {
                     drop(self.set_output(o, Some(target)));
@@ -2553,6 +2679,9 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
         {
             let mut shared = self.shared();
             shared.backend = backend;
+            if backend == RSF_SR_DLSS {
+                shared.preset = request.preset;
+            }
             shared.output = request.output;
             shared.quality = request.quality;
             shared.supported = o.streamline_loaded;
@@ -2566,7 +2695,7 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
         ));
     }
 
-    /* Run at the render-thread command boundary. DLSS and FSR1 switch in the call. The others
+    /* Run at the graphics command boundary. FSR1 switches in the call. Vendor backends
     return PENDING and are prepared away from the render thread while the active backend keeps
     serving; the switch commits after a later frame, which the status shows, and a refusal keeps
     the active backend. The render size written is the active backend's. Asking again for the
@@ -2585,7 +2714,6 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
         if o.device.is_none() || o.output.is_none() {
             return NOT_RUNNING;
         }
-        self.settle(o);
         // Auto is the provider this adapter prefers among those the packages serve.
         let backend = if backend == rsf_game_sys::RSF_SR_AUTO {
             let vendor = o.device.as_ref().and_then(|device| unsafe {
@@ -2603,10 +2731,10 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
             shared.requested_backend = backend;
             shared.output
         };
-        if prepared(backend) {
+        if backend != RSF_SR_SPATIAL {
             return unsafe { self.pursue_written(o, Some(backend), width_out, height_out) };
         }
-        // DLSS and FSR1 take the quality last asked for: a quality change pending on a prepared
+        // FSR1 takes the quality last requested. A quality change pending on a prepared
         // backend ends with it. A pending resize is the caller's next resize call.
         let quality = o.wanted_quality;
         if let Some((previous, _)) = o.preparing.take() {
@@ -2616,29 +2744,8 @@ as RenderDoc is the usual reason: it wraps the device and NGX refuses it"
             ));
         }
         o.refused = None;
-        let mut range = Range::alternate(output);
-        let result = if backend == RSF_SR_DLSS {
-            let was_loaded = o.streamline_loaded;
-            let mut result = match unsafe { self.prepare_dlss(o, output, quality) } {
-                Ok(plan) => {
-                    range = plan;
-                    OK
-                }
-                Err(result) => result,
-            };
-            if result == OK && !o.alternate.is_null() {
-                result = unsafe {
-                    rsf_sr_legacy_select(o.alternate, RSF_SR_NONE, quality, null_mut(), null_mut())
-                };
-            }
-            if result != OK && !was_loaded {
-                unsafe { self.close_dlss(o) };
-            }
-            result
-        } else {
-            range = Range::spatial(output, quality);
-            self.prepare_spatial(o)
-        };
+        let range = Range::spatial(output, quality);
+        let result = self.prepare_spatial(o);
         let active = {
             let mut shared = self.shared();
             shared.last_switch_result = result;

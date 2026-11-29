@@ -12,6 +12,24 @@ mod layout_fixture;
 
 use crate::streamline_sr::{Constants as Camera, Dimensions, MAX_TAGS, OptionPayload, TagBatch};
 use std::ffi::c_void;
+
+#[derive(Default)]
+pub(crate) struct ApplicationStrings([Option<std::ffi::CString>; 2]);
+
+impl ApplicationStrings {
+    pub(crate) unsafe fn copy(setup: &crate::sys::rsf_dlss_setup) -> Self {
+        Self(
+            [setup.engine_version_utf8, setup.project_id_utf8]
+                .map(|s| (!s.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(s) }.to_owned())),
+        )
+    }
+
+    pub(crate) fn pointers(&self) -> [*const std::ffi::c_char; 2] {
+        self.0
+            .each_ref()
+            .map(|s| s.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()))
+    }
+}
 use std::ptr::null_mut;
 use windows::core::PCWSTR;
 
@@ -127,6 +145,16 @@ pub(crate) unsafe fn load_interposer(
             "interposer at {} could not be verified as signed",
             path_text()
         ));
+        return null_mut();
+    }
+    // D3D11 SR can now prepare a standalone registration on a worker. Serialize the
+    // check and load across all D3D owners. A published or privately held module keeps
+    // another owner from initializing it again after this short-lived guard is released.
+    static LOADING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Ok(_loading) = LOADING.try_lock() else {
+        return null_mut();
+    };
+    if interposer_loaded() {
         return null_mut();
     }
     let (module, error) = unsafe { crate::sdk_module::load_absolute_library(path) };

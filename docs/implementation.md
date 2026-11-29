@@ -4,6 +4,10 @@ The [29 November DLSS-G experiment](research/dlssg-31091-phase-20261129.md) foun
 Fallout 4 now releases its World borrow across the SR host calls. A Windows callback fixture covers synchronous re-entry and successful publication. The historical inner detour has no recorded stack. [Native investigation](research/rust-fallout4-render-hooks.md#29-november-2026-releasing-the-world-across-sr-callbacks)
 
 Skyrim SE and Fallout 4 preserve engine AA for FSR1 and publish resolved colour at the final scale draw. Installed executable checks, Windows synthetic tests and shader compilation passed. Moving-image acceptance is pending. [Native AA and spatial scaling](research/bethesda-native-aa-spatial-20261129.md)
+Vendor SR switches on D3D11, D3D12 and Vulkan now stage DLSS graphics resources through the same worker as FSR and XeSS. Private D3D registrations initialize on the worker. The shared Streamline host retains its source-frame tokens and serializes feature calls. The workspace tests passed on Windows (1,054 passed, three ignored). The [Streamline threading audit](research/streamline-sr-preparation.md) records the SDK requirements and remaining first-evaluation cost.
+
+Use `eng/deploy-game.ps1 -Game Anomaly -GameDirectory 'D:\Anomaly 1.5.3\bin' -WhatIf` to inspect a deployment.
+SkyrimSE, Fallout4 and RDR2 take their game root. The dry runs resolved and hashed 28 files for Anomaly and 27 for each other game, including the canonical vendor payload. Anomaly used the thin carrier and its authored motion pack. Removing `-WhatIf` backs up replaced files under `.local/deploy-backups` and verifies each installed hash. Only the dry runs were tested.
 
 The [28 November Drag'n Wash investigation](research/drag-n-wash-temporal-20261128.md) records the installed motion producer, corrected SR/FG row orientation, and the output-sized depth binding for URP DoF. Headless GPU checks passed with the installed shaders. Player visual acceptance is pending.
 

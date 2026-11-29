@@ -804,6 +804,31 @@ fn ffx_memory_type_prefers_first_device_local_else_last_compatible() {
 }
 
 #[test]
+fn a_vulkan_dlss_candidate_allocates_private_images_while_the_serving_viewport_is_live() {
+    use crate::vulkan_dlss_sr::Owner;
+    let mut state = Fake::default();
+    let setup = state.setup(RSF_SR_DLSS);
+    let serving = Owner::create(&DLSS, &setup).unwrap();
+    state.calls.clear();
+    let candidate = Owner::begin(&DLSS, &setup).unwrap();
+    assert!(state.calls.is_empty(), "size query precedes the GPU work");
+    let candidate = candidate.finish(&setup).unwrap();
+    assert_eq!(
+        state
+            .calls
+            .iter()
+            .filter(|call| matches!(call, Call::Allocate(..)))
+            .count(),
+        5
+    );
+    state.calls.clear();
+    drop(candidate);
+    assert_eq!(state.calls.last(), Some(&Call::Close));
+    assert_eq!(serving.plan(), [64, 36]);
+    drop(serving);
+}
+
+#[test]
 fn dlss_owner_routing_preserves_history_and_checked_release() {
     let mut state = Fake::default();
     let setup = state.setup(RSF_SR_DLSS);

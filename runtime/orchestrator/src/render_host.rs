@@ -72,6 +72,34 @@ use windows_sys::core::w;
 
 mod callback;
 mod prepare;
+
+#[cfg(feature = "test-fixtures")]
+pub(crate) fn device_fixture_prepare(setup: &SrSetup, pass: &Pass) -> i32 {
+    static ALLOCATED: AtomicBool = AtomicBool::new(false);
+    static DEVICE: prepare::Leaves = prepare::Leaves {
+        allocate: |context, camera, source| {
+            let result = (LEAVES.allocate)(context, camera, source);
+            ALLOCATED.store(result == BACKEND_OK, Ordering::Release);
+            result
+        },
+        ..LEAVES
+    };
+    ALLOCATED.store(false, Ordering::Release);
+    let standby = Default::default();
+    let mut pending = prepare::Pending::start((), setup, &DEVICE, &standby, pass);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while std::time::Instant::now() < deadline {
+        if let Some(staged) = pending.settle(|line| println!("{}", String::from_utf8_lossy(line))) {
+            return if staged.result == BACKEND_OK && !ALLOCATED.load(Ordering::Acquire) {
+                NOT_READY
+            } else {
+                staged.result
+            };
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    NOT_READY
+}
 #[cfg(test)]
 mod tests;
 
@@ -135,8 +163,21 @@ use tests as leaf;
 
 // The leaves this host prepares FSR and XeSS contexts with (render_host/prepare.rs).
 const LEAVES: prepare::Leaves = prepare::Leaves {
+    register: |setup, out| unsafe {
+        leaf::registration_create(setup.device, &setup.dlss, std::ptr::from_mut(out).cast())
+    },
+    #[cfg(not(test))]
+    allocate: |context, camera, source| unsafe {
+        crate::sr12::preallocate_dlss(context, camera, source)
+    },
+    #[cfg(test)]
+    allocate: leaf::allocate_private,
     spawn: leaf::spawn,
     create: |setup, out| unsafe { leaf::sr12_create(setup, out) },
+    #[cfg(not(test))]
+    build_dlss: |setup, out| unsafe { crate::sr12::build_dlss_resources(setup, out) },
+    #[cfg(test)]
+    build_dlss: |setup, out| unsafe { leaf::sr12_create(setup, out) },
     warm_up: |context| unsafe { leaf::sr12_warm_up(context) },
     destroy: |context| unsafe { leaf::sr12_destroy(context) },
 };
@@ -277,11 +318,14 @@ struct ContextKey {
 }
 
 struct State {
+    standby: std::sync::Arc<prepare::Standby>,
     device: Option<IUnknown>,
     fence: Option<IUnknown>,
     queue: Option<IUnknown>,
     overlay_queue: Option<IUnknown>,
     context: Handle,
+    // Old contexts whose last recording has been submitted but is still executing on the GPU.
+    retired_contexts: Vec<(u64, Handle)>,
     // The game retains native NGX handles for pause and fallback. Global SDK shutdown during a
     // backend change invalidates those handles, so the registration belongs to the session.
     dlss_registration: *mut Registration,
@@ -431,11 +475,13 @@ unsafe extern "C" fn accept_window(user: *mut c_void, window: *mut c_void) -> c_
 impl State {
     fn new() -> Self {
         Self {
+            standby: Default::default(),
             device: None,
             fence: None,
             queue: None,
             overlay_queue: None,
             context: null_mut(),
+            retired_contexts: Vec::new(),
             dlss_registration: null_mut(),
             poll_tick: 0,
             serial: 0,
@@ -657,6 +703,12 @@ impl Host {
         let Some(completed) = self.completed(fence) else {
             return;
         };
+        for (_, context) in s
+            .retired_contexts
+            .extract_if(.., |(value, _)| *value <= completed)
+        {
+            unsafe { leaf::sr12_destroy(context) };
+        }
         for (index, slot) in s.slots.iter_mut().enumerate() {
             if !slot.pending
                 && !slot.capture_retired
@@ -693,15 +745,10 @@ impl Host {
         setup.streamline_host = leaf::present_host();
         // The scene is linear floating-point HDR even when the swapchain is SDR.
         if s.backend == RSF_SR_DLSS && setup.streamline_host.is_null() {
-            if s.dlss_registration.is_null() {
+            if self.engine_streamline && s.dlss_registration.is_null() {
                 let mut registration = null_mut();
-                let registered = unsafe {
-                    if self.engine_streamline {
-                        leaf::registration_borrow(device, &setup.dlss, &mut registration)
-                    } else {
-                        leaf::registration_create(device, &setup.dlss, &mut registration)
-                    }
-                };
+                let registered =
+                    unsafe { leaf::registration_borrow(device, &setup.dlss, &mut registration) };
                 if registered != BACKEND_OK {
                     return registered;
                 }
@@ -714,7 +761,7 @@ impl Host {
         }
         // FSR and XeSS build their pipelines at the first dispatch: prepared off this thread.
         if prepare::prepared(s.backend) {
-            return self.stage(s, &setup, key);
+            return self.stage(s, &setup, key, pass);
         }
         if let Some(previous) = s.preparing.take() {
             self.log(&format!(
@@ -753,7 +800,7 @@ impl Host {
     while the current context keeps serving. PENDING until it is built; the first pass after that
     which finds the slots drained replaces the current context with it. The latest key wins, and
     a refused key answers its refusal without being tried again. */
-    fn stage(&self, s: &mut State, setup: &SrSetup, key: ContextKey) -> i32 {
+    fn stage(&self, s: &mut State, setup: &SrSetup, key: ContextKey, pass: &Pass) -> i32 {
         if let Some((refused, result)) = s.refused
             && refused == key
         {
@@ -772,21 +819,24 @@ impl Host {
             s.refused = None;
             self.log(&format!(
                 "Native renderer preparing SR backend={} quality={} output={}x{} on a worker \
-                 thread; the current context serves until the vendor has built its pipelines.",
+                 thread; the current context serves until its resources are ready.",
                 key.backend, key.quality, key.output.0, key.output.1
             ));
-            s.preparing = Some(prepare::Pending::start(key, setup, &LEAVES));
+            s.preparing = Some(prepare::Pending::start(
+                key, setup, &LEAVES, &s.standby, pass,
+            ));
         }
         let say = |line: &[u8]| self.log(&String::from_utf8_lossy(line));
-        let Some(pending) = &s.preparing else {
+        let Some(pending) = s.preparing.as_ref() else {
             return prepare::PENDING;
         };
-        // Replacing the current context needs its submitted work retired.
-        if !pending.finished() || !self.drain(s) {
-            let _ = pending.settle(say);
+        // The submission callback must first identify the fence of every old recording. GPU
+        // completion controls retirement of the old context, not adoption of the new one.
+        if !pending.finished() || s.slots.iter().any(|slot| slot.pending) {
+            pending.log(say);
             return prepare::PENDING;
         }
-        let Some(staged) = pending.settle(say) else {
+        let Some(staged) = s.preparing.as_mut().and_then(|pending| pending.settle(say)) else {
             return prepare::PENDING;
         };
         s.preparing = None;
@@ -799,7 +849,19 @@ impl Host {
             return staged.result;
         }
         if !s.context.is_null() {
-            unsafe { leaf::sr12_destroy(s.context) };
+            if s.fence_value == 0
+                || s.fence
+                    .as_ref()
+                    .and_then(|fence| self.completed(fence))
+                    .is_some_and(|value| value >= s.fence_value)
+            {
+                unsafe { leaf::sr12_destroy(s.context) };
+            } else {
+                s.retired_contexts.push((s.fence_value, s.context));
+            }
+            // Each context owns its heaps and recording slots. All previous lists have already
+            // been submitted, and their common fence value protects the retired context.
+            s.slots.fill(EMPTY_SLOT);
         }
         self.adopt(s, staged.into_context(), key);
         // A context prepared for a RECONFIGURE plan publishes that plan now.
@@ -1237,8 +1299,13 @@ impl Host {
         }
         let begin = u32::from(begin);
         let result = unsafe {
-            if !s.dlss_registration.is_null() {
-                leaf::registration_present(s.dlss_registration, swapchain, interval, flags, begin)
+            let registration = if s.dlss_registration.is_null() {
+                s.standby.handle().cast()
+            } else {
+                s.dlss_registration
+            };
+            if !registration.is_null() {
+                leaf::registration_present(registration, swapchain, interval, flags, begin)
             } else if !s.context.is_null() {
                 leaf::sr12_present(s.context, swapchain, interval, flags, begin)
             } else {

@@ -88,6 +88,10 @@ impl<T: Send + 'static> Preparation<T> {
         lock(&self.slot).outcome.is_some()
     }
 
+    pub(crate) fn inspect<R>(&self, read: impl FnOnce(&T) -> R) -> Option<R> {
+        lock(&self.slot).outcome.as_ref().map(read)
+    }
+
     /// The result, waiting for the work to finish: for an owner whose device it may not outlive
     /// (a Vulkan device has no reference the worker could hold), at stop or a device change.
     pub(crate) fn wait(&self) -> T {

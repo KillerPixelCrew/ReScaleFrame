@@ -39,8 +39,8 @@ use std::ptr;
 
 const SR_DLSS: u32 = 1;
 const COMMAND_RETIREMENT: u32 = 1;
-/// DLSS SR viewport. DLSS-G uses viewport zero in the shared session.
-const VIEWPORT: u32 = 1;
+// Viewport zero belongs to DLSS-G. A staged SR owner must never free the serving viewport.
+static NEXT_VIEWPORT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 const TAGS: usize = 5;
 
 #[derive(Default)]
@@ -54,6 +54,7 @@ struct Sdk {
 }
 
 struct Native {
+    viewport: u32,
     sharpen: Sharpen,
     setup: Setup,
     gpu: *mut Device,
@@ -88,9 +89,20 @@ fn optimal_settings() -> Optimal {
 }
 
 unsafe extern "C" fn rsf_core_vkdlss_sdk_open(setup: *const Setup, out: *mut *mut c_void) -> i32 {
+    let Ok(viewport) = NEXT_VIEWPORT.fetch_update(
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+        |id| id.checked_add(1),
+    ) else {
+        return INIT_FAILED;
+    };
     let native = Box::new(Native {
+        viewport,
         sharpen: Sharpen::default(),
-        setup: unsafe { *setup },
+        setup: Setup {
+            runtime_directory_utf8: ptr::null(),
+            ..unsafe { *setup }
+        },
         gpu: ptr::null_mut(),
         sdk: Sdk::default(),
         capture: rsf_core_capture_vk_create(COMMAND_RETIREMENT),
@@ -227,7 +239,7 @@ unsafe extern "C" fn rsf_core_vkdlss_sdk_constants(
     let Some(constants) = with_previous_to_clip(unsafe { &*input }) else {
         return INVALID_ARGUMENT;
     };
-    let viewport = sdk_api::viewport(VIEWPORT);
+    let viewport = sdk_api::viewport(native(handle).viewport);
     let token = ptr::with_exposed_provenance(token);
     feature_result(guarded(|| unsafe {
         set_constants(&constants, token, &viewport)
@@ -241,7 +253,7 @@ unsafe extern "C" fn rsf_core_vkdlss_sdk_options(
     let Some(set_options) = native(handle).sdk.set_options else {
         return MISSING_ENTRY_POINT;
     };
-    let viewport = sdk_api::viewport(VIEWPORT);
+    let viewport = sdk_api::viewport(native(handle).viewport);
     feature_result(guarded(|| unsafe { set_options(&viewport, input) }))
 }
 
@@ -270,7 +282,7 @@ unsafe extern "C" fn rsf_core_vkdlss_sdk_tag(
             Some([item.width, item.height]),
         );
     }
-    let viewport = sdk_api::viewport(VIEWPORT);
+    let viewport = sdk_api::viewport(native(handle).viewport);
     let token = ptr::with_exposed_provenance(token);
     let count = TAGS as u32;
     feature_result(guarded(|| unsafe {
@@ -286,7 +298,7 @@ unsafe extern "C" fn rsf_core_vkdlss_sdk_evaluate(
     let Some(evaluate) = native(handle).sdk.evaluate else {
         return MISSING_ENTRY_POINT;
     };
-    let viewport = sdk_api::viewport(VIEWPORT);
+    let viewport = sdk_api::viewport(native(handle).viewport);
     let inputs = [ptr::from_ref(&viewport.base)];
     let token = ptr::with_exposed_provenance(token);
     feature_result(guarded(|| unsafe {
@@ -344,7 +356,7 @@ unsafe extern "C" fn rsf_core_vkdlss_sdk_release(
     let Some(free_resources) = native(handle).sdk.free_resources else {
         return MISSING_ENTRY_POINT;
     };
-    let viewport = sdk_api::viewport(VIEWPORT);
+    let viewport = sdk_api::viewport(native(handle).viewport);
     feature_result(guarded(|| unsafe {
         free_resources(FEATURE_DLSS, &viewport)
     }))

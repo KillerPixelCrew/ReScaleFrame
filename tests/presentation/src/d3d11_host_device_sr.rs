@@ -70,6 +70,7 @@ unsafe fn run(
     api: &rsf_d3d11_fixture_sr_calls,
     root: &Path,
     source: u64,
+    previous_render: Option<(u32, u32)>,
 ) -> Result<rsf_game_render_pass, &'static str> {
     let host = unsafe { &*r.host };
     let process = host.process_upscale.ok_or("SR callback")?;
@@ -312,7 +313,8 @@ unsafe fn run(
         )?;
         let constants = fs::read_to_string(path.join("sr_constants.json"))
             .map_err(|_| "read assembled constants")?;
-        let reset = u8::from(matches!(source, 2 | 4 | 7 | 9));
+        let render = (pass.camera.render_width, pass.camera.render_height);
+        let reset = u8::from(matches!(source, 2 | 4 | 7 | 9) || previous_render != Some(render));
         require(
             constants.contains(&format!("\"reset\":{reset}")),
             "actual provider reset matched source policy",
@@ -337,10 +339,10 @@ unsafe fn run(
     let presented = unsafe { present(r.chain) };
     require(presented >= 0, "Present actual application chain")?;
     let (mut published, mut backend) = (0, 0);
+    let read = unsafe { status(api.user, &mut published, &mut backend) };
+    println!("Shared SR report source={source} status={read} result={published} backend={backend}");
     require(
-        unsafe { status(api.user, &mut published, &mut backend) } == RSF_OK
-            && published == result
-            && backend == if result == RSF_OK { DLSS } else { 0 },
+        read == RSF_OK && published == result && backend == if result == RSF_OK { DLSS } else { 0 },
         "published report retains real evaluation",
     )?;
     if source == 1 {
@@ -370,12 +372,23 @@ unsafe fn run_scenario(
     api: &rsf_d3d11_fixture_sr_calls,
     root: &Path,
 ) -> Result<i32, &'static str> {
-    let mut last = None;
+    let mut last: Option<rsf_game_render_pass> = None;
     for source in 1..=10 {
-        last = Some(unsafe { run(r, api, root, source) }.inspect_err(|label| {
-            eprintln!("FAIL shared-SR fixture source={source}: {label}");
-        })?);
+        let previous = last
+            .as_ref()
+            .map(|pass| (pass.camera.render_width, pass.camera.render_height));
+        last = Some(
+            unsafe { run(r, api, root, source, previous) }.inspect_err(|label| {
+                eprintln!("FAIL shared-SR fixture source={source}: {label}");
+            })?,
+        );
     }
+    require(
+        last.as_ref().is_some_and(|pass| {
+            pass.camera.render_width == 960 && pass.camera.render_height == 540
+        }),
+        "native quality committed and evaluated at the output extent",
+    )?;
     let mut before = rsf_dlss_pipeline_status {
         struct_size: size_of::<rsf_dlss_pipeline_status>() as u32,
         ..Default::default()

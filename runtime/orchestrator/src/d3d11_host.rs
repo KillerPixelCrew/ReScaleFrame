@@ -184,6 +184,8 @@ struct Graphics {
     execution_thread: u32,
     backend: u32,
     quality: u32,
+    serving_backend: u32,
+    serving_quality: u32,
     preset: u32,
     output_width: u32,
     output_height: u32,
@@ -229,6 +231,8 @@ impl Graphics {
             execution_thread: 0,
             backend: 0,
             quality: 0,
+            serving_backend: 0,
+            serving_quality: 0,
             preset: 0,
             output_width: 0,
             output_height: 0,
@@ -1022,7 +1026,6 @@ impl Host {
                     // history itself, and the plan below follows its status until then.
                     if g.last_result == OK || g.last_result == PIPELINE_PENDING {
                         g.backend = backend;
-                        g.dlss_started |= g.backend == RSF_SR_DLSS;
                         g.reset |= g.last_result == OK;
                     }
                 }
@@ -1037,9 +1040,9 @@ impl Host {
                 }
                 if g.preset != settings.dlss_preset {
                     g.last_result = unsafe { native::pipeline_preset(settings.dlss_preset) };
-                    if g.last_result == OK {
+                    if g.last_result == OK || g.last_result == PIPELINE_PENDING {
                         g.preset = settings.dlss_preset;
-                        g.reset = true;
+                        g.reset |= g.last_result == OK;
                     }
                 }
                 native::pipeline_sharpen(settings);
@@ -1050,20 +1053,21 @@ impl Host {
             struct_size: size_of::<rsf_dlss_pipeline_status>() as u32,
             ..unsafe { std::mem::zeroed() }
         };
-        // The plan is for the backend that will evaluate the frame: the requested one, or the
-        // active one while the requested one is being prepared. A refused preparation plans
-        // nothing, as a refused selection does.
+        // The active provider supplies the raster plan, including after a refused replacement.
         let ready = g.running
             && unsafe { native::pipeline_status(&mut status) } == OK
             && status.running != 0
             && status.output_width == width
             && status.output_height == height
-            && g.quality == settings.sr_quality
-            && g.backend == backend
-            && (status.backend == backend
-                || (status.requested_backend == backend
-                    && status.last_switch_result == PIPELINE_PENDING))
+            && status.backend != 0
             && g.present_result == DLSS_OK;
+        if ready {
+            g.serving_backend = status.backend;
+            g.dlss_started |= status.backend == RSF_SR_DLSS;
+            if status.last_switch_result == OK && status.backend == g.backend {
+                g.serving_quality = g.quality;
+            }
+        }
         self.shared().planned = if ready {
             rsf_game_render_config::plan(
                 settings.sr_enabled != 0,
@@ -1241,10 +1245,10 @@ impl Host {
             unsafe { native::dump_request() };
         }
         if !configure_only {
-            self.capture_inputs(g.backend, context, pass, &mut record, null_mut());
+            self.capture_inputs(g.serving_backend, context, pass, &mut record, null_mut());
         }
         if sequence_frame && self.dump_wants(&record) {
-            self.dump_result(&record, c"sequence_capture", g.backend, OK);
+            self.dump_result(&record, c"sequence_capture", g.serving_backend, OK);
         }
         if let Some(surfaces) = auxiliary
             && self.dump_wants(&record)
@@ -1360,8 +1364,8 @@ impl Host {
             && settings.sr_enabled != 0
             && self.arm_failure_capture(&mut g.capture_budget, result)
         {
-            self.capture_inputs(g.backend, context, pass, &mut record, null_mut());
-            self.dump_result(&record, c"automatic_sr_failure", g.backend, result);
+            self.capture_inputs(g.serving_backend, context, pass, &mut record, null_mut());
+            self.dump_result(&record, c"automatic_sr_failure", g.serving_backend, result);
         }
         if self.dump_wants(&record) {
             if result == OK {
@@ -1392,7 +1396,7 @@ impl Host {
                     );
                 }
             }
-            self.dump_result(&record, c"sr", g.backend, result);
+            self.dump_result(&record, c"sr", g.serving_backend, result);
             unsafe { native::dump_pass(context, pass, 0) };
             g.capture_record = record;
             g.capture_view = pass.view_key;
@@ -1404,8 +1408,8 @@ impl Host {
             let report = &mut shared.report;
             let prior_inputs = (report.inputs, report.jitter_pixels);
             *report = fresh_report();
-            report.effective_backend = if result == OK { g.backend } else { 0 };
-            report.effective_quality = g.quality;
+            report.effective_backend = if result == OK { g.serving_backend } else { 0 };
+            report.effective_quality = g.serving_quality;
             report.render_width = pass.camera.render_width;
             report.render_height = pass.camera.render_height;
             report.output_width = pass.camera.output_width;
@@ -1795,7 +1799,7 @@ impl Host {
                     pass.color_output,
                     DUMP_HDR,
                 );
-                self.dump_result(&record, c"sr", g.backend, ticket.temporal_result);
+                self.dump_result(&record, c"sr", g.serving_backend, ticket.temporal_result);
                 self.dump_result(&record, c"spatial_recovery", 0, OK);
                 g.capture_record = record;
                 g.capture_native_frame = pass.native_frame;

@@ -486,6 +486,13 @@ fn run(host: &Host, commands: Handle, pass: &Pass, begin: bool) {
     unsafe { render(host.user(), commands, pass, u32::from(begin)) };
 }
 
+fn run_ready(host: &Host, commands: Handle, pass: &Pass) {
+    run(host, commands, pass, true);
+    if host.lock().preparing.is_some() {
+        finish_preparations();
+        run(host, commands, pass, true);
+    }
+}
 fn config(host: &Host) -> Config {
     let mut output = Config {
         struct_size: size_of::<Config>() as u32,
@@ -672,12 +679,12 @@ fn each_view_gets_a_context_and_an_idle_retired_one_is_released() {
         (pass.view_key, pass.source_frame_id) = (key, source);
         pass
     };
-    run(&host, lists[0], &view(3, 1), true);
+    run_ready(&host, lists[0], &view(3, 1));
     assert!(events().iter().any(|event| event == "evaluate 1 slot=0"));
     // A second camera gets its own context with the same plan.
-    run(&host, lists[1], &view(4, 2), true);
+    run_ready(&host, lists[1], &view(4, 2));
     let second = events();
-    assert!(second[0].starts_with("create abi=1 backend=1 quality=1 0x0->1920x1080"));
+    assert!(second[1].starts_with("create abi=1 backend=1 quality=1 0x0->1920x1080"));
     assert_eq!(second.last().unwrap(), "evaluate 2 slot=1");
     // View 4 is idle long enough, but its last recording (slot 1) has not been recorded again.
     run(&host, lists[0], &view(3, 200), true);
@@ -815,7 +822,9 @@ fn refused_plugins_are_stopped_or_kept_for_retry() {
     let trace = events();
     let names: Vec<_> = trace.iter().map(String::as_str).collect();
     assert!(names.starts_with(&["policy 0 1", "prepare", "start"]));
-    assert!(names.ends_with(&["quiesce", "stop", "destroy 1"]));
+    assert!(names.ends_with(&["quiesce", "stop"]));
+    finish_preparations();
+    assert!(events().ends_with(&[String::from("destroy 1")]));
 
     // A busy prepare returns a live session; while it cannot stop, the host stays published.
     with(|world| {
@@ -850,7 +859,7 @@ fn auto_resolves_from_the_owning_adapter_and_prepares_the_vendor_context() {
         directory("xess"),
     );
     let (fsr_text, xess_text) = (fidelityfx.to_str().unwrap(), xess.to_str().unwrap());
-    let interposer = format!("{}\\sl.interposer.dll", streamline.to_str().unwrap());
+
     let files = Files::new("auto");
     let packaged = |backend| {
         reset();
@@ -869,36 +878,23 @@ fn auto_resolves_from_the_owning_adapter_and_prepares_the_vendor_context() {
         let list = fake(device);
         assert_eq!(config(&host).enabled, 0);
         run(&host, list, &sr((1920, 1080)), true);
+        assert_eq!(events(), ["policy 0 2", "spawn"]);
+        assert_eq!(config(&host).enabled, 0);
+        finish_preparations();
+        let created = events();
+        assert_eq!(
+            created[0],
+            format!(
+                "create abi=1 backend={backend} quality=2 0x0->1920x1080 depth=1 preset=0 signature=0 interposer=- engine=0 - - fsr={fsr_text} xess={xess_text}"
+            )
+        );
         if backend == RSF_SR_DLSS {
-            assert_eq!(
-                events(),
-                [
-                    "policy 0 2".to_owned(),
-                    format!(
-                        "create abi=1 backend={backend} quality=2 0x0->1920x1080 depth=1 preset=6 signature=1 interposer={interposer} engine=4 6000.0 project fsr={fsr_text} xess={xess_text}"
-                    ),
-                    "sharpen 1 0.4".into(),
-                    "evaluate 1 slot=0".into(),
-                ]
-            );
+            assert_eq!(created.len(), 1, "no synthetic Streamline dispatch");
         } else {
-            // FSR and XeSS are created and warmed on a worker with their own copy of the
-            // directories and none of DLSS's setup; the plan follows the commit.
-            assert_eq!(events(), ["policy 0 2", "spawn"]);
-            assert_eq!(config(&host).enabled, 0, "native until it commits");
-            finish_preparations();
-            assert_eq!(
-                events(),
-                [
-                    format!(
-                        "create abi=1 backend={backend} quality=2 0x0->1920x1080 depth=1 preset=0 signature=0 interposer=- engine=0 - - fsr={fsr_text} xess={xess_text}"
-                    ),
-                    "warm-up 1".to_owned(),
-                ]
-            );
-            run(&host, list, &sr((1920, 1080)), true);
-            assert_eq!(events(), ["sharpen 1 0.4", "evaluate 1 slot=0"]);
+            assert_eq!(&created[1..], ["warm-up 1"]);
         }
+        run(&host, list, &sr((1920, 1080)), true);
+        assert_eq!(events(), ["sharpen 1 0.4", "evaluate 1 slot=0"]);
         let plan = config(&host);
         assert_eq!(
             (
@@ -993,7 +989,7 @@ fn preset_change_waits_for_its_drain_even_during_resize() {
     let device = fake(null_mut());
     let queue = fake(device);
     let list = fake(device);
-    run(&host, list, &sr((1920, 1080)), true);
+    run_ready(&host, list, &sr((1920, 1080)));
     events();
     window(
         &host,
@@ -1012,9 +1008,12 @@ fn preset_change_waits_for_its_drain_even_during_resize() {
     assert!(events().is_empty());
     with(|world| world.drained_generation = 42);
     run(&host, list, &flagged, true);
+    finish_preparations();
+    run(&host, list, &sr((2560, 1440)), true);
     let rebuilt = events();
-    assert_eq!(rebuilt[0], "destroy 1");
-    assert!(rebuilt[1].contains("preset=10"));
+    assert_eq!(rebuilt[0], "spawn");
+    assert!(rebuilt.contains(&String::from("destroy 1")));
+    assert_eq!(host.lock().preset, 10);
     assert_eq!(config(&host).enabled, 1);
 }
 
@@ -1027,7 +1026,7 @@ fn a_spatial_switch_completes_on_the_drained_window_pass() {
     let device = fake(null_mut());
     let queue = fake(device);
     let list = fake(device);
-    run(&host, list, &sr((1920, 1080)), true);
+    run_ready(&host, list, &sr((1920, 1080)));
     events();
     window(
         &host,
@@ -1086,10 +1085,10 @@ fn recording_slots_bind_three_lists_and_count_results() {
     let host = host(&files, 1, 1);
     let device = fake(null_mut());
     let lists = [fake(device), fake(device), fake(device), fake(device)];
-    run(&host, lists[0], &sr((1920, 1080)), true);
+    run_ready(&host, lists[0], &sr((1920, 1080)));
     events();
     for (index, &list) in lists.iter().enumerate() {
-        run(&host, list, &sr((1920, 1080)), true);
+        run_ready(&host, list, &sr((1920, 1080)));
         let expected: Vec<String> = if index < 3 {
             vec![format!("evaluate 1 slot={index}")]
         } else {
@@ -1159,7 +1158,7 @@ fn generation_inputs_use_a_backend_zero_context_at_render_extent() {
     invalid.camera_valid = 0;
     run(&host, list, &invalid, true);
     assert!(events().is_empty());
-    assert_eq!(refs(device), 1);
+    assert_eq!(refs(device), 2, "the pending worker owns its device");
 }
 
 #[test]
@@ -1283,7 +1282,7 @@ fn the_overlay_reports_host_state_and_persists_panel_intent() {
     let device = fake(null_mut());
     let queue = fake(device);
     let list = fake(device);
-    run(&host, list, &sr((1920, 1080)), true);
+    run_ready(&host, list, &sr((1920, 1080)));
     events();
 
     let stats = window(&host, queue, None);
@@ -1444,7 +1443,7 @@ fn provider_changes_respect_policy_and_wait_for_the_flagged_pass() {
     let device = fake(null_mut());
     let queue = fake(device);
     let list = fake(device);
-    run(&host, list, &sr((1920, 1080)), true);
+    run_ready(&host, list, &sr((1920, 1080)));
     events();
 
     with(|world| world.policy_ok = false);
@@ -1484,38 +1483,75 @@ fn provider_changes_respect_policy_and_wait_for_the_flagged_pass() {
     assert_eq!(events(), ["fg window 5", "overlay", "policy 0 3"]);
     assert_eq!(config(&host).enabled, 0);
     // The current context keeps evaluating until the adapter flags the drained pass.
-    run(&host, list, &sr((1920, 1080)), true);
+    run_ready(&host, list, &sr((1920, 1080)));
     assert_eq!(events(), ["evaluate 1 slot=0"]);
     let mut flagged = sr((1920, 1080));
     flagged.flags = RSF_GAME_RENDER_RECONFIGURE;
     run(&host, list, &flagged, true);
-    // FSR3 is prepared on a worker: the engine renders natively until it commits.
-    assert_eq!(events(), ["destroy 1", "spawn"]);
-    assert_eq!(config(&host).enabled, 0);
+    // The existing view keeps evaluating at the compatible raster while the replacement builds.
+    assert_eq!(events(), ["spawn", "evaluate 1 slot=0"]);
+    assert_eq!(config(&host).enabled, 1);
     run(&host, list, &sr((1920, 1080)), true);
-    assert!(events().is_empty(), "nothing evaluates meanwhile");
+    assert_eq!(events(), ["evaluate 1 slot=0"]);
     finish_preparations();
     let rebuilt = events();
     assert!(rebuilt[0].starts_with("create abi=1 backend=3 quality=3 "));
     assert_eq!(rebuilt[1], "warm-up 2");
-    run(&host, list, &sr((1920, 1080)), true);
-    assert_eq!(events(), ["sharpen 2 0.4", "evaluate 2 slot=0"]);
+    run_ready(&host, list, &sr((1920, 1080)));
+    assert_eq!(
+        events(),
+        ["sharpen 2 0.4", "destroy 1", "evaluate 2 slot=0"]
+    );
     assert_eq!(config(&host).enabled, 1);
     assert!(!host.lock().automatic);
     // An output resize rebuilds without a flag, prepared the same way.
     run(&host, list, &sr((2560, 1440)), true);
-    assert_eq!(events(), ["destroy 2", "spawn"]);
+    assert_eq!(events(), ["spawn"]);
     finish_preparations();
     assert!(events()[0].contains("->2560x1440"));
     // A change before the worker finishes drops what it built.
     run(&host, list, &sr((1920, 1080)), true);
-    assert_eq!(events(), ["destroy 3", "spawn"]);
+    assert_eq!(events(), ["destroy 3", "spawn", "evaluate 2 slot=0"]);
     run(&host, list, &sr((2560, 1440)), true);
     assert_eq!(events(), ["spawn"]);
     finish_preparations();
     let dropped = events();
     assert!(dropped.contains(&"destroy 4".to_owned()), "{dropped:?}");
     assert_eq!(refs(device), 1);
+}
+
+#[test]
+fn a_refused_replacement_keeps_the_compatible_serving_view_and_plan() {
+    let files = Files::new("retained-view");
+    let host = host(&files, RSF_SR_DLSS, 1);
+    let list = fake(fake(null_mut()));
+    let pass = sr((1920, 1080));
+    run_ready(&host, list, &pass);
+    events();
+    {
+        let mut s = host.lock();
+        s.requested_backend = 3;
+        s.dirty = true;
+    }
+    let mut drained = pass;
+    drained.flags = RSF_GAME_RENDER_RECONFIGURE;
+    run(&host, list, &drained, true);
+    assert_eq!(events(), ["spawn", "evaluate 1 slot=0"]);
+    with(|world| world.create_result = -7);
+    finish_preparations();
+    events();
+    run(&host, list, &pass, true);
+    assert_eq!(events(), ["evaluate 1 slot=0"]);
+    assert_eq!(config(&host).enabled, 1);
+    let state = host.lock();
+    assert_eq!(
+        (
+            state.requested_backend,
+            state.backend,
+            state.context_refused
+        ),
+        (3, RSF_SR_DLSS, Some(-7))
+    );
 }
 
 #[test]
@@ -1649,14 +1685,16 @@ fn sharpening_is_polled_from_the_preferences_once_a_second() {
     let host = host(&files, 1, 1);
     assert_eq!(host.lock().sharpening.sharpness, 0.3);
     let list = fake(fake(null_mut()));
-    run(&host, list, &sr((1920, 1080)), true);
-    assert_eq!(&events()[1..], ["sharpen 1 0.3", "evaluate 1 slot=0"]);
+    run_ready(&host, list, &sr((1920, 1080)));
+    let initial = events();
+    assert_eq!(initial[0], "spawn");
+    assert_eq!(&initial[2..], ["sharpen 1 0.3", "evaluate 1 slot=0"]);
     files.write("Sharpness", "1.7");
     with(|world| world.now = 999);
-    run(&host, list, &sr((1920, 1080)), true);
+    run_ready(&host, list, &sr((1920, 1080)));
     assert_eq!(events(), ["evaluate 1 slot=0"]);
     with(|world| world.now = 1000);
-    run(&host, list, &sr((1920, 1080)), true);
+    run_ready(&host, list, &sr((1920, 1080)));
     // Out-of-range saved values are sanitized before they reach the context.
     assert_eq!(events(), ["sharpen 1 1", "evaluate 1 slot=0"]);
 }

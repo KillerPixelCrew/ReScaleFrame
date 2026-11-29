@@ -45,6 +45,7 @@ struct World {
     vendor: u32,
     evaluate_result: i32,
     create_result: i32,
+    allocate_result: i32,
     present_owner: i32,
     present_choices: u32,
     request_result: i32,
@@ -149,6 +150,18 @@ pub(super) unsafe extern "C" fn sr12_create(setup: *const SrSetup, out: *mut Han
         unsafe { out.write(with(|world| world.contexts as usize) as Handle) };
     }
     result
+}
+
+pub(super) fn allocate_private(
+    context: Handle,
+    _: &rsf_game_sys::rsf_camera_frame,
+    source: u64,
+) -> i32 {
+    event(format!(
+        "allocate private {} source={source}",
+        context as usize
+    ));
+    with(|world| world.allocate_result)
 }
 pub(super) unsafe extern "C" fn sr12_plan(_: Handle, width: *mut u32, height: *mut u32) -> i32 {
     let (w, h) = with(|world| world.plan);
@@ -444,6 +457,11 @@ fn pass(native_frame: u64, render: (u32, u32), output: (u32, u32)) -> Pass {
     pass
 }
 
+fn first_dlss(host: &Host, list: Handle, pass: &Pass) -> i32 {
+    assert_eq!(host.process(list, pass), NOT_READY);
+    finish_preparations();
+    host.process(list, pass)
+}
 #[test]
 fn admission_refuses_short_and_mismatched_requests() {
     let ini = Temporary::new("admission");
@@ -763,7 +781,7 @@ fn process_resolves_auto_configures_and_reserves_slots() {
     assert_eq!(host.process(null_mut(), &first), INVALID);
     assert!(events().is_empty());
 
-    assert_eq!(host.process(list, &first), BACKEND_OK);
+    assert_eq!(first_dlss(&host, list, &first), BACKEND_OK);
     let log = events();
     assert!(log.contains(&"fence".to_string()));
     assert!(has_event(&log, "log Auto SR selected backend 1"));
@@ -782,7 +800,7 @@ fn process_resolves_auto_configures_and_reserves_slots() {
     assert_eq!(events(), ["evaluate 1 slot=1 reset=0"]);
     // A changed extent cannot drain while recordings are unsubmitted.
     let resized = pass(12, (1280, 720), (1920, 1080));
-    assert_eq!(host.process(list, &resized), BUSY);
+    assert_eq!(host.process(list, &resized), NOT_READY);
     // A list from another device is refused.
     let other = fake("other", null_mut());
     let foreign = fake("foreign list", other);
@@ -802,6 +820,29 @@ fn process_resolves_auto_configures_and_reserves_slots() {
 }
 
 #[test]
+fn a_refused_private_allocation_never_publishes_the_registration() {
+    let packages = crate::sr_choices::Packages::all("dlss-cold-refusal");
+    let mut ini = Temporary::new("dlss-cold-refusal");
+    ini.directory = crate::settings_store::wide(packages.0.to_str().unwrap());
+    let host = host(&ini, 0);
+    let device = fake("device", null_mut());
+    let list = fake("list", device);
+    let mut pass = pass(3, (960, 540), (1920, 1080));
+    pass.source_frame_id = 23;
+    pass.camera.struct_size = size_of_val(&pass.camera) as u32;
+    with(|world| world.allocate_result = -7);
+    assert_eq!(host.process(list, &pass), NOT_READY);
+    assert!(!has_event(&events(), "registration"));
+    finish_preparations();
+    let trace = events();
+    assert!(trace.contains(&"registration".into()));
+    assert!(trace.contains(&"allocate private 1 source=23".into()));
+    assert!(trace.contains(&"destroy 1".into()));
+    assert_eq!(host.process(list, &pass), -7);
+    assert!(host.lock().standby.handle().is_null());
+}
+
+#[test]
 fn an_fsr_context_is_prepared_on_a_worker_while_the_current_one_serves() {
     let packages = crate::sr_choices::Packages::all("render-host-prepare");
     let mut ini = Temporary::new("prepare");
@@ -814,7 +855,12 @@ fn an_fsr_context_is_prepared_on_a_worker_while_the_current_one_serves() {
     let submitted = std::cell::Cell::new(0);
     // One frame: the pass, then the engine submits its list.
     let frame = |native: u64| {
-        let result = host.process(list, &pass(native, (960, 540), (1920, 1080)));
+        let pass = pass(native, (960, 540), (1920, 1080));
+        let result = if native == 10 {
+            first_dlss(&host, list, &pass)
+        } else {
+            host.process(list, &pass)
+        };
         let id = submitted.get() + 1;
         submitted.set(id);
         host.submit(queue, id, 1, lists.as_ptr(), true);
@@ -853,10 +899,14 @@ fn an_fsr_context_is_prepared_on_a_worker_while_the_current_one_serves() {
             "warm-up 2"
         ]
     );
-    // The next frame boundary with the slots retired commits it.
+    // All recordings have been submitted. Adopt now and release the old context at its fence.
     assert_eq!(frame(13), BACKEND_OK);
     let log = events();
-    assert!(log.contains(&"destroy 1".to_owned()), "{log:#?}");
+    assert!(
+        !has_event(&log, "destroy 1") && !has_event(&log, "wait "),
+        "{log:#?}"
+    );
+    assert_eq!(host.lock().retired_contexts.len(), 1);
     assert!(evaluated(&log, 2));
     assert!(has_event(&log, "log SR backend 3 context prepared in"));
 
@@ -865,8 +915,10 @@ fn an_fsr_context_is_prepared_on_a_worker_while_the_current_one_serves() {
     with(|world| {
         world.now += 1000;
         world.create_result = -7;
+        world.completed = 3;
     });
     assert_eq!(frame(14), BACKEND_OK);
+    assert!(events().contains(&"destroy 1".to_owned()));
     finish_preparations();
     events();
     assert_eq!(frame(15), BACKEND_OK);
@@ -1021,7 +1073,7 @@ fn submission_retires_snapshotted_slots_on_one_direct_queue() {
     frame.color_input = 0x10 as Handle;
     frame.scene_surface = 0x20 as Handle;
     frame.source_frame_id = 99;
-    assert_eq!(host.process(list, &frame), BACKEND_OK);
+    assert_eq!(first_dlss(&host, list, &frame), BACKEND_OK);
     frame.role = RSF_GAME_RENDER_FINAL_SCENE;
     unsafe { render_pass(host.user(), list, &frame, 0) };
     events();
@@ -1080,7 +1132,7 @@ fn a_final_scene_on_the_engines_own_list_pairs_by_frame_and_submits_with_that_li
     frame.scene_surface = 0x20 as Handle;
     frame.source_frame_id = 99;
     // The SR evaluation is recorded and submitted on the engine's render list.
-    assert_eq!(host.process(render, &frame), BACKEND_OK);
+    assert_eq!(first_dlss(&host, render, &frame), BACKEND_OK);
     events();
     let renders = [render];
     host.submit(queue, 5, 1, renders.as_ptr(), true);
@@ -1169,23 +1221,25 @@ fn fence_failures_poison_and_present_routes_to_the_registration() {
     let list = fake("list", device);
     let queue = fake("direct queue", device);
     assert_eq!(
-        host.process(list, &pass(1, (960, 540), (1920, 1080))),
+        first_dlss(&host, list, &pass(1, (960, 540), (1920, 1080))),
         BACKEND_OK
     );
     let lists = [list];
     host.submit(queue, 1, 1, lists.as_ptr(), true);
     host.submit(queue, 1, 1, lists.as_ptr(), false);
     events();
-    // A resize drains submitted work through the fence wait.
+    // A resize adopts the new context and keeps the old one until its fence completes.
     assert_eq!(
-        host.process(list, &pass(2, (1280, 720), (1920, 1080))),
+        first_dlss(&host, list, &pass(2, (1280, 720), (1920, 1080))),
         BACKEND_OK
     );
     let log = events();
-    assert!(log.contains(&"wait 1 15000".to_string()));
-    assert!(log.contains(&"destroy 1".to_string()));
+    assert!(!has_event(&log, "wait "));
+    assert!(!log.contains(&"destroy 1".to_string()));
+    assert_eq!(host.lock().retired_contexts.len(), 1);
+    with(|world| world.completed = 1);
     assert!(log.contains(
-        &"create backend=1 quality=1 1280x720->1920x1080 exposure=0 registration=1".to_string()
+        &"create backend=1 quality=1 1280x720->1920x1080 exposure=0 registration=0".to_string()
     ));
     // NGX registration presents are bookkept; the test flag is not an application Present.
     unsafe { present(host.user(), null_mut(), 1, PRESENT_TEST, 0) };

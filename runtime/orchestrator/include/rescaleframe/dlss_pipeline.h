@@ -329,12 +329,11 @@ RSF_RUNTIME_API void rsf_dlss_pipeline_set_colour_correction(uint32_t enabled);
    band in AC7's dark linear HDR, independently of which preset a driver override selects. */
 RSF_RUNTIME_API void rsf_dlss_pipeline_set_colour_transport(uint32_t enabled);
 RSF_RUNTIME_API rsf_dlss_pipeline_result rsf_dlss_pipeline_set_sharpening(const rsf_sharpening_options*);
+/* A live DLSS preset change can return PENDING until the active frame finishes. */
 RSF_RUNTIME_API rsf_dlss_pipeline_result rsf_dlss_pipeline_set_preset(uint32_t preset);
 
-/* DLSS and FSR1 change quality in the call. An FSR or XeSS backend fixes its quality when its
-   context is created, so the change is prepared like `rsf_dlss_pipeline_select_backend` prepares a
-   backend: RSF_DLSS_PIPELINE_PENDING, the active context serving until the new one commits, and
-   the active render size written. */
+/* FSR1 changes quality in the call. Vendor quality changes follow backend preparation and can
+   return RSF_DLSS_PIPELINE_PENDING. The render size written belongs to the active context. */
 RSF_RUNTIME_API rsf_dlss_pipeline_result rsf_dlss_pipeline_set_quality(rsf_dlss_quality quality,
                                                                        uint32_t* render_width,
                                                                        uint32_t* render_height);
@@ -342,7 +341,7 @@ RSF_RUNTIME_API rsf_dlss_pipeline_result rsf_dlss_pipeline_set_quality(rsf_dlss_
 /* Change the output extent on the graphics execution owner. Prepares the replacement texture
    and active backend before committing. Refusal preserves the current configuration. Input
    planning is returned for the next engine-owned view; history resets on the new output.
-   With an FSR or XeSS backend the context for the new output is prepared off the render thread:
+   With a vendor backend the replacement resources can be prepared off the render thread:
    RSF_DLSS_PIPELINE_PENDING, and the output texture and the status's output change together when
    it commits. Until then the status reports the old output, so a caller that requires it to match
    keeps SR out of its frames. Call again with the same size to learn the result. */
@@ -353,9 +352,8 @@ RSF_RUNTIME_API rsf_dlss_pipeline_result rsf_dlss_pipeline_resize_output(uint32_
    boundary. RSF_SR_DLSS through RSF_SR_XESS (sr_session.h). Refusals preserve the active backend.
    New integrations can use sr_session.h/sr_bridge.h directly with SDK frame records.
 
-   DLSS and FSR1 switch in the call and return OK. The FSR and XeSS backends build their pipelines
-   on first use (FSR4 has taken over 30 s on a cold driver cache), so the call returns
-   RSF_DLSS_PIPELINE_PENDING at once and they are prepared on a worker thread while the active
+   FSR1 switches in the call. Vendor switches return RSF_DLSS_PIPELINE_PENDING on a
+   free-threaded device and their graphics resources are prepared on a worker while the active
    backend keeps evaluating every frame. The switch commits after a later
    `rsf_dlss_pipeline_on_frame`, or inside a later call to this function for the same backend,
    with history restarted. The render size written is the active backend's: keep rendering at the

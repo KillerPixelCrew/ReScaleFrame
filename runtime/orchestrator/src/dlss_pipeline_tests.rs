@@ -145,6 +145,34 @@ unsafe extern "C" fn sink(_: Raw, message: *const c_char) {
 pub(super) fn present_host() -> Raw {
     handle(with(|world| world.host))
 }
+
+#[derive(Default)]
+pub(super) struct Standby(Mutex<bool>);
+
+impl Standby {
+    pub(super) unsafe fn plan(
+        &self,
+        setup: &rsf_dlss_setup,
+        device: Raw,
+        sizes: &mut rsf_dlss_plan,
+    ) -> i32 {
+        let mut ready = self.0.lock().unwrap();
+        if !*ready {
+            let opened = unsafe { load(setup) };
+            if opened != 0 {
+                return opened;
+            }
+            unsafe { set_device(device) };
+            *ready = true;
+        }
+        unsafe { plan(sizes) }
+    }
+
+    pub(super) fn install(&self) -> Option<bool> {
+        call("install_standby");
+        Some(*self.0.lock().unwrap())
+    }
+}
 pub(super) unsafe extern "C" fn share_host(_: Raw, _: rsf_dlss_pipeline_log_fn, _: Raw) -> i32 {
     call("share_host");
     with(|world| world.load)
@@ -530,6 +558,11 @@ fn frame(camera: &Camera, render: [u32; 2]) -> Frame {
     }
 }
 
+fn commit_preparation(pipeline: &Pipeline) {
+    finish_preparations();
+    pipeline.settle(&mut pipeline.owned().unwrap());
+}
+
 fn status(pipeline: &Pipeline) -> Status {
     let mut status = Status {
         struct_size: size_of::<Status>() as u32,
@@ -733,7 +766,8 @@ fn frames_decode_resolve_and_carry_history_resets() {
     assert_eq!(run(&pipeline, &frame(&camera, [640, 360])), OK);
     assert_eq!(with(|world| world.frames[1].reset), 0);
     assert_eq!(unsafe { pipeline.set_preset(7) }, INVALID);
-    assert_eq!(unsafe { pipeline.set_preset(5) }, OK);
+    assert_eq!(unsafe { pipeline.set_preset(5) }, PENDING);
+    commit_preparation(&pipeline);
     assert_eq!(run(&pipeline, &frame(&camera, [640, 360])), OK);
     let preset = with(|world| world.frames[2]);
     assert_eq!((preset.reset, preset.preset), (1, 5));
@@ -756,18 +790,19 @@ fn frames_decode_resolve_and_carry_history_resets() {
         (3, 2, INVALID)
     );
 
-    // A render size inside the range rebuilds the decode and the feature.
+    // A render size inside the range rebuilds the motion passes and resets history.
     with(|world| world.calls.clear());
     assert_eq!(run(&pipeline, &frame(&camera, [480, 270])), OK);
     assert_eq!(
         &with(|world| world.calls.clone())[..4],
         [
             "decode_destroy",
-            "release_resources",
             "decode_create 480x270 format 16",
-            "resolve_create 480x270"
+            "resolve_create 480x270",
+            "resolve_destroy"
         ]
     );
+    assert_eq!(calls("release_resources"), 0);
     assert_eq!(with(|world| world.frames[3].reset), 1);
 
     // Uncounted refusals.
@@ -833,7 +868,8 @@ fn repeated_failures_give_up_until_a_setting_restarts_history() {
     assert_eq!(with(|world| world.captures.len()), 0);
 
     with(|world| world.evaluate = 0);
-    assert_eq!(unsafe { pipeline.set_preset(5) }, OK);
+    assert_eq!(unsafe { pipeline.set_preset(5) }, PENDING);
+    commit_preparation(&pipeline);
     assert_eq!(run(&pipeline, &frame(&camera, [640, 360])), OK);
     assert_eq!(with(|world| world.frames.last().map(|f| f.reset)), Some(1));
     assert_eq!(
@@ -918,7 +954,7 @@ fn layer_feature_owns_its_output_motion_and_history() {
     let mut moved = null_mut();
     assert_eq!(unsafe { pipeline.prepare_layer(512, 256, &mut moved) }, OK);
     assert_ne!(moved, output);
-    assert_eq!(calls("release_viewport 1"), 1);
+    assert_eq!(calls("release_viewport 1"), 0);
     assert_eq!(refs(output), 0);
 }
 
@@ -947,8 +983,10 @@ fn resize_prepares_before_commit_and_refusal_keeps_identity() {
     with(|world| world.plan_result = -8);
     assert_eq!(
         unsafe { pipeline.resize_output(1920, 1080, &mut width, &mut height) },
-        STREAMLINE_FAILED
+        PENDING
     );
+    commit_preparation(&pipeline);
+    assert_eq!(status(&pipeline).last_switch_result, STREAMLINE_FAILED);
     assert_eq!(pipeline.output_texture(), output);
     assert_eq!(calls("clear"), clears);
     assert_eq!(status(&pipeline).output_width, 1280);
@@ -963,15 +1001,26 @@ fn resize_prepares_before_commit_and_refusal_keeps_identity() {
     let camera = camera();
     assert_eq!(run(&pipeline, &frame(&camera, [640, 360])), OK);
     assert_eq!(
-        unsafe { pipeline.resize_output(1920, 1080, &mut width, &mut height) },
-        OK
+        unsafe { pipeline.resize_output(1918, 1080, null_mut(), null_mut()) },
+        PENDING
     );
-    assert_eq!((width, height), (960, 540));
+    assert_eq!(
+        unsafe { pipeline.resize_output(1920, 1080, &mut width, &mut height) },
+        PENDING
+    );
+    commit_preparation(&pipeline);
+    assert_eq!(
+        (
+            status(&pipeline).render_width,
+            status(&pipeline).render_height
+        ),
+        (960, 540)
+    );
     let resized = pipeline.output_texture();
     assert_ne!(resized, output);
     assert_eq!(calls("clear"), clears + 1);
     assert_eq!(refs(output), 0);
-    assert_eq!(with(|world| world.textures[1].1.width), 1920);
+    assert_eq!(with(|world| world.textures.last().unwrap().1.width), 1920);
     let state = status(&pipeline);
     assert_eq!((state.output_width, state.render_width), (1920, 960));
     assert_eq!(run(&pipeline, &frame(&camera, [960, 540])), OK);
@@ -992,18 +1041,22 @@ fn resize_leaves_a_cold_viewport_alone_until_dlss_has_seen_a_frame() {
     let mut height = 0;
     assert_eq!(
         unsafe { pipeline.resize_output(1600, 900, &mut width, &mut height) },
-        OK
+        PENDING
     );
+    commit_preparation(&pipeline);
     assert_eq!(calls("release_resources"), 0);
 
     let camera = camera();
     assert_eq!(run(&pipeline, &frame(&camera, [width, height])), OK);
     let output = pipeline.output_texture();
+    with(|world| world.texture_fails = true);
     assert_eq!(
         unsafe { pipeline.resize_output(1920, 1080, &mut width, &mut height) },
-        STREAMLINE_FAILED
+        PENDING
     );
-    assert_eq!(calls("release_resources"), 1);
+    commit_preparation(&pipeline);
+    assert_eq!(status(&pipeline).last_switch_result, RESOURCE_FAILED);
+    assert_eq!(calls("release_resources"), 0);
     assert_eq!(pipeline.output_texture(), output);
     assert_eq!(status(&pipeline).output_width, 1600);
 }
@@ -1069,7 +1122,7 @@ fn a_switch_is_prepared_on_a_worker_while_the_active_backend_serves_every_frame(
     legacy::SELECT.set(0);
     assert_eq!(
         unsafe { pipeline.set_quality(1, &mut width, &mut height) },
-        OK
+        PENDING
     );
     assert_eq!(
         unsafe { pipeline.select_backend(3, &mut width, &mut height) },
@@ -1184,14 +1237,15 @@ fn a_switch_is_prepared_on_a_worker_while_the_active_backend_serves_every_frame(
     });
     assert_eq!(
         unsafe { pipeline.select_backend(RSF_SR_DLSS, &mut width, &mut height) },
-        OK
+        PENDING
     );
-    assert_eq!(with(|world| world.calls.clone()), ["plan 1280x720 q2"]);
+    assert_eq!(calls("plan 1280x720 q2"), 1);
+    commit_preparation(&pipeline);
     assert_eq!(status(&pipeline).backend, RSF_SR_DLSS);
     assert_eq!(run(&pipeline, &frame(&camera, [640, 360])), OK);
     let destroyed = legacy::DESTROYED.get();
     assert_eq!(unsafe { pipeline.stop() }, OK);
-    assert_eq!(legacy::DESTROYED.get(), destroyed + 1);
+    assert_eq!(legacy::DESTROYED.get(), destroyed);
     assert_eq!(status(&pipeline).backend, RSF_SR_DLSS);
 }
 
@@ -1333,22 +1387,51 @@ fn alternate_start_skips_streamline_and_can_lazily_switch_to_dlss() {
     let output = pipeline.output_texture();
     assert_eq!(
         unsafe { pipeline.select_backend(RSF_SR_DLSS, null_mut(), null_mut()) },
-        NOT_SUPPORTED
+        PENDING
     );
+    assert!(!with(|w| w
+        .calls
+        .iter()
+        .any(|call| call.starts_with("load "))));
+    commit_preparation(&pipeline);
+    assert_eq!(status(&pipeline).last_switch_result, STREAMLINE_FAILED);
     assert_eq!(status(&pipeline).backend, 3);
     assert_eq!(pipeline.output_texture(), output);
     assert_eq!(run(&pipeline, &frame), OK);
     with(|world| world.load = 0);
     assert_eq!(
         unsafe { pipeline.select_backend(RSF_SR_DLSS, null_mut(), null_mut()) },
-        OK
+        NOT_SUPPORTED
     );
+    assert_eq!(
+        unsafe { pipeline.set_quality(1, null_mut(), null_mut()) },
+        PENDING
+    );
+    commit_preparation(&pipeline);
     assert_eq!(
         (status(&pipeline).backend, status(&pipeline).dlss_supported),
         (RSF_SR_DLSS, 1)
     );
     assert_eq!(pipeline.output_texture(), output);
     assert_eq!(unsafe { pipeline.stop() }, OK);
+}
+
+#[test]
+fn a_stopped_pipeline_never_publishes_a_cold_dlss_registration() {
+    let pipeline = Pipeline::new();
+    assert_eq!(
+        unsafe { pipeline.start_backend(fake(), &setup(), RSF_SR_SPATIAL) },
+        OK
+    );
+    assert_eq!(
+        unsafe { pipeline.select_backend(RSF_SR_DLSS, null_mut(), null_mut()) },
+        PENDING
+    );
+    assert_eq!(calls("install_standby"), 0);
+    assert_eq!(unsafe { pipeline.stop() }, OK);
+    finish_preparations();
+    assert_eq!(calls("install_standby"), 0);
+    assert_eq!(status(&pipeline).running, 0);
 }
 
 #[test]
@@ -1486,6 +1569,26 @@ fn spatial_serves_fsr1_from_the_runtime_kernel() {
 }
 
 #[test]
+fn another_request_supersedes_a_finished_uncollected_preparation() {
+    let pipeline = Pipeline::new();
+    started(&pipeline);
+    assert_eq!(
+        unsafe { pipeline.select_backend(3, null_mut(), null_mut()) },
+        PENDING
+    );
+    finish_preparations();
+    assert_eq!(
+        unsafe { pipeline.select_backend(5, null_mut(), null_mut()) },
+        PENDING
+    );
+    assert_eq!(switch(&pipeline), (RSF_SR_DLSS, 5, PENDING));
+    assert_eq!(logged("selected backend 3"), 0);
+    commit_preparation(&pipeline);
+    assert_eq!(switch(&pipeline), (5, 5, OK));
+    assert_eq!(unsafe { pipeline.stop() }, OK);
+}
+
+#[test]
 fn the_latest_selection_wins_and_every_superseded_adapter_is_released_once() {
     let pipeline = Pipeline::new();
     started(&pipeline);
@@ -1512,18 +1615,15 @@ fn the_latest_selection_wins_and_every_superseded_adapter_is_released_once() {
         "an abandoned preparation's lines are dropped with it"
     );
 
-    // A switch made in the call supersedes a preparation as well.
+    // A DLSS preparation supersedes the XeSS request.
     unsafe {
         assert_eq!(pipeline.select_backend(5, null_mut(), null_mut()), PENDING);
         assert_eq!(
             pipeline.select_backend(RSF_SR_DLSS, null_mut(), null_mut()),
-            OK
+            PENDING
         );
     }
-    assert_eq!(
-        logged("abandoning the preparation of backend 5: backend 1 selected"),
-        1
-    );
+    assert_eq!(logged("superseding the preparation of backend 5"), 1);
     finish_preparations();
     assert_eq!(legacy::DESTROYED.get(), 2);
     assert_eq!(run(&pipeline, &render), OK);
@@ -1542,10 +1642,10 @@ fn a_resize_or_quality_change_restarts_the_preparation_and_stop_abandons_it() {
     started(&pipeline);
     unsafe {
         assert_eq!(pipeline.select_backend(3, null_mut(), null_mut()), PENDING);
-        assert_eq!(pipeline.set_quality(1, null_mut(), null_mut()), OK);
+        assert_eq!(pipeline.set_quality(1, null_mut(), null_mut()), PENDING);
         assert_eq!(
             pipeline.resize_output(1920, 1080, null_mut(), null_mut()),
-            OK
+            PENDING
         );
     }
     assert_eq!(calls("spawn"), 3);

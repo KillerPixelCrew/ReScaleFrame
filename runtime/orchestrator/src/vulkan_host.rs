@@ -25,8 +25,8 @@ use rsf_game_sys::{
     RSF_FG_BACKEND_AUTO, RSF_FG_BACKEND_DLSS, RSF_FG_BACKEND_FSR3, RSF_FG_BACKEND_FSR4,
     RSF_FG_BACKEND_XESS, RSF_FG_OFF, RSF_FRAME_FLAG_RESET, RSF_GAME_FRAME_ABI_VERSION,
     RSF_GAME_RENDER_FINAL_SCENE, RSF_GAME_RENDER_RESET, RSF_GAME_RENDER_SR, RSF_REFLEX_OFF,
-    RSF_SCREEN_FLIGHT, RSF_SR_AUTO, RSF_SR_DLSS, RSF_SR_FSR2, RSF_SR_FSR3, RSF_SR_FSR4,
-    RSF_SR_NONE, RSF_SR_SPATIAL, RSF_SR_XESS, rsf_frame_record, rsf_game_log_fn,
+    RSF_SCREEN_FLIGHT, RSF_SR_AUTO, RSF_SR_DLSS, RSF_SR_FSR3, RSF_SR_FSR4, RSF_SR_NONE,
+    RSF_SR_SPATIAL, RSF_SR_XESS, rsf_frame_record, rsf_game_log_fn,
 };
 use std::ffi::{CStr, CString, c_int, c_void};
 use std::mem::size_of_val;
@@ -130,7 +130,16 @@ struct State {
     /// opening was refused with its result, which is not tried again.
     preparing: Option<(Request, Preparation<Staged>)>,
     retiring: Vec<Preparation<Staged>>,
+    // The engine's recording-begin callback proves the previous use of that command buffer
+    // completed. An old session stays alive until all recordings that referenced it retire.
+    sr_commands: Vec<Handle>,
+    submitted_sessions: Vec<RecordedSession>,
     refused: Option<(Request, i32)>,
+}
+
+struct RecordedSession {
+    session: *mut Session,
+    commands: Vec<Handle>,
 }
 
 // Device, presenter and logger borrows have engine lifetimes; the lock serializes their users.
@@ -299,7 +308,7 @@ impl State {
     /// After a presenter drain, wait for the device before asking the Runtime to close the SR
     /// session.
     fn retire(&mut self) -> bool {
-        if self.sr.is_null() {
+        if self.sr.is_null() && self.submitted_sessions.is_empty() {
             return true;
         }
         let wait = self.sr_device_proc.and_then(|get| {
@@ -314,12 +323,43 @@ impl State {
         if wait.is_none_or(|wait| unsafe { wait(handle(self.sr_device)) } != vk::Result::SUCCESS) {
             return false;
         }
-        if unsafe { rsf_core_srvk_session_close(self.sr) } != backend_result::OK {
+        self.submitted_sessions.retain(|old| unsafe {
+            rsf_core_srvk_session_close(old.session) != backend_result::OK
+        });
+        if !self.submitted_sessions.is_empty()
+            || (!self.sr.is_null()
+                && unsafe { rsf_core_srvk_session_close(self.sr) } != backend_result::OK)
+        {
             return false;
         }
+        self.sr_commands.clear();
         self.sr = ptr::null_mut();
         self.sr_ready = false;
         true
+    }
+
+    fn replace_on_device(&mut self) {
+        self.submitted_sessions.push(RecordedSession {
+            session: std::mem::replace(&mut self.sr, ptr::null_mut()),
+            commands: std::mem::take(&mut self.sr_commands),
+        });
+        self.sr_ready = false;
+        self.reap_recordings(ptr::null_mut());
+    }
+
+    fn reap_recordings(&mut self, commands: Handle) {
+        self.submitted_sessions.retain_mut(|old| {
+            if let Some(i) = old
+                .commands
+                .iter()
+                .position(|&recorded| recorded == commands)
+            {
+                unsafe { rsf_core_srvk_session_retire(old.session, commands) };
+                old.commands.swap_remove(i);
+            }
+            !old.commands.is_empty()
+                || unsafe { rsf_core_srvk_session_close(old.session) } != backend_result::OK
+        });
     }
 
     /// Retires the current session after its frames: the presenter's drain, then retire().
@@ -806,12 +846,14 @@ unsafe extern "C" fn rsf_vkhost_present(owner: Handle, info: *const c_void) -> i
 
 #[unsafe(no_mangle)]
 extern "C" fn rsf_vkhost_recording_begin(commands: Handle) {
-    let state = state();
+    let mut state = state();
     if SR_BUILT {
         state.capture.retire(commands);
     }
     // The engine reports the recycled recording only after its previous use retired.
     unsafe { rsf_core_srvk_session_retire(state.sr, commands) };
+    state.sr_commands.retain(|&recorded| recorded != commands);
+    state.reap_recordings(commands);
 }
 
 #[unsafe(no_mangle)]
@@ -1014,7 +1056,7 @@ const PENDING: i32 = 1;
 /// build their pipelines at creation (the FSR4 split by warming its DX12 bridge). DLSS creates its
 /// feature at its first evaluate through Streamline, which stays on this thread.
 fn prepared(backend: u32) -> bool {
-    (RSF_SR_FSR2..=RSF_SR_XESS).contains(&backend)
+    (RSF_SR_DLSS..=RSF_SR_XESS).contains(&backend)
 }
 
 /// What an SR session is opened for; a change to any part retires it.
@@ -1052,6 +1094,7 @@ impl Drop for Staged {
 
 /// What opening a session needs, copied from the pass: the worker runs while the engine moves on.
 struct Recipe {
+    dlss: Option<Result<Box<crate::vulkan_dlss_sr::Owner>, i32>>,
     setup: rsf_srvk_setup,
     directory: CString,
     fsr4: CString,
@@ -1068,6 +1111,7 @@ unsafe impl Send for Recipe {}
 impl Recipe {
     fn open(self) -> Staged {
         let Recipe {
+            dlss,
             mut setup,
             directory,
             fsr4,
@@ -1078,14 +1122,24 @@ impl Recipe {
         let backend = setup.backend;
         let started = std::time::Instant::now();
         let mut session = ptr::null_mut();
-        let result = unsafe {
-            linked::open(
-                &setup,
-                handoff.as_ref().map_or(ptr::null(), ptr::from_ref),
-                fsr4.as_ptr(),
-                preset,
-                &mut session,
-            )
+        let result = if let Some(dlss) = dlss {
+            match dlss.and_then(|owner| crate::vulkan_sr::finish_dlss(owner, setup, preset)) {
+                Ok(owner) => {
+                    session = linked::prepared_native(owner);
+                    backend_result::OK
+                }
+                Err(result) => result,
+            }
+        } else {
+            unsafe {
+                linked::open(
+                    &setup,
+                    handoff.as_ref().map_or(ptr::null(), ptr::from_ref),
+                    fsr4.as_ptr(),
+                    preset,
+                    &mut session,
+                )
+            }
         };
         defer(
             format!(
@@ -1120,6 +1174,12 @@ impl Sr<'_> {
         // A failed open, a new SR request, another resolved provider, another device or an output
         // other than the last reported pass's retires the session.
         let state = &mut *self.state;
+        if !state.submitted_sessions.is_empty()
+            && state.sr_device != self.packet.device
+            && !state.retire_current()
+        {
+            return self.record(None, backend_result::NOT_READY, false);
+        }
         let stale = !state.sr_ready
             || state.generation != state.sr_generation
             || backend != state.sr_backend
@@ -1149,7 +1209,10 @@ impl Sr<'_> {
                 && state.sr_device == self.packet.device
                 && (state.status.output_width, state.status.output_height) == output;
             if result != backend_result::OK && !serves {
-                if !state.sr.is_null() && !state.retire_current() {
+                if !state.sr.is_null()
+                    && state.sr_device != self.packet.device
+                    && !state.retire_current()
+                {
                     return self.record(None, backend_result::NOT_READY, false);
                 }
                 let result = if result == PENDING {
@@ -1167,8 +1230,12 @@ impl Sr<'_> {
                 ));
                 state.retiring.push(preparation);
             }
-            if !state.sr.is_null() && stale && !state.retire_current() {
-                return self.record(None, backend_result::NOT_READY, false);
+            if !state.sr.is_null() && stale {
+                if state.sr_device == self.packet.device {
+                    state.replace_on_device();
+                } else if !state.retire_current() {
+                    return self.record(None, backend_result::NOT_READY, false);
+                }
             }
         }
         let state = &mut *self.state;
@@ -1273,6 +1340,8 @@ impl Sr<'_> {
                 request.backend, request.output.0, request.output.1
             ));
             let recipe = Recipe {
+                dlss: (request.backend == RSF_SR_DLSS)
+                    .then(|| crate::vulkan_sr::begin_dlss(&recipe_setup)),
                 setup: recipe_setup,
                 directory: state.directory.clone(),
                 fsr4: state.fsr4.clone(),
@@ -1294,8 +1363,15 @@ impl Sr<'_> {
         };
         say(state, preparation.lines());
         // The current session may have recorded frames: it retires before the new one serves.
-        if !preparation.finished() || (!state.sr.is_null() && !state.retire_current()) {
+        let Some(result) = preparation.inspect(|candidate| candidate.result) else {
             return PENDING;
+        };
+        if result == backend_result::OK && !state.sr.is_null() {
+            if state.sr_device == packet.device {
+                state.replace_on_device();
+            } else if !state.retire_current() {
+                return PENDING;
+            }
         }
         let Some((_, preparation)) = state.preparing.take() else {
             return PENDING;
@@ -1410,6 +1486,13 @@ impl Sr<'_> {
                 &mut next,
             )
         };
+        if !owner.is_null() {
+            for commands in [self.commands, next] {
+                if !commands.is_null() && !self.state.sr_commands.contains(&commands) {
+                    self.state.sr_commands.push(commands);
+                }
+            }
+        }
         self.commands = next;
         if !self.continuation.is_null() {
             unsafe { self.continuation.write(next) };

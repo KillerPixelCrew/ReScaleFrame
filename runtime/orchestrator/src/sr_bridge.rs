@@ -121,6 +121,10 @@ struct PendingWarmUp {
     _resources: [Option<IUnknown>; 4],
     _target: IUnknown,
     _commands: Commands,
+    completion: SubmissionFence,
+}
+
+struct SubmissionFence {
     fence: IUnknown,
     event: Owned,
     // Whether a signal of 1 on `fence` is queued behind the list. Without one, the fence value
@@ -128,7 +132,7 @@ struct PendingWarmUp {
     signaled: bool,
 }
 
-impl PendingWarmUp {
+impl SubmissionFence {
     // How the dispatch ended once its own fence, signalled behind its list on `queue`, reaches 1
     // or the device is removed; None while it runs. A failed first signal is retried here: the
     // queue runs nothing else while a warm-up is pending, so a retried signal follows the list.
@@ -443,7 +447,10 @@ impl Bridge {
         let Some(pending) = &mut self.warm_up else {
             return true;
         };
-        let Some(state) = pending.retired(&self.queue, &self.device12, timeout_ms) else {
+        let Some(state) = pending
+            .completion
+            .retired(&self.queue, &self.device12, timeout_ms)
+        else {
             return false;
         };
         self.warm_up = None;
@@ -815,9 +822,11 @@ fn dispatch_warm_up(
                 _resources: resources,
                 _target: target,
                 _commands: commands,
-                fence,
-                event,
-                signaled,
+                completion: SubmissionFence {
+                    fence,
+                    event,
+                    signaled,
+                },
             });
         }
     } else if result == OK {
@@ -854,12 +863,57 @@ pub(crate) unsafe fn warm_up_session(
         log,
     );
     while let Some(waiting) = &mut pending {
-        if let Some(state) = waiting.retired(&queue, &device12, WARM_UP_TIMEOUT_MS) {
+        if let Some(state) = waiting
+            .completion
+            .retired(&queue, &device12, WARM_UP_TIMEOUT_MS)
+        {
             log.say(&format!("SR warm-up GPU work {state}"));
             pending = None;
         }
     }
     result
+}
+
+// The closure owns all tagged resources through this call. No allocator, list, resource or
+// private registration is handed off until this queue finishes or its device is removed.
+#[cfg(not(test))]
+pub(crate) fn record_private_list(device: &IUnknown, record: impl FnOnce(Handle) -> i32) -> i32 {
+    let Some(queue) = owned_com(unsafe { native::create_queue(com(device)) }) else {
+        return INIT_FAILED;
+    };
+    let Some(commands) = create_commands(device) else {
+        return INIT_FAILED;
+    };
+    let Some(fence) = owned_com(unsafe { native::create_fence(com(device)) }) else {
+        return INIT_FAILED;
+    };
+    let Some(event) = Owned::new(unsafe { native::create_event() }, native::close_event) else {
+        return INIT_FAILED;
+    };
+    let list = com(&commands.list);
+    if unsafe { native::reset_commands(com(&commands.allocator), list) } == 0 {
+        return INIT_FAILED;
+    }
+    let result = record(list);
+    if unsafe { native::submit(com(&queue), list) } == 0 {
+        return FEATURE_FAILED;
+    }
+    let mut submitted = SubmissionFence {
+        fence,
+        event,
+        signaled: false,
+    };
+    while submitted
+        .retired(&queue, device, WARM_UP_TIMEOUT_MS)
+        .is_none()
+    {
+        std::thread::yield_now();
+    }
+    if unsafe { native::device_ready(com(device)) } == 0 {
+        FEATURE_FAILED
+    } else {
+        result
+    }
 }
 fn create_commands(device12: &IUnknown) -> Option<Commands> {
     let (mut allocator, mut list) = (ptr::null_mut(), ptr::null_mut());

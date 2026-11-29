@@ -104,18 +104,22 @@ struct Rig {
 }
 
 impl Rig {
-    fn create(require_nvidia: bool, with_exposure: bool) -> Option<Self> {
+    fn adapter(require_nvidia: bool) -> Option<windows::Win32::Graphics::Dxgi::IDXGIAdapter> {
         let factory = unsafe { CreateDXGIFactory::<IDXGIFactory>() }.ok()?;
         let mut index = 0;
-        let adapter = loop {
+        loop {
             let adapter = unsafe { factory.EnumAdapters(index) }.ok()?;
             if !require_nvidia
                 || unsafe { adapter.GetDesc() }.is_ok_and(|desc| desc.VendorId == 0x10de)
             {
-                break adapter;
+                return Some(adapter);
             }
             index += 1;
-        };
+        }
+    }
+
+    fn create(require_nvidia: bool, with_exposure: bool) -> Option<Self> {
+        let adapter = Self::adapter(require_nvidia)?;
         let (device, context) = rsf_test_support::d3d11_device_on(
             Some(&adapter),
             D3D_DRIVER_TYPE_UNKNOWN,
@@ -242,7 +246,7 @@ impl Rig {
         unsafe { self.context.Flush() };
     }
 
-    fn start(&self, runtime: &Runtime, root: &CStr, backend: u32) -> bool {
+    fn start(&self, runtime: &Runtime, root: &CStr, backend: u32, with_dlss: bool) -> bool {
         let directory = |suffix: &[u8]| {
             let mut path = root.to_bytes().to_vec();
             path.extend_from_slice(suffix);
@@ -254,7 +258,7 @@ impl Rig {
         let mut setup: Setup = unsafe { std::mem::zeroed() };
         setup.struct_size = size_of::<Setup>() as u32;
         setup.abi_version = RSF_DLSS_PIPELINE_ABI_VERSION;
-        setup.streamline_directory_utf8 = if backend == DLSS {
+        setup.streamline_directory_utf8 = if with_dlss {
             streamline.as_ptr()
         } else {
             null()
@@ -283,6 +287,63 @@ impl Rig {
         }
         result == 0
     }
+}
+
+fn private_d3d12(root: &CStr) -> i32 {
+    use crate::sys::{RSF_DLSS_ABI_VERSION, rsf_dlss_setup, rsf_sr12_setup};
+    use rsf_game_sys::{RSF_GAME_CAMERA_ABI_VERSION, rsf_camera_frame, rsf_game_render_pass};
+    let Some(adapter) = Rig::adapter(true) else {
+        return 77;
+    };
+    let Ok(device) = rsf_test_support::d3d12_device(&adapter) else {
+        return 77;
+    };
+    let directory = CString::new([root.to_bytes(), br"\streamline"].concat()).unwrap();
+    let interposer = CString::new([directory.as_bytes(), br"\sl.interposer.dll"].concat()).unwrap();
+    let setup = rsf_sr12_setup {
+        struct_size: size_of::<rsf_sr12_setup>() as u32,
+        abi_version: 2,
+        backend: DLSS,
+        device: device.as_raw(),
+        output_width: WIDTH,
+        output_height: HEIGHT,
+        inverted_depth: 1,
+        dlss: rsf_dlss_setup {
+            struct_size: size_of::<rsf_dlss_setup>() as u32,
+            abi_version: RSF_DLSS_ABI_VERSION,
+            interposer_path_utf8: interposer.as_ptr(),
+            plugin_directory_utf8: directory.as_ptr(),
+            engine_version_utf8: c"RSF device fixture".as_ptr(),
+            project_id_utf8: c"a3ed1f08-3542-4698-b85c-e1a9908e861a".as_ptr(),
+            require_signature: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut pass = rsf_game_render_pass {
+        source_frame_id: 1,
+        camera_valid: 1,
+        ..Default::default()
+    };
+    let camera = &mut pass.camera;
+    camera.struct_size = size_of::<rsf_camera_frame>() as u32;
+    camera.abi_version = RSF_GAME_CAMERA_ABI_VERSION;
+    camera.near_plane = 0.1;
+    camera.far_plane = 1000.;
+    camera.vertical_fov_radians = 1.;
+    camera.depth_inverted = 1;
+    camera.frame_time_seconds = 1. / 60.;
+    (camera.render_width, camera.render_height) = (WIDTH, HEIGHT);
+    (camera.output_width, camera.output_height) = (WIDTH, HEIGHT);
+    for i in [0, 5, 10, 15] {
+        camera.clip_to_previous_clip[i] = 1.;
+        camera.view_to_clip[i] = 1.;
+        camera.clip_to_view[i] = 1.;
+        camera.view_to_world[i] = 1.;
+    }
+    let result = crate::render_host::device_fixture_prepare(&setup, &pass);
+    println!("Standalone D3D12 DLSS private queue allocation result {result}");
+    i32::from(result != 0)
 }
 
 fn warm_up(rig: &mut Rig, runtime: &Runtime) -> bool {
@@ -331,13 +392,22 @@ fn until_settled(
     }
 }
 
-fn measure_switches(rig: &mut Rig, runtime: &Runtime, baseline: bool, failures: &mut u32) {
+fn measure_switches(
+    rig: &mut Rig,
+    runtime: &Runtime,
+    switches: &[u32],
+    baseline: bool,
+    failures: &mut u32,
+) {
     check!(failures, warm_up(rig, runtime));
     let mut first_select = 0.0;
-    for backend in SWITCHES {
+    for &backend in switches {
         let start = Instant::now();
         let mut result = unsafe { (runtime.select)(backend, null_mut(), null_mut()) };
         let select_ms = milliseconds(start);
+        if !baseline {
+            check!(failures, result == PENDING);
+        }
         let mut preparing_worst = 0.0;
         if result == PENDING {
             let (committed, preparing_ms, worst) = until_settled(rig, runtime, backend, failures);
@@ -385,7 +455,7 @@ fn measure_switches(rig: &mut Rig, runtime: &Runtime, baseline: bool, failures: 
             check!(failures, first_ms < 250.0 && later_ms < 250.0);
         }
     }
-    if !baseline {
+    if !baseline && switches.first() == Some(&FSR4) {
         println!("SELECT first FSR4 select {first_select:.0} ms");
     }
 }
@@ -394,7 +464,7 @@ fn measure_switches(rig: &mut Rig, runtime: &Runtime, baseline: bool, failures: 
 unsafe extern "C" fn rsf_sr_backend_switch_fixture(argc: i32, argv: *const *const c_char) -> i32 {
     if argc < 3 {
         println!(
-            "usage: sr_backend_switch_device <vendor root> baseline|select|select+exposure|fsr3-start"
+            "usage: sr_backend_switch_device <vendor root> baseline|select|select+exposure|fsr3-start|dlss-cold|dlss12-cold"
         );
         return 77;
     }
@@ -408,12 +478,16 @@ unsafe extern "C" fn rsf_sr_backend_switch_fixture(argc: i32, argv: *const *cons
         Some(mode) => (mode, true),
         None => (mode, false),
     };
-    let alternate_start = mode == b"fsr3-start";
+    let cold_dlss = mode == b"dlss-cold";
+    if mode == b"dlss12-cold" {
+        return private_d3d12(root);
+    }
+    let alternate_start = mode == b"fsr3-start" || cold_dlss;
     if !alternate_start && mode != b"baseline" && mode != b"select" {
         println!("unknown mode {}", String::from_utf8_lossy(mode));
         return 2;
     }
-    let Some(mut rig) = Rig::create(!alternate_start, exposure) else {
+    let Some(mut rig) = Rig::create(!alternate_start || cold_dlss, exposure) else {
         println!("SKIP: no matching D3D11 adapter");
         return 77;
     };
@@ -421,7 +495,12 @@ unsafe extern "C" fn rsf_sr_backend_switch_fixture(argc: i32, argv: *const *cons
         eprintln!("could not load the Runtime DLL or its D3D11 SR exports");
         return 1;
     };
-    if !rig.start(&runtime, root, if alternate_start { FSR3 } else { DLSS }) {
+    if !rig.start(
+        &runtime,
+        root,
+        if alternate_start { FSR3 } else { DLSS },
+        !alternate_start || cold_dlss,
+    ) {
         return if alternate_start { 1 } else { 77 };
     }
     let mut failures = 0;
@@ -436,8 +515,11 @@ unsafe extern "C" fn rsf_sr_backend_switch_fixture(argc: i32, argv: *const *cons
             pipeline.backend == FSR3 && pipeline.requested_backend == FSR3
         );
         check!(tally, warm_up(&mut rig, &runtime));
+        if cold_dlss {
+            measure_switches(&mut rig, &runtime, &[DLSS], false, tally);
+        }
     } else {
-        measure_switches(&mut rig, &runtime, mode == b"baseline", tally);
+        measure_switches(&mut rig, &runtime, &SWITCHES, mode == b"baseline", tally);
     }
     check!(tally, (unsafe { (runtime.stop)() }) == 0);
     i32::from(failures != 0)

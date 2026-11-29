@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 use crate::allocate_handle;
 use crate::frame_capture_vk::sr_capture_inputs;
-use rsf_game_sys::backend_result::{INIT_FAILED, INVALID_ARGUMENT, MISSING_ENTRY_POINT, NOT_READY};
+use rsf_game_sys::backend_result::{INIT_FAILED, INVALID_ARGUMENT, MISSING_ENTRY_POINT};
 mod commands;
 mod leaves;
 
@@ -19,7 +19,6 @@ use crate::sys::{RSF_SLVK_ABI_VERSION, rsf_slvk_call, rsf_slvk_callback};
 use crate::sys::{rsf_slvk_sdk_constants, rsf_vkdlss_options};
 use crate::sys::{rsf_srvk_frame, rsf_srvk_image, rsf_srvk_setup};
 use crate::vulkan_fg_resources::Image as rsf_vkfg_image;
-use crate::vulkan_ownership::Claim;
 use crate::vulkan_sr::{
     GENERAL, History, R32_FLOAT, RG16_FLOAT, RGBA16_FLOAT, SAMPLED_USAGE, SHADER_READ,
     STORAGE_USAGE, TRANSFER_DST_USAGE, TRANSFER_SRC_USAGE,
@@ -28,7 +27,6 @@ use crate::vulkan_streamline_camera::{camera_constants, rsf_slvk_sdk_header};
 use rsf_game_sys::rsf_frame_record;
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::atomic::AtomicBool;
 
 /// The owner's private images.
 #[repr(C)]
@@ -135,10 +133,7 @@ pub(super) fn slvk_call(
     }
 }
 
-static OCCUPIED: AtomicBool = AtomicBool::new(false);
-
 pub(super) struct Owner {
-    _claim: Claim,
     platform: &'static Platform,
     native: *mut c_void,
     dispatch: Option<Dispatch>,
@@ -371,16 +366,14 @@ unsafe extern "C" fn evaluate(_: *mut c_void, token: usize, user: *mut c_void) -
 }
 
 impl Owner {
-    pub(super) fn create(
+    pub(super) fn begin(
         platform: &'static Platform,
         setup: &rsf_srvk_setup,
     ) -> Result<Box<Self>, i32> {
         let mode = *SDK_MODES
             .get(setup.quality as usize)
             .ok_or(INVALID_ARGUMENT)?;
-        let claim = Claim::acquire(&OCCUPIED).ok_or(NOT_READY)?;
         let raw = allocate_handle(Self {
-            _claim: claim,
             platform,
             native: ptr::null_mut(),
             dispatch: None,
@@ -417,16 +410,28 @@ impl Owner {
         }
         owner.width = init.width;
         owner.height = init.height;
+        Ok(owner)
+    }
+
+    pub(super) fn finish(mut self: Box<Self>, setup: &rsf_srvk_setup) -> Result<Box<Self>, i32> {
+        let platform = self.platform;
         let dispatch = Dispatch::load(setup).ok_or(MISSING_ENTRY_POINT)?;
-        let result = unsafe { (platform.prepare)(owner.native) };
+        let result = unsafe { (platform.prepare)(self.native) };
         if result != 0 {
             return Err(result);
         }
-        owner.dispatch = Some(dispatch);
-        if owner.width == 0 || owner.height == 0 || !owner.allocate(setup) {
+        self.dispatch = Some(dispatch);
+        if self.width == 0 || self.height == 0 || !self.allocate(setup) {
             return Err(INIT_FAILED);
         }
-        Ok(owner)
+        Ok(self)
+    }
+
+    pub(super) fn create(
+        platform: &'static Platform,
+        setup: &rsf_srvk_setup,
+    ) -> Result<Box<Self>, i32> {
+        Self::begin(platform, setup)?.finish(setup)
     }
 
     pub(super) fn plan(&self) -> [u32; 2] {

@@ -217,6 +217,7 @@ impl Route {
 
 /// What slInit borrows from the session through SDK shutdown.
 struct InitStrings {
+    application: sdk::ApplicationStrings,
     plugin_paths: [*const u16; 1],
     feature: u32,
 }
@@ -250,6 +251,82 @@ impl Drop for Session {
 unsafe impl Send for Session {}
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
+// An unpublished standalone registration. Only worker preparations touch its SDK until
+// installation; the live Present path sees no session and obtains no frame token for it.
+#[derive(Default)]
+pub(super) struct Standby(Mutex<StandbyState>);
+
+#[derive(Default)]
+enum StandbyState {
+    #[default]
+    Empty,
+    Ready(Box<Session>),
+    Installed,
+}
+
+impl Standby {
+    pub(super) unsafe fn plan(&self, setup: &Setup, device: Handle, plan: &mut Plan) -> i32 {
+        let mut state = crate::sync::lock(&self.0);
+        if matches!(*state, StandbyState::Empty) {
+            let mut session = match unsafe { open_standalone(setup) } {
+                Ok(session) => Box::new(session),
+                Err(result) => return result,
+            };
+            let mut result = unsafe { bind_standalone(&mut session, device) };
+            if result == OK {
+                let mut support: Support = unsafe { std::mem::zeroed() };
+                support.struct_size = size_of::<Support>() as u32;
+                result = unsafe { support_of(&session, &mut support) };
+                if result == OK && support.supported == 0 {
+                    result = NOT_SUPPORTED;
+                }
+            }
+            if result != OK {
+                close_unpublished(session);
+                return result;
+            }
+            *state = StandbyState::Ready(session);
+        }
+        match &*state {
+            StandbyState::Ready(session) => unsafe { plan_for(session, plan) },
+            _ => NOT_READY,
+        }
+    }
+
+    pub(super) fn install(&self) -> Option<bool> {
+        let mut candidate = self.0.try_lock().ok()?;
+        let mut active = SESSION.try_lock().ok()?;
+        if active.is_some() {
+            return Some(false);
+        }
+        let StandbyState::Ready(session) =
+            std::mem::replace(&mut *candidate, StandbyState::Installed)
+        else {
+            return Some(false);
+        };
+        *active = Some(*session);
+        Some(true)
+    }
+}
+
+fn close_unpublished(session: Box<Session>) {
+    // No evaluation occurred, so this registration has no queued feature work. Preserve a
+    // failed SDK shutdown's module and configuration just as the published owner does.
+    if unsafe { session.entries.shutdown.expect("owned entry")() } != RESULT_OK {
+        std::mem::forget(session);
+    }
+}
+
+impl Drop for Standby {
+    fn drop(&mut self) {
+        if let StandbyState::Ready(session) =
+            std::mem::take(self.0.get_mut().unwrap_or_else(|e| e.into_inner()))
+        {
+            close_unpublished(session);
+        }
+    }
+}
+
 /// Resolves the interposer's entries and initializes Streamline for D3D11 DLSS SR.
 fn start_owned(
     module: &SdkModule,
@@ -271,6 +348,7 @@ fn start_owned(
     if has_plugins {
         strings.plugin_paths[0] = plugins;
     }
+    let [engine_version, project] = strings.application.pointers();
     let preferences = Preferences {
         base: PREFERENCES,
         show_console: 0,
@@ -288,8 +366,8 @@ fn start_owned(
         num_features: 1,
         application_id: setup.application_id,
         engine: crate::streamline_policy::engine_type(setup.engine),
-        engine_version: setup.engine_version_utf8,
-        project: setup.project_id_utf8,
+        engine_version,
+        project,
         render_api: RENDER_API_D3D11,
         ..Default::default()
     };
@@ -321,6 +399,16 @@ unsafe fn rsf_core_dlss_streamline_load(setup: *const Setup) -> i32 {
     if let Some(session) = state.as_ref() {
         return session.shutdown_failure.unwrap_or(OK);
     }
+    match unsafe { open_standalone(setup) } {
+        Ok(session) => {
+            *state = Some(session);
+            OK
+        }
+        Err(result) => result,
+    }
+}
+
+unsafe fn open_standalone(setup: &Setup) -> Result<Session, i32> {
     if sdk::interposer_loaded() {
         if let Some(log) = setup.log
             && let Some(_output) = Output::try_enter()
@@ -329,16 +417,16 @@ unsafe fn rsf_core_dlss_streamline_load(setup: *const Setup) -> i32 {
                 log(setup.log_user, c"D3D11 DLSS cannot initialize over an existing Streamline owner; use the shared D3D12 host".as_ptr());
             }
         }
-        return INIT_FAILED;
+        return Err(INIT_FAILED);
     }
     let Some(path) = (unsafe { wide_path(setup.interposer_path_utf8) }) else {
-        return INVALID_ARGUMENT;
+        return Err(INVALID_ARGUMENT);
     };
     let log = crate::input_dump::Log::new(setup.log, setup.log_user);
     let Some(module) = SdkModule::adopt_system(unsafe {
         sdk::load_interposer(path.as_ptr(), setup.require_signature != 0, &log)
     }) else {
-        return LOAD_FAILED;
+        return Err(LOAD_FAILED);
     };
     let directories = unsafe {
         [
@@ -350,14 +438,12 @@ unsafe fn rsf_core_dlss_streamline_load(setup: *const Setup) -> i32 {
         .each_ref()
         .map(|directory| directory.as_deref().map_or(null(), <[u16]>::as_ptr));
     let mut strings = Box::new(InitStrings {
+        application: unsafe { sdk::ApplicationStrings::copy(setup) },
         plugin_paths: [null()],
         feature: 0,
     });
-    let entries = match start_owned(&module, setup, &mut strings, plugins, logs) {
-        Ok(entries) => entries,
-        Err(result) => return result,
-    };
-    *state = Some(Session {
+    let entries = start_owned(&module, setup, &mut strings, plugins, logs)?;
+    Ok(Session {
         entries,
         features: Features::default(),
         route: Route::Owned(None),
@@ -367,8 +453,7 @@ unsafe fn rsf_core_dlss_streamline_load(setup: *const Setup) -> i32 {
         _strings: strings,
         _module: Some(module),
         _directories: directories,
-    });
-    OK
+    })
 }
 
 unsafe fn rsf_core_dlss_streamline_share_host(host: Handle, log: Log, user: Handle) -> i32 {
@@ -423,6 +508,7 @@ unsafe fn rsf_core_dlss_streamline_share_host(host: Handle, log: Log, user: Hand
         present_entries: None,
         shutdown_failure: None,
         _strings: Box::new(InitStrings {
+            application: Default::default(),
             plugin_paths: [null()],
             feature: 0,
         }),
@@ -448,6 +534,10 @@ unsafe fn rsf_core_dlss_streamline_set_device(device: Handle) -> i32 {
     let Some(session) = state.as_mut().filter(|session| session.active()) else {
         return NOT_READY;
     };
+    unsafe { bind_standalone(session, device) }
+}
+
+unsafe fn bind_standalone(session: &mut Session, device: Handle) -> i32 {
     let Some(set_device) = session.entries.set_d3d_device else {
         return FEATURE_FAILED;
     };
@@ -489,6 +579,10 @@ unsafe fn rsf_core_dlss_streamline_support(out: *mut Support) -> i32 {
     let Some(session) = state.as_ref().filter(|session| session.active()) else {
         return NOT_READY;
     };
+    unsafe { support_of(session, out) }
+}
+
+unsafe fn support_of(session: &Session, out: *mut Support) -> i32 {
     let Some(device) = session.route.device() else {
         return NOT_READY;
     };
@@ -553,6 +647,19 @@ pub(crate) unsafe fn rsf_dlss_plan_render_size(plan: *mut Plan) -> i32 {
     if !unsafe { has_capacity(plan) } {
         return INVALID_ARGUMENT;
     }
+    let Ok(state) = SESSION.try_lock() else {
+        return NOT_READY;
+    };
+    let Some(session) = state.as_ref().filter(|session| session.active()) else {
+        return NOT_READY;
+    };
+    unsafe { plan_for(session, plan) }
+}
+
+unsafe fn plan_for(session: &Session, plan: *mut Plan) -> i32 {
+    let Some(optimal) = session.features.optimal else {
+        return NOT_READY;
+    };
     // The caller only needs to initialize the inputs.
     let (width, height, quality) = unsafe {
         (
@@ -564,16 +671,6 @@ pub(crate) unsafe fn rsf_dlss_plan_render_size(plan: *mut Plan) -> i32 {
     if width == 0 || height == 0 {
         return INVALID_ARGUMENT;
     }
-    let Ok(state) = SESSION.try_lock() else {
-        return NOT_READY;
-    };
-    let Some(optimal) = state
-        .as_ref()
-        .filter(|session| session.active())
-        .and_then(|session| session.features.optimal)
-    else {
-        return NOT_READY;
-    };
     let options = sdk::plan_options(&dimensions(quality, width, height));
     let mut sizes = sdk::dlss_optimal();
     let result = unsafe { optimal(&options, &mut sizes) };
@@ -794,6 +891,50 @@ unsafe fn rsf_core_dlss_streamline_evaluate(
     OK
 }
 
+fn drain_viewports(session: &Session) -> bool {
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_FENCE_FLAG_NONE, ID3D11Device5, ID3D11DeviceContext4, ID3D11Fence,
+    };
+    if session.applied.iter().all(Option::is_none) {
+        return true;
+    }
+    let host = session.route.host();
+    if !host.is_null() {
+        return unsafe { crate::streamline_host::drain(host.cast()) } == OK;
+    }
+    let Some(device) = session
+        .route
+        .device()
+        .and_then(|d| d.cast::<ID3D11Device5>().ok())
+    else {
+        return false;
+    };
+    let Ok(context) =
+        (unsafe { device.GetImmediateContext() }).and_then(|c| c.cast::<ID3D11DeviceContext4>())
+    else {
+        return false;
+    };
+    let mut fence: Option<ID3D11Fence> = None;
+    if unsafe { device.CreateFence(0, D3D11_FENCE_FLAG_NONE, &mut fence) }.is_err() {
+        return unsafe { device.GetDeviceRemovedReason() }.is_err();
+    }
+    let Some(fence) = fence else {
+        return false;
+    };
+    if unsafe { context.Signal(&fence, 1) }.is_err() {
+        return unsafe { device.GetDeviceRemovedReason() }.is_err();
+    }
+    unsafe { context.Flush() };
+    let start = std::time::Instant::now();
+    while unsafe { fence.GetCompletedValue() } == 0 {
+        if start.elapsed().as_secs() >= 10 {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    true
+}
+
 pub(crate) unsafe fn rsf_dlss_release_viewport(slot: u32) -> i32 {
     if slot >= 2 {
         return INVALID_ARGUMENT;
@@ -804,15 +945,17 @@ pub(crate) unsafe fn rsf_dlss_release_viewport(slot: u32) -> i32 {
     let Some(session) = state.as_mut().filter(|session| session.active()) else {
         return NOT_READY;
     };
-    let host = session.route.host();
-    if !host.is_null() && unsafe { crate::streamline_host::drain(host.cast()) } != OK {
+    if session.applied[slot as usize].is_none() {
+        return OK;
+    }
+    if !drain_viewports(session) {
         return FEATURE_FAILED;
     }
-    session.applied[slot as usize] = None;
     let Some(free) = session.entries.free_resources else {
         return FEATURE_FAILED;
     };
     if unsafe { free(FEATURE_DLSS, &viewport(slot)) } == RESULT_OK {
+        session.applied[slot as usize] = None;
         OK
     } else {
         FEATURE_FAILED
@@ -831,6 +974,10 @@ unsafe fn rsf_core_dlss_streamline_shutdown() -> i32 {
     };
     if let Some(failure) = session.shutdown_failure {
         return failure;
+    }
+    if !drain_viewports(session) {
+        session.shutdown_failure = Some(FEATURE_FAILED);
+        return FEATURE_FAILED;
     }
     if matches!(&session.route, Route::Owned(_)) {
         let stopped = match session.entries.shutdown {

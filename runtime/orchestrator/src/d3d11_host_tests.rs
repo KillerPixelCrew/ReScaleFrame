@@ -682,13 +682,14 @@ fn a_pending_backend_plans_the_active_one_until_the_pipeline_commits() {
     PIPELINE.set((4, 4, 0, [24, 24]));
     fixture.evaluate();
     assert_eq!(plan(&fixture), (1, 4, 24));
-    // A refused preparation plans nothing, as a refused selection does.
+    // A refused replacement leaves the previous reconstruction and its plan active.
     fixture.host.shared().desired.sr_backend = 5;
     fixture.evaluate();
     assert_eq!(plan(&fixture), (1, 4, 24));
     PIPELINE.set((4, 5, -7, [24, 24]));
     fixture.evaluate();
-    assert_eq!(plan(&fixture).0, 0);
+    assert_eq!(plan(&fixture), (1, 4, 24));
+    assert_eq!(fixture.host.shared().report.effective_backend, 4);
 }
 
 // Skyrim's 28 Nov run ended after an owner transfer with nothing to say whether a scene was ever

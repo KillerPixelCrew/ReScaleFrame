@@ -610,6 +610,41 @@ fn create_with(setup: &Setup) -> (i32, *mut Sr12) {
     (result, owner)
 }
 
+#[test]
+fn dlss_preparation_builds_graphics_without_touching_the_sdk_and_transfers_ownership_once() {
+    let scene = Scene::new((960, 540), (1920, 1080));
+    let mut setup = scene.setup(RSF_SR_DLSS, 2, (1920, 1080));
+    let plan = unsafe { DlssPlan::begin(&setup) }.unwrap();
+    assert_eq!(plan.extent, (960, 540));
+    (setup.render_width, setup.render_height) = plan.extent;
+    take_events();
+    let mut raw = ptr::null_mut();
+    assert_eq!(unsafe { build_dlss_resources(&setup, &mut raw) }, OK);
+    let allocations = take_events();
+    assert!(!allocations.is_empty());
+    assert!(allocations.iter().all(|call| !call.starts_with("dlss-")));
+    unsafe {
+        plan.attach(raw.cast());
+        rsf_core_sr12_destroy(raw.cast());
+    }
+    assert_eq!(
+        take_events()
+            .iter()
+            .filter(|call| *call == "dlss-destroy")
+            .count(),
+        1
+    );
+    let abandoned = unsafe { DlssPlan::begin(&setup) }.unwrap();
+    drop(abandoned);
+    assert_eq!(
+        take_events()
+            .iter()
+            .filter(|call| *call == "dlss-destroy")
+            .count(),
+        1
+    );
+}
+
 fn position(events: &[String], prefix: &str) -> usize {
     events
         .iter()

@@ -26,6 +26,15 @@ static ROUTES: Routes = Routes {
     fallback,
 };
 
+pub(crate) fn prepared_native(owner: Handle) -> *mut super::Session {
+    Box::into_raw(Box::new(super::Session {
+        route: &ROUTES.native,
+        owner,
+        ready: true,
+        split: false,
+    }))
+}
+
 unsafe extern "C" fn native_open(setup: &Setup, _: *const Handoff, out: &mut Handle) -> i32 {
     let mut owner = std::ptr::null_mut();
     let result = unsafe { rsf_srvk_create(setup, &mut owner) };

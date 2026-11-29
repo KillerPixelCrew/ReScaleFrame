@@ -698,6 +698,108 @@ unsafe fn create_gpu(
 }
 
 unsafe fn create(setup: *const Setup) -> Result<Sr12, i32> {
+    unsafe { create_parts(setup, None) }
+}
+
+// Called on the graphics owner. An unevaluated viewport and its registration stay on that
+// owner during preparation, including cancellation and a failed graphics allocation.
+pub(crate) struct DlssPlan {
+    context: Option<NonNull<c_void>>,
+    pub(crate) extent: (u32, u32),
+}
+
+impl Drop for DlssPlan {
+    fn drop(&mut self) {
+        if let Some(context) = self.context.take() {
+            unsafe { native::dlss_destroy(context.as_ptr().cast()) };
+        }
+    }
+}
+
+impl DlssPlan {
+    pub(crate) unsafe fn begin(setup: &Setup) -> Result<Self, i32> {
+        let (vendor, result, w, h) = unsafe {
+            open_vendor(
+                setup,
+                setup,
+                setup.abi_version == 2,
+                setup.external_exposure != 0,
+            )
+        };
+        let Vendor::Dlss(context) = vendor else {
+            return Err(if result == OK { INIT_FAILED } else { result });
+        };
+        let plan = Self {
+            context: Some(context),
+            extent: (w, h),
+        };
+        if result == OK { Ok(plan) } else { Err(result) }
+    }
+
+    pub(crate) unsafe fn attach(mut self, owner: *mut Sr12) {
+        unsafe { (*owner).native.vendor = Vendor::Dlss(self.context.take().unwrap()) };
+    }
+}
+
+pub(crate) unsafe fn build_dlss_resources(setup: *const Setup, out: *mut Handle) -> i32 {
+    let extent = unsafe { ((*setup).render_width, (*setup).render_height) };
+    match unsafe { create_parts(setup, Some(extent)) } {
+        Ok(owner) => {
+            unsafe { out.write(Box::into_raw(Box::new(owner)).cast()) };
+            OK
+        }
+        Err(result) => result,
+    }
+}
+
+// The graphics owner supplies a real view. Only a worker holding an unpublished standalone
+// registration may call this. Shared or engine-borrowed registrations always use live tokens.
+#[cfg(not(test))]
+pub(crate) unsafe fn preallocate_dlss(
+    owner: Handle,
+    camera: &rsf_camera_frame,
+    source: u64,
+) -> i32 {
+    let owner = unsafe { &*owner.cast::<Sr12>() };
+    let Vendor::Dlss(context) = owner.native.vendor else {
+        return INVALID_ARGUMENT;
+    };
+    let mut record: rsf_frame_record = unsafe { std::mem::zeroed() };
+    record.struct_size = size_of_val(&record) as u32;
+    record.abi_version = rsf_game_sys::RSF_GAME_FRAME_ABI_VERSION;
+    record.frame_id = source;
+    record.camera = *camera;
+    record.frame_time_ms = camera.frame_time_seconds * 1000.0;
+    (record.render_width, record.render_height) = (owner.width, owner.height);
+    (record.output_width, record.output_height) = (owner.output_width, owner.output_height);
+    let mut frame: rsf_sr_frame = unsafe { std::mem::zeroed() };
+    frame.struct_size = size_of_val(&frame) as u32;
+    frame.record = &record;
+    frame.motion_scale_x = 1.0;
+    frame.motion_scale_y = 1.0;
+    [frame.jitter_x, frame.jitter_y] = camera.jitter_pixels;
+    frame.view_space_to_meters = 1.0;
+    frame.pre_exposure = 1.0;
+    frame.reset = 1;
+    unsafe {
+        frame.color = owner.resource(owner.gpu.normalized[COLOR].as_raw(), false, 0);
+        frame.depth = owner.resource(owner.gpu.normalized[DEPTH].as_raw(), false, 0);
+        frame.motion = owner.resource(owner.gpu.normalized[MOTION].as_raw(), false, 0);
+        frame.output = owner.resource(raw(owner.gpu.output.as_ref()), true, 0);
+        if let Some(exposure) = &owner.gpu.exposure {
+            frame.exposure = owner.resource(exposure.as_raw(), false, 0);
+            (frame.exposure.width, frame.exposure.height) = (1, 1);
+        }
+    }
+    crate::sr_bridge::record_private_list(&owner.device, |list| unsafe {
+        owner.transition_inputs(list, UNORDERED_ACCESS, SHADER_READ);
+        let result = crate::dlss_native12::allocate_private(context.as_ptr().cast(), list, &frame);
+        owner.transition_inputs(list, SHADER_READ, UNORDERED_ACCESS);
+        result
+    })
+}
+
+unsafe fn create_parts(setup: *const Setup, planned_dlss: Option<(u32, u32)>) -> Result<Sr12, i32> {
     let Some((s, size)) = (unsafe { read_setup(setup) }) else {
         return Err(INVALID_ARGUMENT);
     };
@@ -739,10 +841,13 @@ unsafe fn create(setup: *const Setup) -> Result<Sr12, i32> {
     };
     let device = unsafe { com_ref::retain(s.device) };
     let external_exposure = abi2 && s.external_exposure != 0;
-    let (vendor, result, mut width, mut height) =
-        unsafe { open_vendor(setup, &s, abi2, external_exposure) };
+    let (vendor, result, mut width, mut height) = match planned_dlss {
+        Some((w, h)) => (Vendor::None, OK, w, h),
+        None => unsafe { open_vendor(setup, &s, abi2, external_exposure) },
+    };
     // A vendor that reports success must hand out its context.
-    let opened = s.backend == RSF_SR_NONE || !matches!(vendor, Vendor::None);
+    let opened =
+        planned_dlss.is_some() || s.backend == RSF_SR_NONE || !matches!(vendor, Vendor::None);
     native.vendor = vendor;
     if result != OK {
         return Err(result);

@@ -909,6 +909,39 @@ unsafe extern "C" fn rsf_srvk_create(setup: *const Setup, out: *mut Handle) -> i
     unsafe { rsf_core_srvk_create(platform(), setup, out) }
 }
 
+// SDK lookup and optimal-size query run under the shared session on the recording thread.
+// The worker receives a private owner and builds only Vulkan resources for that plan.
+pub(super) fn begin_dlss(setup: &Setup) -> Result<Box<crate::vulkan_dlss_sr::Owner>, i32> {
+    let result = unsafe { setup_admit(setup) };
+    if result != 0 {
+        return Err(result);
+    }
+    let ops = platform().and_then(|p| p.dlss).ok_or(NOT_COMPILED)?;
+    crate::vulkan_dlss_sr::Owner::begin(ops, setup)
+}
+
+pub(super) fn finish_dlss(
+    candidate: Box<crate::vulkan_dlss_sr::Owner>,
+    mut setup: Setup,
+    preset: u32,
+) -> Result<Handle, i32> {
+    let platform = platform().ok_or(NOT_COMPILED)?;
+    setup.runtime_directory_utf8 = ptr::null();
+    let mut owner = candidate.finish(&setup)?;
+    let result = owner.set_preset(preset);
+    if result != 0 {
+        return Err(result);
+    }
+    let render = owner.plan();
+    Ok(Box::into_raw(Box::new(Owner {
+        setup,
+        platform,
+        render,
+        backend: Backend::Dlss(owner),
+    }))
+    .cast())
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rsf_srvk_spatial_fallback(call: *const rsf_srvk_fallback) -> i32 {
     // Spatial recovery resolves its commands through the same guarded lookup.

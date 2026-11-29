@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: MIT
 use crate::d3d11_output_platform::{rsf_d3d11_output_child_device, rsf_d3d11_output_is_immediate};
 use crate::{
-    dlss_pipeline::exports::{
-        rsf_dlss_pipeline_on_frame, rsf_dlss_pipeline_output_texture,
-        rsf_dlss_pipeline_resize_output,
-    },
+    dlss_pipeline::exports::{rsf_dlss_pipeline_on_frame, rsf_dlss_pipeline_resize_output},
     graphics_d3d11::{rsf_d3d11_state_restore, rsf_d3d11_state_save},
     motion_decode::{
         rsf_motion_decode_create, rsf_motion_decode_destroy, rsf_motion_decode_run,
@@ -278,17 +275,27 @@ unsafe fn evaluate(context: *mut c_void, pass: *const Pass) -> i32 {
         return RESOURCE_FAILED;
     };
     unsafe { clear_predication(context) };
-    let resized = unsafe {
-        rsf_dlss_pipeline_resize_output(
-            output_width,
-            output_height,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
+    let extent = [output_width, output_height];
+    let output = match crate::dlss_pipeline::output_at_extent(extent) {
+        Some(output) => output,
+        None => {
+            let resized = unsafe {
+                rsf_dlss_pipeline_resize_output(
+                    output_width,
+                    output_height,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if resized != 0 {
+                return discard_history(SR, resized);
+            }
+            let Some(output) = crate::dlss_pipeline::output_at_extent(extent) else {
+                return discard_history(SR, RESOURCE_FAILED);
+            };
+            output
+        }
     };
-    if resized != 0 {
-        return discard_history(SR, resized);
-    }
 
     let textures = if unsafe { input_is_local(pass, depth_domains) } {
         [pass.color_input, pass.depth, pass.motion]
@@ -357,7 +364,7 @@ unsafe fn evaluate(context: *mut c_void, pass: *const Pass) -> i32 {
     if !unsafe {
         rsf_native_reinsert(
             context,
-            rsf_dlss_pipeline_output_texture(),
+            output.as_raw(),
             pass.color_output,
             pass.color_output_readable,
             &pass.output_rect,

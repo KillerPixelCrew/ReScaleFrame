@@ -139,6 +139,7 @@ impl Route {
 
 /// What slInit borrows from the registration through SDK shutdown.
 struct InitStrings {
+    application: sdk::ApplicationStrings,
     plugin_paths: [*const u16; 1],
     feature: u32,
     _directory: Vec<u16>,
@@ -204,12 +205,14 @@ impl DeviceRegistration {
             return Err(MISSING_ENTRY_POINT);
         }
         let mut strings = Box::new(InitStrings {
+            application: unsafe { sdk::ApplicationStrings::copy(setup) },
             plugin_paths: [directory.as_ptr()],
             feature: FEATURE_DLSS,
             _directory: directory,
         });
         let plugin_paths = strings.plugin_paths.as_mut_ptr();
         let feature = &raw const strings.feature;
+        let [engine_version, project] = strings.application.pointers();
         let owned = matches!(route, Route::Owned);
         let mut registration = Self {
             entries,
@@ -238,8 +241,8 @@ impl DeviceRegistration {
                 num_features: 1,
                 application_id: setup.application_id,
                 engine: crate::streamline_policy::engine_type(setup.engine),
-                engine_version: setup.engine_version_utf8,
-                project: setup.project_id_utf8,
+                engine_version,
+                project,
                 render_api: RENDER_API_D3D12,
                 ..Default::default()
             };
@@ -471,6 +474,28 @@ unsafe fn rsf_core_dlss_native12_evaluate(
     frame: *const Frame,
     engine_token: Handle,
 ) -> i32 {
+    unsafe { record_feature(context, list, frame, engine_token, false) }
+}
+
+pub(super) unsafe fn allocate_private(
+    context: *mut Context,
+    list: Handle,
+    frame: *const Frame,
+) -> i32 {
+    let context = unsafe { &*context };
+    if !matches!(context.registration.route, Route::Owned) {
+        return INVALID_ARGUMENT;
+    }
+    unsafe { record_feature(context, list, frame, null_mut(), true) }
+}
+
+unsafe fn record_feature(
+    context: &Context,
+    list: Handle,
+    frame: *const Frame,
+    engine_token: Handle,
+    allocate: bool,
+) -> i32 {
     let registration = &context.registration;
     if !engine_token.is_null() && !matches!(registration.route, Route::BorrowedEngine) {
         return INVALID_ARGUMENT;
@@ -481,7 +506,9 @@ unsafe fn rsf_core_dlss_native12_evaluate(
     }
     let frame = unsafe { &*frame };
     let record = unsafe { &*frame.record };
-    let frame_id = record.frame_id;
+    // The plugin's allocation entry reads frame zero. This registration is private and
+    // has never presented. Evaluation continues to use the actual source-frame token.
+    let frame_id = if allocate { 0 } else { record.frame_id };
     let token = match unsafe { registration.token(frame_id, engine_token) } {
         Ok(token) => token.as_ptr().cast_const(),
         Err(result) => return result,
@@ -553,6 +580,16 @@ unsafe fn rsf_core_dlss_native12_evaluate(
     let set_tags = entries.set_tag_for_frame.expect("core entry");
     if unsafe { set_tags(token, &viewport, tags, count, list) } != RESULT_OK {
         return FEATURE_FAILED;
+    }
+    if allocate {
+        let Some(preallocate) = entries.allocate_resources else {
+            return MISSING_ENTRY_POINT;
+        };
+        return if unsafe { preallocate(list, FEATURE_DLSS, &viewport) } == RESULT_OK {
+            OK
+        } else {
+            FEATURE_FAILED
+        };
     }
     let inputs = [&raw const viewport.base];
     let evaluate = entries.evaluate_feature.expect("core entry");

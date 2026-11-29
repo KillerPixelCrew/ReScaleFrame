@@ -99,8 +99,24 @@ use tests as leaf;
 
 // The leaves this host prepares FSR and XeSS contexts with (render_host/prepare.rs).
 const LEAVES: prepare::Leaves = prepare::Leaves {
+    #[cfg(not(test))]
+    register: |setup, out| unsafe {
+        leaf::registration_create(setup.device, &setup.dlss, std::ptr::from_mut(out).cast())
+    },
+    #[cfg(test)]
+    register: |_, _| unreachable!("callback host fixture supplies the shared host"),
+    #[cfg(not(test))]
+    allocate: |context, camera, source| unsafe {
+        crate::sr12::preallocate_dlss(context, camera, source)
+    },
+    #[cfg(test)]
+    allocate: |_, _, _| 0,
     spawn: leaf::spawn,
     create: |setup, out| unsafe { leaf::sr12_create(setup, out) },
+    #[cfg(not(test))]
+    build_dlss: |setup, out| unsafe { crate::sr12::build_dlss_resources(setup, out) },
+    #[cfg(test)]
+    build_dlss: |setup, out| unsafe { leaf::sr12_create(setup, out) },
     warm_up: |context| unsafe { leaf::sr12_warm_up(context) },
     destroy: |context| unsafe { leaf::sr12_destroy(context) },
 };
@@ -118,9 +134,12 @@ struct View {
 const IDLE_SOURCE_FRAMES: u64 = 120;
 
 struct State {
+    standby: std::sync::Arc<prepare::Standby>,
     // A vendor SR context per engine view in first-use order, and the backend-zero context that
     // normalizes generation inputs.
     views: Vec<View>,
+    previous: Option<ServingViews>,
+    retiring: Vec<View>,
     inputs: Handle,
     // Each recording slot's latest recording serial. The adapter retires a slot's previous
     // recording before it records on that slot again, which retires every older recording too.
@@ -171,6 +190,13 @@ struct State {
     // refusal of one for this configuration, which later views answer without trying again.
     preparing: Option<Pending<u64>>,
     context_refused: Option<i32>,
+}
+
+struct ServingViews {
+    views: Vec<View>,
+    plan: Config,
+    backend: u32,
+    quality: u32,
 }
 
 pub(crate) struct Host {
@@ -328,11 +354,52 @@ impl Host {
         state.preparing = None;
         self.release_views(&mut state);
         self.destroy(&mut state.inputs);
+        state.standby = Default::default();
     }
 
     // At a drained point only: reconfiguration, new output extents or stop.
     fn release_views(&self, s: &mut State) {
+        if let Some(previous) = s.previous.take() {
+            s.retiring.extend(previous.views);
+        }
+        for mut view in s.retiring.drain(..) {
+            self.destroy(&mut view.sr);
+        }
         for mut view in std::mem::take(&mut s.views) {
+            self.destroy(&mut view.sr);
+        }
+    }
+
+    fn retain_serving(&self, s: &mut State) {
+        // Entry is the adapter's drained boundary. Later recordings on retained views acquire
+        // fresh slot serials and must retire even if a new context becomes ready in between.
+        for mut view in s.retiring.drain(..) {
+            self.destroy(&mut view.sr);
+        }
+        if s.views.iter().any(|view| !view.sr.is_null()) {
+            let mut plan = s.plan;
+            plan.enabled = 1;
+            s.previous = Some(ServingViews {
+                views: std::mem::take(&mut s.views),
+                plan,
+                backend: s.backend,
+                quality: s.quality,
+            });
+        } else {
+            s.views.clear();
+        }
+        if let Some(previous) = &mut s.previous {
+            for view in &mut previous.views {
+                view.serial = 0;
+            }
+        }
+    }
+
+    fn reap_replaced(&self, s: &mut State) {
+        let slots = s.slot_serials;
+        for mut view in s.retiring.extract_if(.., |view| {
+            view.serial == 0 || slots[view.slot as usize] > view.serial
+        }) {
             self.destroy(&mut view.sr);
         }
     }
@@ -392,8 +459,12 @@ impl Host {
             RSF_GAME_RENDER_WINDOW => {
                 // The adapter delivers a drained change here too, so a switch never waits for a
                 // scene pass the engine only records under the old configuration.
-                if pass.flags & RSF_GAME_RENDER_RECONFIGURE != 0 {
-                    self.reconfigure(&mut self.lock(), commands, pass);
+                {
+                    let mut s = self.lock();
+                    if pass.flags & RSF_GAME_RENDER_RECONFIGURE != 0 {
+                        self.reconfigure(&mut s, commands, pass);
+                    }
+                    self.settle_view(&mut s, pass);
                 }
                 self.window(commands, pass)
             }
@@ -468,9 +539,17 @@ impl Host {
         };
         // Auto stays the selected choice, named by the provider it resolved to. FSR1 here is the
         // engine's own scaler, which the adapter reports (`set_engine_spatial`).
-        let selected = if s.automatic { RSF_SR_AUTO } else { s.backend };
+        let selected = if s.automatic {
+            RSF_SR_AUTO
+        } else {
+            s.requested_backend
+        };
         let offered = self.vendors.offered(vendor, self.sr_choices);
-        sr_card(&mut stats, selected, s.backend, offered);
+        let serving = s
+            .previous
+            .as_ref()
+            .map_or(s.backend, |previous| previous.backend);
+        sr_card(&mut stats, selected, serving, offered);
         if let Some(adapter) = &self.policy_v2
             && s.backend == RSF_SR_SPATIAL
             && !adapter.spatial_name.is_empty()
@@ -480,6 +559,10 @@ impl Host {
         fill_sharpening_stats(&mut stats, &s.sharpening);
         let reason: Option<&'static CStr> = if s.dirty {
             Some(c"Applying requested configuration after GPU completion")
+        } else if s.preparing.is_some() {
+            Some(c"Preparing reconstruction resources")
+        } else if s.context_refused.is_some() && !s.views.is_empty() && s.plan.enabled != 0 {
+            Some(c"Requested provider refused; previous reconstruction retained")
         } else if s.last_result != 0 {
             Some(c"Provider refused; spatial fallback retained")
         } else if s.accepted == 0 && s.backend != RSF_SR_SPATIAL {
@@ -701,7 +784,13 @@ impl Host {
             || s.height != camera.output_height
         {
             // The adapter's submission path joins its previous frame-fence values before this.
-            self.release_views(s);
+            if s.enabled
+                && (s.requested_backend == RSF_SR_AUTO || prepare::prepared(s.requested_backend))
+            {
+                self.retain_serving(s);
+            } else {
+                self.release_views(s);
+            }
             s.preparing = None;
             s.context_refused = None;
             self.destroy(&mut s.inputs);
@@ -721,6 +810,15 @@ impl Host {
         }
         if !s.attempted {
             let prepared = self.prepare(s, commands, pass);
+            if s.previous.is_some() && s.preparing.is_none() {
+                self.release_views(s);
+            }
+            if let Some(previous) = &s.previous
+                && s.preparing.is_some()
+                && (previous.plan.output_width, previous.plan.output_height) == (s.width, s.height)
+            {
+                s.plan = previous.plan;
+            }
             // A context being prepared settles the change when it commits (settle_view).
             if !s.dirty
                 && s.sr_change_status == RSF_OVERLAY_SR_CHANGE_PENDING
@@ -776,6 +874,30 @@ impl Host {
             return;
         }
         self.settle_view(s, pass);
+        if pass.camera_valid != 0 && s.views.is_empty() && s.previous.is_some() {
+            let Some(slot) = self.record(s, commands) else {
+                return;
+            };
+            let previous = s.previous.as_mut().unwrap();
+            if (previous.plan.output_width, previous.plan.output_height)
+                == (camera.output_width, camera.output_height)
+                && (previous.plan.render_width, previous.plan.render_height)
+                    == (camera.render_width, camera.render_height)
+                && let Some(view) = previous
+                    .views
+                    .iter_mut()
+                    .find(|view| view.key == pass.view_key && !view.sr.is_null())
+            {
+                (view.seen, view.slot, view.serial) = (pass.source_frame_id, slot, s.serial);
+                let result = unsafe { leaf::sr12_evaluate(view.sr, commands, pass, slot) };
+                if result == BACKEND_OK {
+                    s.accepted += 1;
+                } else {
+                    s.refused += 1;
+                }
+            }
+            return;
+        }
         // The engine's scaler, native rendering and a refused plan have no vendor context.
         if s.views.is_empty() || pass.camera_valid == 0 {
             return;
@@ -877,6 +999,7 @@ impl Host {
         let slot = s.command_lists.bind(commands)?;
         s.serial += 1;
         s.slot_serials[slot as usize] = s.serial;
+        self.reap_replaced(s);
         Some(slot)
     }
 
@@ -887,17 +1010,23 @@ impl Host {
         };
         let setup = self.vendor_setup(s, device.as_raw(), pass.camera.depth_inverted);
         self.log(&format!(
-            "Native D3D12 provider {} preparing view {} on a worker thread; the engine renders natively until the vendor has built its pipelines.",
+            "Native D3D12 provider {} preparing view {} on a worker thread; the engine renders natively until its resources are ready.",
             s.backend, pass.view_key
         ));
-        s.preparing = Some(Pending::start(pass.view_key, &setup, &LEAVES));
+        s.preparing = Some(Pending::start(
+            pass.view_key,
+            &setup,
+            &LEAVES,
+            &s.standby,
+            pass,
+        ));
     }
 
     // At a pass: adopts the context a worker finished for its view, planning from it when it is
     // the first, or keeps the refusal for this configuration. A context finished for a
     // configuration a change has since replaced is dropped.
     fn settle_view(&self, s: &mut State, pass: &Pass) {
-        let Some(pending) = &s.preparing else {
+        let Some(pending) = s.preparing.as_mut() else {
             return;
         };
         let Some(staged) = pending.settle(|line| self.log_bytes(line)) else {
@@ -910,6 +1039,25 @@ impl Host {
         }
         let first = s.views.is_empty();
         let result = staged.result;
+        if first && let Some(previous) = s.previous.take() {
+            if result != BACKEND_OK
+                && (previous.plan.output_width, previous.plan.output_height) == (s.width, s.height)
+            {
+                s.views = previous.views;
+                s.plan = previous.plan;
+                s.backend = previous.backend;
+                s.quality = previous.quality;
+                s.context_refused = Some(result);
+                s.last_result = result;
+                if s.sr_change_status == RSF_OVERLAY_SR_CHANGE_PENDING {
+                    s.sr_change_status = RSF_OVERLAY_SR_CHANGE_REFUSED;
+                }
+                return;
+            }
+            s.retiring.extend(previous.views);
+            self.reap_replaced(s);
+            s.plan = Config::plan(false, 0, [s.width, s.height], [0, 0]);
+        }
         let sr = if result == BACKEND_OK {
             staged.into_context()
         } else {
@@ -934,6 +1082,7 @@ impl Host {
                     leaf::sr12_plan(sr, &mut s.plan.render_width, &mut s.plan.render_height)
                 };
                 s.plan.enabled = 1;
+                s.plan.sr_backend = s.backend;
             }
             s.last_result = result;
             if s.sr_change_status == RSF_OVERLAY_SR_CHANGE_PENDING {
@@ -1183,7 +1332,10 @@ unsafe fn describe(setup: *const Setup) -> Result<Host, u32> {
     let ui_preferences = unsafe { rsf_settings_store_read_layout(preferences.as_ptr(), SECTION) };
     let host = Host {
         state: Mutex::new(State {
+            standby: Default::default(),
             views: Vec::new(),
+            previous: None,
+            retiring: Vec::new(),
             inputs: null_mut(),
             slot_serials: [0; 3],
             serial: 0,
