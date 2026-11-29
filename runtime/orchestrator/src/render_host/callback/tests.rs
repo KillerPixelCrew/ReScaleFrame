@@ -1521,6 +1521,51 @@ fn provider_changes_respect_policy_and_wait_for_the_flagged_pass() {
 }
 
 #[test]
+fn completed_worker_keeps_the_provider_for_an_already_recorded_raster() {
+    let files = Files::new("queued-raster");
+    let host = host(&files, RSF_SR_DLSS, 1);
+    let list = fake(fake(null_mut()));
+    let old = sr((1920, 1080));
+    run_ready(&host, list, &old);
+    events();
+    {
+        let mut state = host.lock();
+        state.requested_backend = RSF_SR_XESS;
+        state.dirty = true;
+    }
+    let mut drained = old;
+    drained.flags = RSF_GAME_RENDER_RECONFIGURE;
+    run(&host, list, &drained, true);
+    assert_eq!(config(&host).sr_backend, RSF_SR_DLSS);
+    with(|world| world.plan = (854, 534));
+    finish_preparations();
+    events();
+    run(&host, list, &old, true);
+    let calls = events();
+    assert!(
+        calls.iter().any(|line| line == "evaluate 1 slot=0"),
+        "{calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|line| line == "evaluate 2 slot=0"),
+        "{calls:?}"
+    );
+    let plan = config(&host);
+    assert_eq!(
+        (plan.sr_backend, plan.render_width, plan.render_height),
+        (RSF_SR_XESS, 854, 534)
+    );
+    let new = pass(RSF_GAME_RENDER_SR, (1920, 1080), (854, 534));
+    run(&host, list, &new, true);
+    let calls = events();
+    assert!(
+        calls.iter().any(|line| line == "evaluate 2 slot=0"),
+        "{calls:?}"
+    );
+    assert!(host.lock().previous.is_none());
+}
+
+#[test]
 fn a_refused_replacement_keeps_the_compatible_serving_view_and_plan() {
     let files = Files::new("retained-view");
     let host = host(&files, RSF_SR_DLSS, 1);

@@ -190,6 +190,7 @@ struct State {
     // refusal of one for this configuration, which later views answer without trying again.
     preparing: Option<Pending<u64>>,
     context_refused: Option<i32>,
+    route_reports: u8,
 }
 
 struct ServingViews {
@@ -377,6 +378,11 @@ impl Host {
             self.destroy(&mut view.sr);
         }
         if s.views.iter().any(|view| !view.sr.is_null()) {
+            if let Some(old) = s.previous.take() {
+                for mut view in old.views {
+                    self.destroy(&mut view.sr);
+                }
+            }
             let mut plan = s.plan;
             plan.enabled = 1;
             s.previous = Some(ServingViews {
@@ -548,6 +554,7 @@ impl Host {
         let serving = s
             .previous
             .as_ref()
+            .filter(|_| s.views.is_empty())
             .map_or(s.backend, |previous| previous.backend);
         sr_card(&mut stats, selected, serving, offered);
         if let Some(adapter) = &self.policy_v2
@@ -806,6 +813,7 @@ impl Host {
             s.requested_generation = None;
             s.accepted = 0;
             s.refused = 0;
+            s.route_reports = 3;
             s.last_result = 0;
         }
         if !s.attempted {
@@ -841,7 +849,15 @@ impl Host {
         if !self.reconfigure(s, commands, pass) {
             return;
         }
+        self.settle_view(s, pass);
         if pass.role == RSF_GAME_RENDER_FG_INPUTS && pass.camera_valid != 0 {
+            self.route(
+                s,
+                pass,
+                "engine colour; FG inputs only",
+                s.backend,
+                BACKEND_OK,
+            );
             if s.inputs.is_null()
                 || s.input_width != camera.render_width
                 || s.input_height != camera.render_height
@@ -873,8 +889,12 @@ impl Host {
             }
             return;
         }
-        self.settle_view(s, pass);
-        if pass.camera_valid != 0 && s.views.is_empty() && s.previous.is_some() {
+        let current_extent = (s.plan.render_width, s.plan.render_height);
+        let raster = (camera.render_width, camera.render_height);
+        if pass.camera_valid != 0
+            && s.previous.is_some()
+            && (s.views.is_empty() || raster != current_extent)
+        {
             let Some(slot) = self.record(s, commands) else {
                 return;
             };
@@ -890,16 +910,47 @@ impl Host {
             {
                 (view.seen, view.slot, view.serial) = (pass.source_frame_id, slot, s.serial);
                 let result = unsafe { leaf::sr12_evaluate(view.sr, commands, pass, slot) };
+                let backend = previous.backend;
                 if result == BACKEND_OK {
                     s.accepted += 1;
                 } else {
                     s.refused += 1;
                 }
+                self.route(
+                    s,
+                    pass,
+                    "previous provider for recorded raster",
+                    backend,
+                    result,
+                );
+            } else {
+                self.route(
+                    s,
+                    pass,
+                    "no compatible recorded view; spatial fill",
+                    s.backend,
+                    prepare::PENDING,
+                );
             }
             return;
         }
+        // The engine has consumed this view's new plan. Its older queued recordings can now retire.
+        if pass.camera_valid != 0
+            && !s.views.is_empty()
+            && raster == current_extent
+            && let Some(previous) = &mut s.previous
+        {
+            s.retiring.extend(previous.views.extract_if(.., |v| {
+                v.key == pass.view_key
+                    || pass.source_frame_id.saturating_sub(v.seen) >= IDLE_SOURCE_FRAMES
+            }));
+            if previous.views.is_empty() {
+                s.previous = None;
+            }
+        }
         // The engine's scaler, native rendering and a refused plan have no vendor context.
         if s.views.is_empty() || pass.camera_valid == 0 {
+            self.route(s, pass, "no temporal evaluation", s.backend, s.last_result);
             return;
         }
         // This recording proves its slot's previous one retired, before any view is reaped.
@@ -948,6 +999,7 @@ impl Host {
         let view = &mut s.views[index];
         (view.seen, view.slot, view.serial) = (pass.source_frame_id, slot, s.serial);
         let result = unsafe { leaf::sr12_evaluate(view.sr, commands, pass, slot) };
+        self.route(s, pass, "selected provider", s.backend, result);
         if result != BACKEND_OK && s.refused == 0 {
             let resources = [pass.color_input, pass.depth, pass.motion, pass.color_output];
             for (index, &resource) in resources.iter().enumerate() {
@@ -991,6 +1043,15 @@ impl Host {
                 camera.jitter_pixels[0],
                 camera.jitter_pixels[1]
             ));
+        }
+    }
+
+    fn route(&self, s: &mut State, pass: &Pass, route: &str, backend: u32, result: i32) {
+        if s.route_reports != 0 {
+            s.route_reports -= 1;
+            self.log(&format!("SR route frame={} view={} generation={} path={route} backend={backend} raster={}x{} plan={}x{} result={result}",
+                pass.native_frame, pass.view_key, pass.resource_generation, pass.camera.render_width, pass.camera.render_height,
+                s.plan.render_width, s.plan.render_height));
         }
     }
 
@@ -1054,8 +1115,14 @@ impl Host {
                 }
                 return;
             }
-            s.retiring.extend(previous.views);
-            self.reap_replaced(s);
+            if result == BACKEND_OK
+                && (previous.plan.output_width, previous.plan.output_height) == (s.width, s.height)
+            {
+                s.previous = Some(previous);
+            } else {
+                s.retiring.extend(previous.views);
+                self.reap_replaced(s);
+            }
             s.plan = Config::plan(false, 0, [s.width, s.height], [0, 0]);
         }
         let sr = if result == BACKEND_OK {
@@ -1077,6 +1144,7 @@ impl Host {
             let _ = unsafe { leaf::sr12_set_sharpening(sr, &s.sharpening) };
         }
         if first {
+            s.route_reports = 3;
             if !sr.is_null() {
                 let _ = unsafe {
                     leaf::sr12_plan(sr, &mut s.plan.render_width, &mut s.plan.render_height)
@@ -1228,7 +1296,12 @@ unsafe extern "C" fn configuration(owner: *mut c_void, output: *mut Config) -> c
     }
     let (plan, backend) = {
         let s = host_from(owner).lock();
-        (s.plan, s.backend)
+        let serving = s
+            .previous
+            .as_ref()
+            .filter(|_| s.views.is_empty())
+            .map_or(s.backend, |v| v.backend);
+        (s.plan, serving)
     };
     // The plan with its backend's vendor sampling for the planned ratio.
     let enabled = plan.enabled != 0;
@@ -1373,6 +1446,7 @@ unsafe fn describe(setup: *const Setup) -> Result<Host, u32> {
             vendor: 0,
             preparing: None,
             context_refused: None,
+            route_reports: 3,
         }),
         log_file: Mutex::new(log_file),
         plugin: AtomicPtr::new(null_mut()),

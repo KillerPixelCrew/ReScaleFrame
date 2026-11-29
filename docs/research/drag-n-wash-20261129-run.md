@@ -15,3 +15,37 @@ The `patch-drag-n-wash-motion.py` staging run regenerated all 64 shader programs
 Headless D3D11-on-D3D12 draws executed the installed and rebuilt proprietary pixel programs with matching vertex signatures. Valid motion wrote 0.25 UV in both. Zero previous W and NaN previous X produced half bits FE00 before the fix. The fixed shader retained the seeded 0.125 camera vector for zero/negative W, NaN, out-of-range FP16 and missing history. The actual normalization HLSL replaced NaN, infinity and scaled overflow with the expected +1 pixel camera displacement and preserved a valid −1 pixel vector. The rebuilt base vertex and fragment pair, with alternating projection jitter, retained the seeded camera vector at first use, produced (0.125, -0.0625) UV for combined vertex and object motion on frame two, and returned to zero once the mesh settled. A sticky GPU flag covers the whole motion texture and is read after slot retirement; the test observed the flag set on rejection, and the host fixture verifies its single log message. An initial synthetic draw incorrectly supplied the new vertex signature to the old pixel shader and was discarded as evidence.
 
 The next run should report `Character motion attachment` with native half words for the first bad before/after pair, `invalidBefore`, `invalidAfter`, `introduced`, material, and finite-only change statistics. The core reports the first detected rejection per context as `D3D12 motion rejected before SR/FG`; clean contexts do not emit it. A protected producer should have `introduced=0`. A nonzero `invalidBefore` points upstream of the private draws. Neither real-player operands from the old session nor visual acceptance of the repaired skin are available.
+
+## Reduced-resolution colour
+
+In the final session (line 113569 onward), Native.Configuration sampled the host once per Unity frame and camera size. The bridge disabled reduction while the policy generation was pending or the output extent mismatched. The four spatial-plan messages, generations 6–9, can only be emitted by the explicit spatial-backend branch. Those frames are engine spatial. A 2560×1600 input-only probe is also normal before a worker commits a plan. Its return=False means there was no temporal output lease on that probe. Resource index 3 in the refusal dump is the output; 2560×1600 is correct there.
+
+The log disproves persistent spatial rendering under XeSS. At generation 10 for view 51502, the worker returned 854×534, DoF recorded an actual 854×534 source allocation, and XeSS evaluated frames 4922, 4923 and 4924 successfully. Frame 4923 preserved history. At generation 4 FSR2 refused transition frame 3618 and accepted 3619 and 3620 at 1706×1066. At generation 3 DLSS refused 3526 and accepted 3527–3529. Context counters are reported for the first three successes and every 600 thereafter. Only the transition frames with an actual refusal are confirmed spatial fills. The old managed log did not record each camera configuration or pixel differences from the fill.
+
+There was a reproducible handoff defect. Unity can record the old render rectangle on its main thread before the worker publishes a new one on the graphics thread. The core previously retired the old context upon publication and attempted to evaluate the queued old-size frame with the new context. It also advertised the requested backend alongside the still-serving previous rectangle, and skipped worker settlement at the early FG-inputs callback. The host now publishes a coherent serving plan, settles on FG-inputs too and routes an old rectangle to its matching previous view until a new-size frame arrives. Retirement respects command-slot completion. The host fixture commits an 854×534 replacement, submits an already-recorded 1280×720 packet and verifies the two packets reach their respective providers. This does not establish that the transition explains all perceived softness at steady state.
+
+DoF consumes the corrected output-sized depth only while recording its own graph pass. It does not copy colour. The fallback fills the temporal destination first. A successful native evaluation copies its result over that destination before the return blit. The new URP configuration rows give Enabled, EngineSpatial, quality, generation and planned dimensions for the next three frames at every change. SR route records the actual provider and result. URP output versus spatial fill compares the RGB words of the same output texture across the native event. A nonzero changedRGB count rules out simply displaying that fill. An unchanged flat tile alone is inconclusive.
+
+### Direct provider output below Quality
+
+The installed Runtime (79893524) was also tested headlessly, before any Unity post effect and without FG. A D3D12 device opened each installed provider using rsf_sr12_create, allocated the exact width and height returned by rsf_sr12_plan, submitted 16 consecutive rsf_sr12_evaluate calls, and read back the RGBA16F engine output on a fence. The 1280×720 analytic scene used a stationary striped background and a six-pixel oblique bright line, Halton(2,3) raster jitter, zero motion, finite reversed depth and a 1/60 s frame interval. For the last frame each red value was compared with the native analytic pixel and a bilinear sample of the exact FP16 low-resolution input at the jitter-compensated coordinate. This tests steady-state vendor output independently of the asynchronous host switch or player's post-processing.
+
+| Actual provider | Quality mode | Planned raster | RGB red differing from bilinear by >0.01 (of 921600) | Temporal MSE | Bilinear MSE |
+| --- | --- | --- | ---: | ---: | ---: |
+| DLSS | Balanced | 742x418 | 496762 | 0.002672 | 0.010568 |
+| DLSS | Performance | 640x360 | 510408 | 0.003603 | 0.014294 |
+| DLSS | Ultra Performance | 427x240 | 696463 | 0.004642 | 0.019476 |
+| FSR2 | Balanced | 752x423 | 424767 | 0.004232 | 0.010381 |
+| FSR2 | Performance | 640x360 | 487597 | 0.006255 | 0.014294 |
+| FSR2 | Ultra Performance | 426x240 | 757624 | 0.010331 | 0.019504 |
+| FSR3 | Balanced | 752x423 | 471733 | 0.004892 | 0.010381 |
+| FSR3 | Performance | 640x360 | 607575 | 0.008653 | 0.014294 |
+| FSR3 | Ultra Performance | 426x240 | 871010 | 0.013546 | 0.019504 |
+| FSR4 | Balanced | 752x423 | 489167 | 0.004798 | 0.010381 |
+| FSR4 | Performance | 640x360 | 547862 | 0.006439 | 0.014294 |
+| FSR4 | Ultra Performance | 426x240 | 726935 | 0.010465 | 0.019504 |
+| XeSS | Balanced | 640x360 | 608084 | 0.003718 | 0.014294 |
+| XeSS | Performance | 557x314 | 591925 | 0.003690 | 0.014774 |
+| XeSS | Ultra Performance | 427x240 | 694128 | 0.004571 | 0.019476 |
+
+All 15 outputs differed substantially from bilinear, and each had lower mean squared error against the analytic scene. FSR4 reported the 4.1.2 INT8 provider on this RTX 4070. There is no native/bilinear/player-output triplet for the reported skin scene, and the camera, sample sequence, scene materials and display transformation in this fixture differ from the game.

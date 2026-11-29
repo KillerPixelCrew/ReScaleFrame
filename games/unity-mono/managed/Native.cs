@@ -56,6 +56,7 @@ namespace ReScaleFrame.Unity
         private static Configuration cached;
         private static int cachedFrame = -1;
         private static uint cachedWidth, cachedHeight;
+        private static int configReports;
 
         // Each frame several patched stages ask for the configuration. Sample it once per frame and
         // camera size, so every stage of a frame agrees and the P/Invoke and its native lock are paid once.
@@ -67,6 +68,15 @@ namespace ReScaleFrame.Unity
             var config = new Configuration { Size = ConfigurationSize, Version = UnityBridgeAbi.BridgeVersion };
             if (GetConfig(width, height, ref config) == 0)
                 config.Enabled = 0;
+            if (cachedFrame < 0 || config.Generation != cached.Generation || config.Enabled != cached.Enabled ||
+                config.EngineSpatial != cached.EngineSpatial || config.RenderWidth != cached.RenderWidth ||
+                config.RenderHeight != cached.RenderHeight || cachedWidth != width || cachedHeight != height) configReports = 3;
+            if (configReports > 0) {
+                --configReports;
+                Log($"URP configuration frame={frame + 1} view={camera.GetInstanceID()} generation={config.Generation} " +
+                    $"enabled={config.Enabled} engineSpatial={config.EngineSpatial} quality={config.Quality} " +
+                    $"render={config.RenderWidth}x{config.RenderHeight} output={width}x{height}");
+            }
             cached = config; cachedFrame = frame; cachedWidth = width; cachedHeight = height;
             return config;
         }

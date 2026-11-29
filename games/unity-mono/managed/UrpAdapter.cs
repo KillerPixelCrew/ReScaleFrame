@@ -398,10 +398,12 @@ namespace ReScaleFrame.Unity
         }
         // Hands the packet to the native bridge and queues its render event. The event id is the
         // base event plus `eventOffset` (0 scene, 1 window, 2 pre-UI recording).
-        private static void Submit(UnsafeGraphContext context, ref Packet packet, int eventOffset)
+        private static bool Submit(UnsafeGraphContext context, ref Packet packet, int eventOffset)
         {
             IntPtr owned = Native.Enqueue(ref packet);
-            if (owned != IntPtr.Zero) context.cmd.IssuePluginEventAndData(Native.Api.RenderEvent, Native.rsf_unity_get_event_id() + eventOffset, owned);
+            if (owned == IntPtr.Zero) return false;
+            context.cmd.IssuePluginEventAndData(Native.Api.RenderEvent, Native.rsf_unity_get_event_id() + eventOffset, owned);
+            return true;
         }
         // Resolves the temporal inputs' native textures into the packet.
         private static bool BindTemporal(PassData pass, ref Packet packet)
@@ -422,6 +424,33 @@ namespace ReScaleFrame.Unity
         internal static Vector4 SourceRect(float widthRatio, float heightRatio, bool flip)
         {
             return new Vector4(widthRatio, flip ? -heightRatio : heightRatio, 0, flip ? heightRatio : 0);
+        }
+
+        // The spatial fill and native event share a destination. Read exactly that destination
+        // on either side of the event, once per changed temporal plan.
+        private static (ulong view, uint generation, uint width, uint height) sampledPlan;
+        private sealed class OutputSample
+        {
+            internal ulong Frame;
+            internal bool Queued;
+            private ushort[] before, after;
+            internal void Read(CommandBuffer cmd, RenderTexture output, bool first) {
+                int width = Math.Min(output.width, 32), height = Math.Min(output.height, 32);
+                cmd.RequestAsyncReadback(output, 0, (output.width-width)/2, width, (output.height-height)/2, height, 0, 1, request => {
+                    using (var producer = Bootstrap.EnterProducer()) {
+                        if (!producer.Valid) return;
+                        if (request.hasError) { Native.Log("URP output readback failed frame=" + Frame); return; }
+                        var pixels = request.GetData<ushort>().ToArray();
+                        if (pixels.Length != width*height*4) return;
+                        if (first) before = pixels; else after = pixels;
+                        if (before == null || after == null) return;
+                        int changed = 0;
+                        for (int i = 0; i < pixels.Length; i += 4)
+                            if (before[i] != after[i] || before[i+1] != after[i+1] || before[i+2] != after[i+2]) ++changed;
+                        Native.Log($"URP output versus spatial fill frame={Frame} queued={Queued} changedRGB={changed}/{width*height}");
+                    }
+                });
+            }
         }
 
         private sealed class DofDepthPass
@@ -554,7 +583,16 @@ namespace ReScaleFrame.Unity
             }
             if (producer.Valid && (packet.Flags & PacketFlags.NoInputs) == 0 && BindTemporal(pass, ref packet)) {
                 packet.Color = color.rt.GetNativeTexturePtr();
-                Submit(context, ref packet, 0);
+                var plan = (packet.View, packet.Generation, packet.Camera.RenderWidth, packet.Camera.RenderHeight);
+                OutputSample sample = null;
+                var commands = CommandBufferHelpers.GetNativeCommandBuffer(context.cmd);
+                if (vendorOutput != null && SystemInfo.supportsAsyncGPUReadback && !sampledPlan.Equals(plan)) {
+                    sampledPlan = plan;
+                    sample = new OutputSample { Frame = packet.Frame };
+                    sample.Read(commands, vendorOutput.rt, true);
+                }
+                bool queued = Submit(context, ref packet, 0);
+                if (sample != null) { sample.Queued = queued; sample.Read(commands, vendorOutput.rt, false); }
                 if (lastOriginGeneration != packet.Generation) {
                     lastOriginGeneration = packet.Generation;
                     Native.Log("URP temporal rows frame=" + packet.Frame + " generation=" + packet.Generation +
@@ -573,6 +611,7 @@ namespace ReScaleFrame.Unity
         internal static void Clear()
         {
             CharacterMotion.Clear();
+            sampledPlan = default;
             lastOriginGeneration = uint.MaxValue;
             lastDofGeneration = uint.MaxValue;
             views.Clear(); failures = jitterReports = 0; overlayFrame = hudlessFrame = -1;
