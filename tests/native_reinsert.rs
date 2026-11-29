@@ -57,7 +57,8 @@ fn run(gpu: &Device) -> TestResult {
     let direct = gpu.initialized(&direct_desc, &[0u32; 80], 80)?;
     let mut poison = [0u32; 20];
     poison[0] = 0x7f7f7f7f;
-    let unsupported = gpu.initialized(&empty_desc(DXGI_FORMAT_R8G8B8A8_UNORM), &poison, 20)?;
+    // Display colour formats are reinsertion targets; an integer format is not.
+    let unsupported = gpu.initialized(&empty_desc(DXGI_FORMAT_R32_UINT), &poison, 20)?;
 
     let mut source_uav = None;
     unsafe {
