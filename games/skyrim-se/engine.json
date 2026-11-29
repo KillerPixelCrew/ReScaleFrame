@@ -1,4 +1,5 @@
 {
+  "first_world_av_20261129": "Steam recorded exit 0xc0000005 on build 27696427. The installed D3D11 proxy returns inline storage outside its class-instance count. Shared snapshot ownership corrected and synthetic-tested. No historical fault PC or post-fix gameplay confirmation. See docs/research/bethesda-first-world-av-20261129.md.",
   "resolved_spatial_colour": {
     "native_sites": "MainProcess 14edbf0, TAA 14eddbf, native final scaler 14edf9c and shader draw 1546672",
     "scope": "Engine jitter and TAA history through native imagespace, final scale at planned render extent to framebuffer 0. RVAs are evidence only.",

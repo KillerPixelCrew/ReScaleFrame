@@ -53,6 +53,39 @@ struct Stage {
     class_count: u32,
 }
 
+/// D3D getters transfer only the returned prefix. Never construct an IUnknown for bytes a
+/// wrapper wrote beyond that prefix, even if the value looks like a non-null interface.
+unsafe fn read_classes(
+    stage: &mut Stage,
+    mut query: impl FnMut(*mut Handle, &mut u32) -> bool,
+) -> bool {
+    let mut count = 0;
+    if !query(null_mut(), &mut count) {
+        return false;
+    }
+    if count == 0 {
+        return true;
+    }
+    if count > INTERFACES as u32 {
+        return false;
+    }
+    let mut handles = [null_mut(); INTERFACES];
+    let capacity = count;
+    if !query(handles.as_mut_ptr(), &mut count) {
+        return false;
+    }
+    for (slot, raw) in stage
+        .classes
+        .iter_mut()
+        .zip(handles)
+        .take(capacity.min(count) as usize)
+    {
+        *slot = unsafe { com_ref::owned(raw) };
+    }
+    stage.class_count = count.min(capacity);
+    count <= capacity
+}
+
 #[repr(C)]
 struct Snapshot {
     context1: Option<IUnknown>,
@@ -215,7 +248,13 @@ unsafe fn rsf_core_d3d11_state_save(context: Handle, storage: *mut State, indepe
         snapshot.constant_ranges = snapshot.context1.is_some().into();
     }
     unsafe {
-        leaf::read(context, &mut snapshot);
+        if !leaf::read(context, &mut snapshot) {
+            if outermost {
+                OPEN.set(0);
+            }
+            give_back(snapshot);
+            return 0;
+        }
         storage.cast::<Scope>().write(Scope {
             snapshot: Box::into_raw(snapshot),
             outermost,
@@ -293,10 +332,11 @@ mod tests {
         null_mut()
     }
 
-    pub(super) unsafe fn read(_: Handle, snapshot: &mut Snapshot) {
+    pub(super) unsafe fn read(_: Handle, snapshot: &mut Snapshot) -> bool {
         snapshot.targets[1] = retained();
         snapshot.stages[4].resources[3] = retained();
         READS.set(READS.get() + 1);
+        true
     }
 
     pub(super) unsafe fn clear(_: Handle, _: u32) {}
@@ -316,6 +356,36 @@ mod tests {
 
     fn restore(context: usize, state: &mut State) {
         unsafe { rsf_core_d3d11_state_restore(context as Handle, state) }
+    }
+
+    #[test]
+    fn zero_classes_never_receives_an_output_array_and_only_counted_interfaces_are_owned() {
+        let object = fake();
+        let mut stage: Stage = unsafe { std::mem::zeroed() };
+        assert!(unsafe {
+            read_classes(&mut stage, |array, count| {
+                assert!(array.is_null());
+                *count = 0;
+                true
+            })
+        });
+        let poison = std::ptr::dangling_mut::<c_void>();
+        assert!(unsafe {
+            read_classes(&mut stage, |array, count| {
+                if array.is_null() {
+                    *count = 2;
+                } else {
+                    array.write(com_ref::retain(raw(&object)).into_raw());
+                    array.add(1).write(poison);
+                    *count = 1;
+                }
+                true
+            })
+        });
+        assert_eq!(stage.class_count, 1);
+        assert!(stage.classes[1].is_none());
+        drop(stage);
+        assert_eq!(object.refs.get(), 1);
     }
 
     #[test]

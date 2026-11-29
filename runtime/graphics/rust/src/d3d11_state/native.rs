@@ -206,7 +206,7 @@ unsafe fn set_ranges(context1: Handle, index: usize) -> SetRanges {
     ][index]
 }
 
-pub(super) unsafe fn read(context: Handle, state: &mut Snapshot) {
+pub(super) unsafe fn read(context: Handle, state: &mut Snapshot) -> bool {
     let api = unsafe { vtable::<ID3D11DeviceContext>(&context) };
     unsafe {
         (api.IAGetInputLayout)(context, out(&mut state.layout));
@@ -228,14 +228,38 @@ pub(super) unsafe fn read(context: Handle, state: &mut Snapshot) {
 
         let extended = raw(&state.context1);
         let ops = stage_ops(api);
-        for ((stage, shader), op) in state.stages.iter_mut().zip(&mut state.shaders).zip(&ops) {
-            stage.class_count = INTERFACES as u32;
-            (op.get_shader)(
-                context,
-                out(shader),
-                stage.classes.as_mut_ptr().cast(),
-                &mut stage.class_count,
-            );
+        // Preserve wrapper-owned shader identities for SetShader. Class instances belong to
+        // the device's immediate context. A wrapper may return its inline cache address in
+        // the first array element, even with zero classes and without transferring a reference.
+        let immediate = std::cell::OnceCell::new();
+        for (index, (stage, shader)) in state.stages.iter_mut().zip(&mut state.shaders).enumerate()
+        {
+            if !read_classes(stage, |array, count| {
+                if array.is_null() {
+                    (ops[index].get_shader)(context, out(shader), null_mut(), count);
+                } else {
+                    let Some((native, class_ops)) = immediate.get_or_init(|| {
+                        let device = ID3D11DeviceContext::from_raw_borrowed(&context)?
+                            .GetDevice()
+                            .ok()?;
+                        let immediate = device.GetImmediateContext().ok()?;
+                        let class_ops = stage_ops(immediate.vtable());
+                        Some((immediate, class_ops))
+                    }) else {
+                        return false;
+                    };
+                    let mut native_shader = None;
+                    (class_ops[index].get_shader)(
+                        native.as_raw(),
+                        out(&mut native_shader),
+                        array,
+                        count,
+                    );
+                }
+                true
+            }) {
+                return false;
+            }
         }
         for (index, (stage, op)) in state.stages.iter_mut().zip(ops).enumerate() {
             (op.get_resources)(
@@ -320,6 +344,7 @@ pub(super) unsafe fn read(context: Handle, state: &mut Snapshot) {
             &mut state.stencil_reference,
         );
     }
+    true
 }
 
 pub(super) unsafe fn clear(context: Handle, uav_count: u32) {
@@ -429,7 +454,11 @@ pub(super) unsafe fn write(context: Handle, state: &Snapshot, targets: u32) {
             (op.set_shader)(
                 context,
                 raw(shader),
-                stage.classes.as_ptr().cast(),
+                if stage.class_count == 0 {
+                    ptr::null()
+                } else {
+                    stage.classes.as_ptr().cast()
+                },
                 stage.class_count,
             );
         }

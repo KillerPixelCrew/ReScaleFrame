@@ -1,0 +1,77 @@
+# Bethesda first-world access violations, 29 November 2026
+
+## Exit evidence and common D3D11 defect
+
+The two 27696427 sessions have a native exit status even though Windows Error Reporting and the
+Rust panic log supplied no stack. Steam's gameprocess_log records SkyrimSE.exe PID 108240 at
+15:54:27 and Fallout4.exe PID 60596 at 15:56:54, both with exit code -1073741819 (0xc0000005).
+Their launchers exited normally. Both installed Runtime DLLs have SHA-256
+12d62577b26f8277b139dd3b95bcf83183e557889f0df8f68efc631f7f7c943f.
+
+I read the installed app-local D3D11 proxies with pefile and Capstone. Their MSVC RTTI identifies
+myID3D11DeviceContext. Looking up the pixel and vertex shader getters in that vtable yields:
+
+| Binary | SHA-256 | Vtable, PSGetShader, VSGetShader (RVAs) | Class-array output |
+| --- | --- | --- | --- |
+| Skyrim d3d11.dll | bfb7ff22a962fff9a0faa6f07f5a43b96e4305cc5c9efb0eedcec8d218846677 | 18f9f8, 68b00, 68950 | When a wrapped shader is cached, 68b34/68b3b writes this+3cb0 into the caller's first PS element. 68984/6898b writes this+4498 for VS. Count is returned separately at 68b43 and 68993. |
+| Fallout d3d11.dll | ac194bd525bb1c3cf363448f1d2b9f96dd859424e6feac00695b152b4b951388 | 114558, 35b50, 35990 | 35b8d/35b94 writes this+3c68 for PS. 359cd/359d4 writes this+4450 for VS. This happens even for a null shader. Counts come from +6bd8/+6bdc. |
+
+The proxies AddRef the returned shader when present. These inline-array addresses receive **no**
+AddRef and are not class interfaces. Fallout4.exe actually binds a vertex and pixel shader with
+R8 and R9 both zero at 181d526 and 181d5c4. The corresponding getter can therefore return a
+non-null class-array element with a count of zero.
+
+Before this fix, runtime/graphics/rust/src/d3d11_state/native.rs (`read`) supplied the memory
+of a 253-element array of owning Option<IUnknown> to every getter. Restore passed the reported
+count to SetShader, then d3d11_state.rs (`give_back`) dropped every non-null array member. This
+issues an invalid COM Release through proxy storage. The same destruction runs on successful
+evaluation, a refused evaluation and explicit FG input capture. The code and binary contract
+establish a concrete AV path in both installations. Neither historical session retained the
+fault PC or register context needed to attribute that particular exit conclusively.
+
+The shared snapshot now requests the outer shader identity and class count without supplying
+an array. A zero count ends the query. Actual dynamic linkage uses the device's immediate
+context, raw temporary slots and only the returned, bounded prefix. A failed capture leaves
+nothing for the caller to restore. The proxy remains the setter of the original shader, and
+zero classes restore with a null array. The fake COM fixture covers zero count, an out-of-prefix
+non-interface value, balanced references and nested restore.
+
+## Where the sessions diverged
+
+**Skyrim.** The installed executable (1.7.104.0, 846efccf0c1374d71f892907f46549560f2fcb0a75cb87a3eed438baa0f1402f)
+calls MainProcess at 153ade7. It invokes native TAA at 14eddbf if the effect's +18 enable byte
+is set. The final scaler at 14edf9c requires both an enabled scaler and reduced ratios. Its draw
+call is 1546672. In the recorded frame 728 the actual raster and output were both 2560x1600.
+The new DLSS plan of 1707x1067 describes subsequent raster production. This frame passed the
+backend's size-range check and reached motion normalization. The adapter used its native-size
+callback, bypassing reduced auxiliary preparation and resolution enter/leave. The resolved
+FSR1 callback was ineligible. A rejected pipeline result exits native_sr::evaluate before
+rsf_native_reinsert and history commit. Its outer SavedBindings still restores and releases the
+snapshot. The TAA history/enable write in postprocess::bypass requires successful publication.
+On the ordinary nonfaulting refusal path the engine gets its own TAA and imagespace continuation.
+
+The installed log includes one line after `SR did not evaluate this frame (result -8)`: source
+387 stage 10, abort reason 3 (NOT_CONSUMED). This source had already been bound. The outer frame
+cleanup in cpu_events::finish_frame can emit that fact as a native exception unwinds.
+
+**Fallout 4.** The installed executable (1.11.240.0, fdcef37ac1230af6d0b0050eb2142b139ef3a867b37b9211fb6edfcc646072f8)
+calls the first and second imagespace ranges at 21fa283 and 21fa2b7. The second range's effect
+21 has a constant-false PC predicate at 225f190. RSF activates it only for a committed reduced
+spatial plan on that exact range. The recorded native frame 4251 was 2560x1600 at both ends
+with ratios 1,1. The installed INI requested SR backend 3 and FG=1. The last session also
+logged FG prepare receipts, which require requested FG. Effective generation was off. The
+`render-input` -8 was a CPU attribution failure, not a DLSS evaluation result.
+
+At the accepted screen receipt, the adapter still has the input lease. It next publishes
+FG_INPUTS begin/end **before** SR evaluation. d3d11_host::passes can call
+rsf_native_sr_capture_fg when FG is requested even if effective generation is off.
+native_sr::capture_on_stream takes the shared D3D11 binding snapshot. This accounts for an AV path
+before the first `scene admission begins`. The resolved final draw and effect-21 activation
+cannot explain this frame. on_effects_owner compares source, view and renderer ownership before
+committing, and the input COM references live on the outer stack through that check.
+
+Source 3782's abort reason 4 is STATE_CHANGED. The previous `refused/unpresented SUBMISSION
+balanced` message preceded close_submission. Its host callback records the end in the CPU ledger.
+An open WINDOW would close next, then FRAME, recovery, auxiliaries and native resolution. There
+is no unconditional next message. CarrierLog emitted the timestamp prefix and body in separate
+writes. A terminal `[` does not identify the writer, the next message or the faulting instruction.

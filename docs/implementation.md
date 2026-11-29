@@ -1,5 +1,7 @@
 # Implementation tracker
 
+Steam recorded native access violations in the 29 November Skyrim and Fallout 4 sessions. The shared D3D11 shader snapshot now owns only counted class instances. A COM fixture covers the installed proxy behavior. Gameplay acceptance is pending. [Fault and refusal investigation](research/bethesda-first-world-av-20261129.md)
+
 The [November 29 Drag'n Wash investigation](research/drag-n-wash-20261129-run.md) reproduced non-finite skin motion, an asynchronous SR plan handoff and the player’s fatal Present HRESULT. Device tests covered skin motion and 15 temporal SR configurations. Fakes covered overlapping D3D12 mode changes with four FG providers. The [Streamline checklist results](research/drag-n-wash-streamline-checklists-20261129.md) distinguish those checks from player acceptance, which remains open.
 
 The [29 November DLSS-G experiment](research/dlssg-31091-phase-20261129.md) found thin-edge residue with correct guides on RTX 40. All 24 generated 3× images matched the provider's multi-frame kernel control. The offscreen fixture reproduced the result without launching a game.
