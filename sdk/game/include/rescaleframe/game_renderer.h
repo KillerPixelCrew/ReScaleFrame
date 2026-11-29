@@ -193,6 +193,11 @@ typedef struct rsf_game_render_pass {
 #define RSF_GAME_RENDER_COLOR_BOTTOM_UP 64u
 #define RSF_GAME_RENDER_DEPTH_BOTTOM_UP 128u
 #define RSF_GAME_RENDER_MOTION_BOTTOM_UP 256u
+/* The adapter can supply a later colour lease after native AA. A spatial plan waits for it. */
+#define RSF_GAME_RENDER_HAS_RESOLVED_SEAM 512u
+/* Colour after engine AA, at the native final scale operation. The retained camera jitter
+   describes scene sampling. No jitter offset applies to this resolved image. */
+#define RSF_GAME_RENDER_RESOLVED_COLOUR 1024u
 /* The render or output configuration is changing; do not evaluate or accept a reconstructed frame.
    A graphics-owner process_upscale callback may prepare its backend and publish render_config,
    while returning nonzero to retain native evaluation. Optional valid inputs are diagnostic only.
@@ -207,10 +212,10 @@ typedef struct rsf_game_render_config {
     uint32_t render_height;
     /* Game ABI 25. The SR backend the plan serves (RSF_SR_*, 0 for none) and its vendor's
        sampling rule at this ratio (rsf_game_sys::sampling::vendor_sampling): the Halton(2,3)
-       jitter phases (1 means no jitter) and the texture LOD bias the engine's samplers add. The
+       jitter phases (1 means the scaler takes resolved colour) and the texture LOD bias the engine's samplers add. The
        integration applies both; it does not choose them. One phase is FSR1 (RSF_SR_SPATIAL),
-       which has no history: the camera stays unjittered and the engine keeps its own
-       anti-aliasing, and a change in either direction restarts temporal history
+       which has no history. Engines with native temporal AA keep their sampling and resolve
+       at render scale before spatial upscaling, and a change in either direction restarts temporal history
        (rsf_game_render_config::jitters, rsf_game_sys::sampling::backend_jitters). */
     uint32_t sr_backend;
     uint32_t jitter_phases;

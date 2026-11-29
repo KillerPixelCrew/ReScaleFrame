@@ -8,12 +8,14 @@ use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
 use crate::hook_set::HookSet;
 
-const HOOKS: [&str; 5] = [
+const HOOKS: [&str; 7] = [
     "jitter",
     "process-main",
     "resolution",
     "renderer-end",
     "frame-upload",
+    "final-scale",
+    "imagespace-draw",
 ];
 #[derive(Default)]
 pub(crate) struct Control {
@@ -72,6 +74,12 @@ impl Control {
     }
 
     pub(crate) fn start(&mut self, host: &rsf_game_host_services) -> bool {
+        if let Some(site) = SPATIAL_MISSING.get() {
+            host_log(
+                host,
+                &format!("Skyrim native final scaler unavailable at {site}"),
+            );
+        }
         if !self.pinned || !self.hooks.is_complete() || !self.disable(true) {
             return false;
         }
@@ -122,6 +130,8 @@ unsafe extern "C" {
     ) -> usize;
     fn rsf_skyrim_observe_resolution(state: *mut c_void);
     fn rsf_skyrim_observe_end() -> usize;
+    fn rsf_skyrim_observe_scale(effect: usize, source: u32, dest: u32, full: u8) -> u32;
+    fn rsf_skyrim_observe_scale_draw(shader: usize, geometry: usize) -> usize;
     fn rsf_skyrim_observe_upload(renderer: *mut c_void, flags: u8);
 }
 
@@ -139,10 +149,23 @@ const DETOURS: [*const c_void; HOOKS.len()] = {
         rsf_skyrim_observe_resolution as *const c_void;
     detours[RSF_SKYRIM_OBSERVER_END as usize] = rsf_skyrim_observe_end as *const c_void;
     detours[RSF_SKYRIM_OBSERVER_UPLOAD as usize] = rsf_skyrim_observe_upload as *const c_void;
+    detours[crate::sys::RSF_SKYRIM_OBSERVER_SCALE as usize] =
+        rsf_skyrim_observe_scale as *const c_void;
+    detours[crate::sys::RSF_SKYRIM_OBSERVER_SCALE_DRAW as usize] =
+        rsf_skyrim_observe_scale_draw as *const c_void;
     detours
 };
 
-pub(crate) fn bind_targets(targets: [usize; HOOKS.len()]) {
+static SPATIAL_MISSING: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub(crate) fn has_final_scale() -> bool {
+    SPATIAL_MISSING.get().is_none()
+}
+
+pub(crate) fn bind_targets(targets: [usize; HOOKS.len()], missing: Option<crate::discovery::Site>) {
+    if let Some(site) = missing {
+        let _ = SPATIAL_MISSING.set(format!("{site:?}"));
+    }
     for (slot, target) in TARGETS.iter().zip(targets) {
         slot.store(target, Ordering::Relaxed);
     }
@@ -164,11 +187,19 @@ fn initialize() -> bool {
 
 #[cfg(not(test))]
 fn create(index: u32) -> bool {
+    let optional = index >= crate::sys::RSF_SKYRIM_OBSERVER_SCALE as u32;
+    if optional && !has_final_scale() {
+        return true;
+    }
     let detour = DETOURS[index as usize];
     let mut original = ptr::null_mut();
     if !unsafe {
         rsf_windows::minhook::create(target(index as usize), detour.cast_mut(), &mut original)
     } {
+        if optional {
+            let _ = SPATIAL_MISSING.set(HOOKS[index as usize].to_owned());
+            return true;
+        }
         return false;
     }
     ORIGINALS[index as usize].store(original, Ordering::Release);
@@ -177,6 +208,11 @@ fn create(index: u32) -> bool {
 
 #[cfg(not(test))]
 fn remove(index: u32) -> bool {
+    if index >= crate::sys::RSF_SKYRIM_OBSERVER_SCALE as u32
+        && ORIGINALS[index as usize].load(Ordering::Acquire).is_null()
+    {
+        return true;
+    }
     if !unsafe { rsf_windows::minhook::remove_idempotent(target(index as usize)) } {
         return false;
     }
@@ -186,11 +222,19 @@ fn remove(index: u32) -> bool {
 
 #[cfg(not(test))]
 fn enable(index: u32) -> i32 {
+    if index >= crate::sys::RSF_SKYRIM_OBSERVER_SCALE as u32 && !has_final_scale() {
+        return 0;
+    }
     unsafe { rsf_windows::minhook::enable_status(target(index as usize)) }
 }
 
 #[cfg(not(test))]
 fn disable(index: u32) -> bool {
+    if index >= crate::sys::RSF_SKYRIM_OBSERVER_SCALE as u32
+        && ORIGINALS[index as usize].load(Ordering::Acquire).is_null()
+    {
+        return true;
+    }
     unsafe { rsf_windows::minhook::disable(target(index as usize)) }
 }
 

@@ -13,12 +13,19 @@ use windows::Win32::Graphics::Direct3D::Fxc::{
     D3DCOMPILE_ENABLE_STRICTNESS, D3DCOMPILE_OPTIMIZATION_LEVEL3,
 };
 use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+};
+use windows::Win32::Graphics::Direct3D11::{
     ID3D11Buffer, ID3D11ComputeShader, ID3D11Device, ID3D11DeviceContext, ID3D11ShaderResourceView,
     ID3D11Texture2D,
 };
 use windows::core::Interface;
 
-const SOURCE: &[u8] = include_bytes!("sr12/easu.hlsl");
+const SOURCE: &[u8] = concat!(
+    "#define RSF_EASU_RESOLVED_COLOUR 1\n",
+    include_str!("sr12/easu.hlsl")
+)
+.as_bytes();
 
 fn code() -> Result<Vec<u8>, String> {
     shader_code(
@@ -35,6 +42,7 @@ fn code() -> Result<Vec<u8>, String> {
 pub(crate) struct Spatial {
     shader: ID3D11ComputeShader,
     constants: ID3D11Buffer,
+    readable: Option<ID3D11Texture2D>,
 }
 
 #[cfg_attr(test, allow(dead_code))]
@@ -43,8 +51,9 @@ impl Spatial {
         let code = code().ok()?;
         Some(Self {
             shader: compute_shader(device, &code)?,
-            // The input and output extents: four dwords, one register.
-            constants: constant_buffer(device, 16, false)?,
+            // Two extents and the resolved-colour alpha flag, rounded to two CB registers.
+            constants: constant_buffer(device, 32, false)?,
+            readable: None,
         })
     }
 
@@ -54,11 +63,12 @@ impl Spatial {
     /// # Safety
     /// `context` is the immediate context of the device both textures belong to.
     pub(crate) unsafe fn run(
-        &self,
+        &mut self,
         context: Handle,
         source: Handle,
         target: Handle,
         [input, output]: [[u32; 2]; 2],
+        resolved_colour: bool,
     ) -> bool {
         let Some(immediate) = (unsafe { ID3D11DeviceContext::from_raw_borrowed(&context) }) else {
             return false;
@@ -69,12 +79,6 @@ impl Spatial {
         let Some(info) = (unsafe { describe_source(device.as_raw(), source) }) else {
             return false;
         };
-        let view = unsafe { source_view(device.as_raw(), source, info.view_format) };
-        if view.is_null() {
-            return false;
-        }
-        // SAFETY: `source_view` returned an owned reference.
-        let view = unsafe { ID3D11ShaderResourceView::from_raw(view) };
         let Some(texture) = (unsafe { ID3D11Texture2D::from_raw_borrowed(&target) }) else {
             return false;
         };
@@ -87,7 +91,57 @@ impl Spatial {
             return false;
         };
         prepare_compute(immediate);
-        let words = [input[0], input[1], output[0], output[1]];
+        let Some(input_texture) = (unsafe { ID3D11Texture2D::from_raw_borrowed(&source) }) else {
+            return false;
+        };
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { input_texture.GetDesc(&mut desc) };
+        let source = if desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32 == 0 {
+            // Native-sized AA may resolve directly into a render-target-only framebuffer.
+            // Copy its first mip before binding it as an EASU input.
+            if self.readable.as_ref().is_none_or(|texture| {
+                let mut previous = D3D11_TEXTURE2D_DESC::default();
+                unsafe { texture.GetDesc(&mut previous) };
+                (previous.Width, previous.Height, previous.Format)
+                    != (desc.Width, desc.Height, desc.Format)
+            }) {
+                desc.MipLevels = 1;
+                desc.ArraySize = 1;
+                desc.Usage = D3D11_USAGE_DEFAULT;
+                desc.BindFlags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
+                desc.CPUAccessFlags = 0;
+                desc.MiscFlags = 0;
+                let mut replacement = None;
+                if unsafe { device.CreateTexture2D(&desc, None, Some(&mut replacement)) }.is_err() {
+                    return false;
+                }
+                self.readable = replacement;
+            }
+            let Some(readable) = self.readable.as_ref() else {
+                return false;
+            };
+            unsafe {
+                immediate.CopySubresourceRegion(readable, 0, 0, 0, 0, input_texture, 0, None)
+            };
+            readable.as_raw()
+        } else {
+            source
+        };
+        let view = unsafe { source_view(device.as_raw(), source, info.view_format) };
+        if view.is_null() {
+            return false;
+        }
+        let view = unsafe { ID3D11ShaderResourceView::from_raw(view) };
+        let words = [
+            input[0],
+            input[1],
+            output[0],
+            output[1],
+            u32::from(resolved_colour),
+            0,
+            0,
+            0,
+        ];
         unsafe {
             immediate.UpdateSubresource(&self.constants, 0, None, words.as_ptr().cast(), 0, 0)
         };

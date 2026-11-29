@@ -222,11 +222,41 @@ pub(crate) unsafe extern "C" fn rsf_native_sr_evaluate(
     unsafe { evaluate(context, pass) }
 }
 
+unsafe fn resolved_colour(context: Texture, pass: &Pass) -> i32 {
+    if pass.role != RSF_GAME_RENDER_SR
+        || pass.color_input.is_null()
+        || pass.color_output.is_null()
+        || pass.render_rect[..2] != [0, 0]
+        || pass.output_rect[..2] != [0, 0]
+        || unsafe { rsf_d3d11_output_is_immediate(context) } == 0
+        || !unsafe { validate_device(context, pass) }
+    {
+        return INVALID;
+    }
+    let (Some(render), Some(output)) = (extent(pass.render_rect), extent(pass.output_rect)) else {
+        return INVALID;
+    };
+    let src = unsafe { texture_desc(pass.color_input) };
+    if src.width < render[0] || src.height < render[1] || src.samples != 1 || src.layers != 1 {
+        return INVALID;
+    }
+    let Some(_bindings) =
+        (unsafe { SavedBindings::new(context, rsf_d3d11_state_save, rsf_d3d11_state_restore) })
+    else {
+        return RESOURCE_FAILED;
+    };
+    unsafe { clear_predication(context) };
+    unsafe { crate::dlss_pipeline::resolved_colour(context, pass, render, output) }
+}
+
 unsafe fn evaluate(context: *mut c_void, pass: *const Pass) -> i32 {
     if context.is_null() || !unsafe { has_capacity(pass) } {
         return INVALID;
     }
     let pass = unsafe { &*pass };
+    if pass.flags & rsf_game_sys::RSF_GAME_RENDER_RESOLVED_COLOUR != 0 {
+        return unsafe { resolved_colour(context, pass) };
+    }
     let [output_width, output_height] = match validate_pass(pass) {
         Ok(extent) => extent,
         Err(code) => return code,

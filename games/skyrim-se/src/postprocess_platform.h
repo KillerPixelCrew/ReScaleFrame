@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include <rescaleframe/game_renderer.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -20,5 +21,7 @@ _Static_assert(sizeof(rsf_skyrim_cs_hdr_call) == 40 && offsetof(rsf_skyrim_cs_hd
 _Static_assert(sizeof(rsf_skyrim_taa_receipt) == 24 && offsetof(rsf_skyrim_taa_receipt, enabled) == 16,
     "Skyrim TAA receipt layout");
 
-void rsf_skyrim_postprocess_prepare(const rsf_skyrim_cs_hdr_call*, rsf_skyrim_taa_receipt*);
+void rsf_skyrim_postprocess_prepare(const rsf_skyrim_cs_hdr_call*, rsf_skyrim_taa_receipt*, rsf_game_render_pass* late);
+bool rsf_skyrim_main_scale(uintptr_t caller);
+bool rsf_skyrim_resolved_colour(const rsf_game_render_pass*, uintptr_t draw_caller, uint32_t source, uint32_t dest);
 void rsf_skyrim_postprocess_restore(const rsf_skyrim_taa_receipt*);

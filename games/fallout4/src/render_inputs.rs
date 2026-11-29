@@ -298,6 +298,45 @@ fn slot_maps() -> Option<[u32; 3]> {
     ])
 }
 
+/// Lease the texture behind the effect input SRV, the destination RTV and its readable alias.
+pub(crate) fn spatial_targets(
+    source: u32,
+    dest: u32,
+) -> Option<(ID3D11Texture2D, ID3D11Texture2D, Option<ID3D11Texture2D>)> {
+    use windows::Win32::Graphics::Direct3D11::{ID3D11RenderTargetView, ID3D11ShaderResourceView};
+    use windows::core::Interface;
+    let renderer = crate::build_layout::renderer_object(image());
+    let record = |logical| {
+        if logical > 100 {
+            return None;
+        }
+        let index = read::<u32>(colour_map(logical)).filter(|&i| i < 101)?;
+        read::<Target>(target_at(renderer, index))
+    };
+    let src = record(source)?;
+    let dst = record(dest)?;
+    let raw_srv = src.srv as *mut c_void;
+    let raw_rtv = dst.rtv as *mut c_void;
+    let output = unsafe { ID3D11RenderTargetView::from_raw_borrowed(&raw_rtv)?.GetResource() }
+        .ok()?
+        .cast::<ID3D11Texture2D>()
+        .ok()?;
+    let input = if source == dest {
+        output.clone()
+    } else {
+        unsafe { ID3D11ShaderResourceView::from_raw_borrowed(&raw_srv)?.GetResource() }
+            .ok()?
+            .cast()
+            .ok()?
+    };
+    if record(source)? != src || record(dest)? != dst {
+        return None;
+    }
+    let alias = dst.copy_texture as *mut c_void;
+    let readable = unsafe { ID3D11Texture2D::from_raw_borrowed(&alias) }.cloned();
+    Some((input, output, readable))
+}
+
 /// The logical-to-platform colour map entry for `logical`.
 fn colour_map(logical: u32) -> usize {
     address(Site::Targets).wrapping_add(0xdf4 + logical as usize * 4)

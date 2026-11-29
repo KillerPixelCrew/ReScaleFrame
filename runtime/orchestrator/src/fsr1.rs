@@ -13,8 +13,8 @@ pub(crate) fn plan(output: [u32; 2], quality: u32) -> [u32; 2] {
 }
 
 /// The once-per-context report that an FSR1 frame arrived jittered. FSR1 has no history and
-/// samples without a jitter offset, so a jittered input shows as a shaking image: the
-/// integration still jitters although its plan says not to (`rsf_game_render_config::jitters`).
+/// samples without a jitter offset, so unresolved camera jitter remains visible.
+/// Adapters with a native AA resolve report it on the late colour lease.
 pub(crate) fn jittered_input(
     spatial: bool,
     jitter: [f32; 2],
@@ -25,8 +25,7 @@ pub(crate) fn jittered_input(
     }
     *reported = true;
     Some(format!(
-        "FSR1 input is jittered ({:.3},{:.3} px): the integration still jitters its camera while \
-         FSR1 is selected; the image will shake until it stops",
+        "FSR1 input is jittered ({:.3},{:.3} px): the spatial pass received unresolved scene colour",
         jitter[0], jitter[1]
     ))
 }

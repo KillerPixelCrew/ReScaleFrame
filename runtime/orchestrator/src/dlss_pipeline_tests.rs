@@ -349,9 +349,10 @@ pub(super) unsafe fn spatial_run(
     source: Raw,
     target: Raw,
     [input, output]: [[u32; 2]; 2],
+    resolved_colour: bool,
 ) -> i32 {
     call(format!(
-        "spatial {:x} {:x}->{:x} {}x{}->{}x{}",
+        "spatial {:x} {:x}->{:x} {}x{}->{}x{} resolved={resolved_colour}",
         pass as usize, source as usize, target as usize, input[0], input[1], output[0], output[1]
     ));
     0
@@ -407,6 +408,7 @@ pub(super) unsafe extern "C" fn sharpen(
     _: *const Sharpening,
     _: *const SharpenFrame,
 ) -> i32 {
+    call("sharpen");
     1
 }
 pub(super) unsafe extern "C" fn alternate_create(
@@ -1386,6 +1388,42 @@ fn dlss_motion_scale_reaches_the_previous_feature_location() {
         assert!((dense - previous).abs() < 1e-6);
     }
     assert_eq!(dlss_motion_scale(0.5, false, false), 0.5);
+}
+
+#[test]
+fn resolved_colour_uses_easu_then_sharpening_without_decoding_motion() {
+    let pipeline = Pipeline::new();
+    PIPE.set(&pipeline);
+    assert_eq!(
+        unsafe { pipeline.start_backend(fake(), &setup(), RSF_SR_SPATIAL) },
+        OK
+    );
+    let mut pass = rsf_game_sys::rsf_game_render_pass {
+        color_input: handle(SCENE),
+        ..Default::default()
+    };
+    pass.camera.jitter_pixels = [0.25, -0.5];
+    with(|world| world.calls.clear());
+    assert_eq!(
+        unsafe {
+            pipeline.evaluate_resolved(handle(7), &pass, [752, 423], [1280, 720], |_| {
+                call("publish resolved");
+                true
+            })
+        },
+        OK
+    );
+    let calls = with(|world| world.calls.clone());
+    assert!(
+        calls[0].starts_with("spatial ") && calls[0].ends_with("resolved=true"),
+        "{calls:?}"
+    );
+    assert_eq!(&calls[1..], &["sharpen", "publish resolved"]);
+    assert_eq!(logged("FSR1 input is jittered"), 0);
+    assert_eq!(
+        unsafe { pipeline.evaluate_resolved(handle(7), &pass, [752, 423], [1280, 720], |_| false) },
+        RESOURCE_FAILED
+    );
 }
 
 #[test]

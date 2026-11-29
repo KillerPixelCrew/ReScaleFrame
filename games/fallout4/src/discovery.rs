@@ -30,6 +30,9 @@ use std::sync::OnceLock;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub(crate) enum Site {
+    EffectDispatch,
+    EffectDraw,
+    SpatialDrawReturn,
     // CPU producer hooks.
     Swap,
     Keyboard,
@@ -163,6 +166,8 @@ pub(crate) enum Site {
     ControlsVtable,
     TaaVtable,
     TaaQuery,
+    SpatialVtable,
+    SpatialActive,
     CameraVtable,
     PeekImport,
     WaitImport,
@@ -172,6 +177,7 @@ pub(crate) enum Site {
     WrapperCall,
     EffectsCall,
     HudlessCall,
+    FinalRangeReturn,
     LoadingMenu,
     MainMenu,
     PauseMenu,
@@ -252,6 +258,20 @@ const IMAGESPACE_CALL_1: &str = "E8 ?? ?? ?? ?? 8B 46 20 85 C0 74 28 83 E8 01 89
 
 /// Indexed by [`Site`]. Derived from 1.11.240.0 by tools/derive-site-patterns.py.
 const SIGNATURES: [Signature; PATTERN_SITES] = [
+    called(
+        "imagespace effect dispatch",
+        "E8 ?? ?? ?? ?? 8B 15 ?? ?? ?? ?? 3B FA 75 ?? 44 3B F6 75 ??",
+        "4C 8B DC 49 89 5B 08 49 89 6B 10 49 89 73 18 49 89 7B 20 41 56 48 83 EC 70 66 0F 6F 05 ?? ?? ?? ?? 48 8B E9",
+    ),
+    at(
+        "issue render pass",
+        "40 56 57 41 54 41 55 41 56 48 83 EC 20 39 15 ?? ?? ?? ?? 45 0F B6 E0 4C 8B 71 08",
+    ),
+    returns(
+        "imagespace shader draw return",
+        15,
+        "45 33 C0 48 8D 4C 24 40 33 D2 E8 ?? ?? ?? ?? 48 8B 86 70 FE FF FF",
+    ),
     at(
         "Swap",
         "48 89 5C 24 08 57 48 81 EC 40 01 00 00 48 8B 05 ?? ?? ?? ?? 48 8B D9",
@@ -824,6 +844,8 @@ const DERIVED: [&str; SITES - PATTERN_SITES] = [
     "PlayerControls vtable",
     "TAA vtable",
     "TAA active query",
+    "dynamic-resolution effect vtable",
+    "dynamic-resolution active query",
     "PlayerCamera vtable",
     "PeekMessageA import",
     "WaitForSingleObjectEx import",
@@ -833,6 +855,7 @@ const DERIVED: [&str; SITES - PATTERN_SITES] = [
     "wrapper call",
     "Effects call",
     "HUDless viewport call",
+    "final imagespace range return",
     "LoadingMenu query",
     "MainMenu query",
     "PauseMenu query",
@@ -847,34 +870,44 @@ const DERIVED: [&str; SITES - PATTERN_SITES] = [
     "VATSMenu name",
 ];
 
-fn name(site: Site) -> &'static str {
+pub(crate) fn name(site: Site) -> &'static str {
     match SIGNATURES.get(site as usize) {
         Some(signature) => signature.name,
         None => DERIVED[site as usize - PATTERN_SITES],
     }
 }
 
+pub(crate) const SPATIAL_SITES: [Site; 6] = [
+    Site::EffectDispatch,
+    Site::EffectDraw,
+    Site::SpatialDrawReturn,
+    Site::SpatialVtable,
+    Site::SpatialActive,
+    Site::FinalRangeReturn,
+];
+
 /// The 1.11.240.0 RVAs, indexed by [`Site`]: documentation and the installed-image test.
 #[cfg(test)]
 const RECORDED: [usize; SITES] = [
-    0xc3_3250, 0x167_5140, 0x167_54d0, 0xc3_39d0, 0x167_2540, 0x167_3ae0, 0xdd_be50, 0xc3_4eb0,
-    0xbd_6850, 0xbd_51c0, 0xc3_46b1, 0xc3_46c0, 0xc3_a992, 0xc3_a970, 0xc3_15c0, 0xc3_42ba,
-    0xc3_42de, 0xc3_4ec8, 0xbd_7653, 0xc3_4eec, 0xbd_76df, 0x167_3b74, 0xc3_38ea, 0xc3_391e,
-    0xc3_398b, 0xc3_39c1, 0xdd_bffb, 0xdd_c44c, 0x167_465c, 0x167_78a2, 0x167_60df, 0x167_3d1c,
-    0x167_7a5f, 0x167_7b02, 0x167_4205, 0x167_42a4, 0x167_7bb7, 0x183_9ed0, 0x21f_38b0, 0x181_8550,
-    0x21f_0ac0, 0x183_9ec0, 0x21f_a200, 0x218_5420, 0xc3_35ec, 0x21f_9f78, 0x21f_9f34, 0xc3_82a5,
-    0xc3_83c7, 0xc3_9d6f, 0xc3_9e13, 0x182_c02d, 0x182_c597, 0x21f_30b0, 0x182_bf20, 0x182_d750,
-    0x182_d580, 0x181_7ef0, 0x21f_3294, 0x21f_3b36, 0x21f_3db6, 0x21f_0e25, 0x182_d9d9, 0x182_da63,
-    0x182_db0f, 0x182_d647, 0x183_985b, 0x183_9bc9, 0x183_9c3c, 0x183_9cb1, 0x183_9e00, 0x183_a278,
-    0x183_a2d4, 0x183_a4a0, 0x181_7f97, 0x182_3db7, 0x182_3f14, 0x182_430d, 0x218_56df, 0x18_a246,
-    0x182_e226, 0xc3_3a60, 0x165_ba9f, 0x1a8_0320, 0x1a8_0480, 0x1a8_04a0, 0x102_b5c0, 0x182_4d45,
-    0x32d_d130, 0x3e7_5cb8, 0x327_3ae0, 0x31f_0b80, 0x32a_12f0, 0x32a_1320, 0x38e_13a0, 0x3a2_5d10,
-    0x38e_1398, 0x38e_13b0, 0x3a2_5d00, 0x3e7_3018, 0x3d8_71a0, 0x2f4_d750, 0x32d_d338, 0x339_f430,
-    0x3e5_e4b0, 0x292_9458, 0x292_93f8, 0x3e6_2250, 0x3e6_2190, 0x2f9_7b30, 0x3e6_22d0, 0x3e6_2210,
-    0x30e_8930, 0x30e_6e58, 0x255_dd10, 0x2f3_0fc0, 0x255_e3b8, 0xbd_72e0, 0xbd_7430, 0x257_1a30,
-    0x291_5eb0, 0x221_4fc0, 0x25a_a6d8, 0x244_0a98, 0x244_0318, 0x244_0f10, 0x244_1758, 0x22c_4cd9,
-    0xbd_6945, 0x21f_a288, 0x21f_a2ca, 0x1a8_7520, 0x1a8_79a0, 0x1a8_7e20, 0x1a8_7fd0, 0x1a8_7a30,
-    0x1a8_90b0, 0x3db_d830, 0x3db_d8b0, 0x3db_d930, 0x3db_d960, 0x3db_d8d0, 0x3db_db40,
+    0x218_5610, 0x221_fb60, 0x224_e9e5, 0xc3_3250, 0x167_5140, 0x167_54d0, 0xc3_39d0, 0x167_2540,
+    0x167_3ae0, 0xdd_be50, 0xc3_4eb0, 0xbd_6850, 0xbd_51c0, 0xc3_46b1, 0xc3_46c0, 0xc3_a992,
+    0xc3_a970, 0xc3_15c0, 0xc3_42ba, 0xc3_42de, 0xc3_4ec8, 0xbd_7653, 0xc3_4eec, 0xbd_76df,
+    0x167_3b74, 0xc3_38ea, 0xc3_391e, 0xc3_398b, 0xc3_39c1, 0xdd_bffb, 0xdd_c44c, 0x167_465c,
+    0x167_78a2, 0x167_60df, 0x167_3d1c, 0x167_7a5f, 0x167_7b02, 0x167_4205, 0x167_42a4, 0x167_7bb7,
+    0x183_9ed0, 0x21f_38b0, 0x181_8550, 0x21f_0ac0, 0x183_9ec0, 0x21f_a200, 0x218_5420, 0xc3_35ec,
+    0x21f_9f78, 0x21f_9f34, 0xc3_82a5, 0xc3_83c7, 0xc3_9d6f, 0xc3_9e13, 0x182_c02d, 0x182_c597,
+    0x21f_30b0, 0x182_bf20, 0x182_d750, 0x182_d580, 0x181_7ef0, 0x21f_3294, 0x21f_3b36, 0x21f_3db6,
+    0x21f_0e25, 0x182_d9d9, 0x182_da63, 0x182_db0f, 0x182_d647, 0x183_985b, 0x183_9bc9, 0x183_9c3c,
+    0x183_9cb1, 0x183_9e00, 0x183_a278, 0x183_a2d4, 0x183_a4a0, 0x181_7f97, 0x182_3db7, 0x182_3f14,
+    0x182_430d, 0x218_56df, 0x18_a246, 0x182_e226, 0xc3_3a60, 0x165_ba9f, 0x1a8_0320, 0x1a8_0480,
+    0x1a8_04a0, 0x102_b5c0, 0x182_4d45, 0x32d_d130, 0x3e7_5cb8, 0x327_3ae0, 0x31f_0b80, 0x32a_12f0,
+    0x32a_1320, 0x38e_13a0, 0x3a2_5d10, 0x38e_1398, 0x38e_13b0, 0x3a2_5d00, 0x3e7_3018, 0x3d8_71a0,
+    0x2f4_d750, 0x32d_d338, 0x339_f430, 0x3e5_e4b0, 0x292_9458, 0x292_93f8, 0x3e6_2250, 0x3e6_2190,
+    0x2f9_7b30, 0x3e6_22d0, 0x3e6_2210, 0x30e_8930, 0x30e_6e58, 0x255_dd10, 0x2f3_0fc0, 0x255_e3b8,
+    0xbd_72e0, 0xbd_7430, 0x257_1a30, 0x291_5eb0, 0x221_4fc0, 0x291_ab08, 0x225_f190, 0x25a_a6d8,
+    0x244_0a98, 0x244_0318, 0x244_0f10, 0x244_1758, 0x22c_4cd9, 0xbd_6945, 0x21f_a288, 0x21f_a2ca,
+    0x21f_a2bc, 0x1a8_7520, 0x1a8_79a0, 0x1a8_7e20, 0x1a8_7fd0, 0x1a8_7a30, 0x1a8_90b0, 0x3db_d830,
+    0x3db_d8b0, 0x3db_d930, 0x3db_d960, 0x3db_d8d0, 0x3db_db40,
 ];
 
 /// A relation the code fixes through an operand: the `disp32` at `from + disp`, relative to
@@ -941,6 +974,8 @@ const LINKS: &[Link] = &[
     calls(Site::ImagespaceCall2, Site::Imagespace),
     calls(Site::ImagespaceCall3, Site::Imagespace),
     calls(Site::EffectsCall, Site::Effects),
+    calls(Site::FinalRangeReturn, Site::Effects),
+    calls(Site::SpatialDrawReturn, Site::EffectDraw),
     calls(Site::HudlessCall, Site::ViewportStore),
     link(Site::BuilderCall, 1, 5, Site::Builder, 0),
     link(Site::SetterCall, 1, 5, Site::ViewportBuilder, 0),
@@ -987,7 +1022,8 @@ const LINKS: &[Link] = &[
 
 /// Pointer slots that hold a derived site: `holder + offset` holds the site's address. Checked
 /// again in live memory, since another module may replace a vtable or job entry.
-const SLOTS: [(Site, Site, isize); 5] = [
+const SLOTS: [(Site, Site, isize); 6] = [
+    (Site::SpatialActive, Site::SpatialVtable, 64),
     (Site::JobName, Site::JobDescriptor, 8),
     (Site::JobEnd, Site::JobDescriptor, 0),
     (Site::WorkerDestructor, Site::WorkerVtable, 0),
@@ -997,7 +1033,13 @@ const SLOTS: [(Site, Site, isize); 5] = [
 ];
 
 /// Expected bytes at derived code sites, as (site, pattern, offset of the site in the pattern).
-const CHECKS: [(Site, &str, usize); 14] = [
+const CHECKS: [(Site, &str, usize); 16] = [
+    (
+        Site::FinalRangeReturn,
+        "89 44 24 20 44 8D 4A F2 44 8D 42 06 E8 ?? ?? ?? ?? 33 D2 48 8D 0D",
+        17,
+    ),
+    (Site::SpatialActive, "32 C0 C3 CC CC", 0),
     // "JobListEnd".
     (Site::JobName, "4A 6F 62 4C 69 73 74 45 6E 64 00", 0),
     (
@@ -1054,7 +1096,11 @@ pub(crate) const MENUS: [(Site, Site, &CStr); 6] = [
 ];
 
 /// RTTI class names of the vtables.
-const VTABLES: [(Site, &[u8]); 4] = [
+const VTABLES: [(Site, &[u8]); 5] = [
+    (
+        Site::SpatialVtable,
+        b".?AVImageSpaceEffectUpsampleDynamicResolution@@\0",
+    ),
     (Site::WorkerVtable, b".?AVServingThread@JobListManager@@\0"),
     (Site::ControlsVtable, b".?AVPlayerControls@@\0"),
     (Site::TaaVtable, b".?AVImageSpaceEffectTemporalAA@@\0"),
@@ -1167,7 +1213,11 @@ fn derive(
     sites: &mut [usize; SITES],
 ) -> Result<(), String> {
     let set = |sites: &mut [usize; SITES], site: Site, value: Result<usize, Miss>| {
-        sites[site as usize] = value.map_err(refused(site))?;
+        sites[site as usize] = if SPATIAL_SITES.contains(&site) {
+            value.unwrap_or(0)
+        } else {
+            value.map_err(refused(site))?
+        };
         Ok::<_, String>(())
     };
     for (site, library, function) in IMPORTS {
@@ -1206,6 +1256,7 @@ fn derive(
     for (site, caller, callee) in [
         (Site::WrapperCall, Site::JobEnd, Site::Wrapper),
         (Site::EffectsCall, Site::Imagespace, Site::Effects),
+        (Site::FinalRangeReturn, Site::Imagespace, Site::Effects),
         (Site::HudlessCall, Site::Imagespace, Site::ViewportStore),
     ] {
         let &(_, text, end) = CHECKS
@@ -1254,6 +1305,10 @@ fn check(
     mut read: impl FnMut(usize, &mut [u8]) -> bool,
 ) -> Result<(), String> {
     for (site, text, at) in CHECKS {
+        // The optional final scale group is verified independently before its hooks are created.
+        if SPATIAL_SITES.contains(&site) {
+            continue;
+        }
         let pattern = parse(text);
         let mut bytes = vec![0; pattern.len()];
         let start = sites[site as usize].wrapping_sub(at);
@@ -1262,6 +1317,9 @@ fn check(
         }
     }
     for link in LINKS {
+        if SPATIAL_SITES.contains(&link.from) {
+            continue;
+        }
         let target = decode(sites[link.from as usize], link.disp, link.next, &mut read);
         if target != sites[link.to as usize].checked_add_signed(link.addend) {
             return Err(format!(
@@ -1280,9 +1338,16 @@ fn resolve_image(
     image_base: u64,
     mut read: impl FnMut(usize, &mut [u8]) -> bool,
 ) -> Result<[usize; SITES], String> {
-    let found = signature::resolve(code, &SIGNATURES).map_err(|refusal| refusal.to_string())?;
+    let required = Site::Swap as usize;
+    let found =
+        signature::resolve(code, &SIGNATURES[required..]).map_err(|refusal| refusal.to_string())?;
     let mut sites = [0; SITES];
-    sites[..PATTERN_SITES].copy_from_slice(&found);
+    sites[required..PATTERN_SITES].copy_from_slice(&found);
+    for (slot, signature) in sites[..required].iter_mut().zip(&SIGNATURES[..required]) {
+        if let Ok(found) = signature::resolve(code, std::slice::from_ref(signature)) {
+            *slot = found[0];
+        }
+    }
     derive(code, data, image_base, &mut read, &mut sites)?;
     check(&sites, read)?;
     Ok(sites)

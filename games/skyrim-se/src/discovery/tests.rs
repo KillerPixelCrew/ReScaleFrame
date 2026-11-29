@@ -79,6 +79,14 @@ fn every_site_resolves_in_the_installed_executable() {
             assert!(pattern.matches(bytes), "{} guard", signature.name);
         }
     }
+    for (ret, entry) in [
+        (Site::FinalScaleReturn, Site::FinalScale),
+        (Site::ScaleDrawReturn, Site::ScaleDraw),
+    ] {
+        let start = sites[ret as usize] - 5;
+        let (bytes, _) = image.span(start, 5).unwrap();
+        assert_eq!(rip_target(start, bytes, 1, 5), Some(sites[entry as usize]));
+    }
     // The unpatched creation call reaches the thunk found from the import table.
     let create = sites[Site::CreateCall as usize];
     let (call, _) = image.span(create, 5).unwrap();

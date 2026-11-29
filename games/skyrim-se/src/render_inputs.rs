@@ -224,6 +224,7 @@ pub(crate) fn produce(
     manager: usize,
     host: &rsf_game_host_services,
     fg: bool,
+    late: &mut rsf_game_render_pass,
 ) -> Option<bool> {
     let admitted = if fg {
         begin_inputs(host)
@@ -234,6 +235,32 @@ pub(crate) fn produce(
         return None;
     }
     let mut pass = empty_pass();
+    if !fg && let Some((render, output)) = crate::resolution::resolved_extent(host.session_id) {
+        let base = platform.main_module();
+        let frame = platform.read_u32(base + rva(Site::NativeFrame))?;
+        let window = platform
+            .read_usize(base + rva(Site::ActiveWindow))
+            .filter(|&window| window != 0)?;
+        // This imagespace caller supplies the colour lease independently of temporal/FG metadata.
+        // Report the actual camera if its same-frame reader succeeds.
+        if let Some(view) = read_frame(platform, manager, false, host.session_id, &mut pass) {
+            pass_identity(&mut pass, &view, host.session_id, false);
+            pass.camera_valid = 1;
+        }
+        pass.struct_size = size_of_val(&pass) as u32;
+        pass.session_id = host.session_id;
+        pass.native_frame = u64::from(frame);
+        pass.window_key = window as u64;
+        pass.role = RSF_GAME_RENDER_SR;
+        pass.flags |= RSF_GAME_RENDER_PRIMARY | RSF_GAME_RENDER_NO_FG;
+        render_identity(&mut pass);
+        [pass.camera.render_width, pass.camera.render_height] = render;
+        [pass.camera.output_width, pass.camera.output_height] = output;
+        pass.render_rect = [0, 0, render[0] as i32, render[1] as i32];
+        pass.output_rect = [0, 0, output[0] as i32, output[1] as i32];
+        *late = pass.without_resources();
+        return Some(false);
+    }
     let view = read_frame(platform, manager, fg, host.session_id, &mut pass)?;
     let base = platform.main_module();
     if base == 0 {
@@ -279,6 +306,7 @@ pub(crate) fn produce(
     }
     pass.flags |= RSF_GAME_RENDER_NO_FG;
     bind_inputs(&mut pass, &view, &inputs);
+    pass.flags |= rsf_game_sys::RSF_GAME_RENDER_HAS_RESOLVED_SEAM;
     let reconstructed = if view.render == view.output {
         unsafe { call_upscale(host, context, &pass) }
     } else {

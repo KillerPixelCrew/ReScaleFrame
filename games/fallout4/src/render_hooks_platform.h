@@ -21,7 +21,10 @@ enum {
     RenderHookImagespace = 5,        // void()
     RenderHookEffects = 6,           // void(void*, uint32_t, uint32_t, uint32_t, uint32_t)
     RenderHookTaa = 7,               // bool(void* effect)
-    RenderHookCount = 8
+    RenderHookSpatialActive,
+    RenderHookEffectDispatch,
+    RenderHookEffectDraw,
+    RenderHookCount
 };
 
 bool rsf_fallout4_render_create_hook(uint32_t hook, void* target);
@@ -38,7 +41,9 @@ RSF_FALLOUT4_RENDER_ASSERT(sizeof(NativePrepassCall) == 48 && offsetof(NativePre
 
 // The Rust seams each detour calls around its original.
 bool rsf_fallout4_render_begin_world(uintptr_t caller, bool ordinary_world);
-void rsf_fallout4_render_after_world(void);
+uintptr_t rsf_fallout4_spatial_range(uintptr_t, uintptr_t, uint32_t, uint32_t, uint32_t, uint32_t);
+bool rsf_fallout4_spatial_final_caller(uintptr_t);
+bool rsf_fallout4_spatial_draw(uintptr_t caller, uint32_t source, uint32_t dest);
 void rsf_fallout4_render_after_viewport(uintptr_t caller, uintptr_t manager, bool enabled);
 void rsf_fallout4_render_before_dynamic_resolution(void);
 void rsf_fallout4_render_after_dynamic_resolution(uintptr_t caller, uintptr_t manager);

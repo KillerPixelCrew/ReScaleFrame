@@ -23,6 +23,10 @@ use std::sync::OnceLock;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub(crate) enum Site {
+    FinalScale,
+    FinalScaleReturn,
+    ScaleDraw,
+    ScaleDrawReturn,
     Jitter,
     Process,
     ProcessCall,
@@ -121,6 +125,24 @@ const fn global(name: &'static str, disp: usize, next: usize, pattern: &'static 
 
 /// Indexed by [`Site`]. Patterns were derived from 1.7.104.0 by tools/derive-site-patterns.py.
 const SIGNATURES: [Signature; PATTERN_SITES] = [
+    at(
+        "native final scaler",
+        "48 89 6C 24 18 48 89 74 24 20 57 48 83 EC 40 83 3D ?? ?? ?? ?? 00 41 0F B6 E9 41 8B F8",
+    ),
+    returns(
+        "main final scaler return",
+        12,
+        "48 8B 89 F8 01 00 00 E8 ?? ?? ?? ?? 48 8B 5C 24 70",
+    ),
+    at(
+        "imagespace shader draw",
+        "40 57 48 83 EC 40 48 C7 44 24 30 FE FF FF FF 48 89 5C 24 58 48 89 74 24 60 48 8B DA 48 8B F9 48 8B 01 FF 50 50",
+    ),
+    returns(
+        "final scaler draw return",
+        10,
+        "48 8B 0E 33 D2 E8 ?? ?? ?? ?? 48 83 3D ?? ?? ?? ?? 00 74 12",
+    ),
     at(
         "jitter",
         "48 8B 05 ?? ?? ?? ?? 0F 57 C0 48 8B 90 F0 01 00 00",
@@ -410,14 +432,14 @@ const SIGNATURES: [Signature; PATTERN_SITES] = [
 /// The 1.7.104.0 RVAs, indexed by [`Site`]: documentation and the installed-image test.
 #[cfg(test)]
 const RECORDED: [usize; SITES] = [
-    0x101_e360, 0x14e_dbf0, 0x153_ade7, 0x154_4df4, 0x101_e130, 0x100_9f70, 0x100_9960, 0x100_ae80,
-    0x101_2320, 0x116_ac80, 0x101_0de0, 0x116_9530, 0x116_9590, 0x65_8870, 0xcf_95f0, 0x65_65b0,
-    0xcf_a650, 0x65_6e60, 0x7a_d900, 0x8f_d590, 0x60_eaf0, 0x60_eb80, 0x77_6290, 0x74_5200,
-    0x55_8e70, 0x65_8b14, 0x65_9334, 0x65_6e32, 0xeb_c248, 0x333_0188, 0x333_63f4, 0x333_0198,
-    0x333_1f40, 0x333_1f30, 0x333_3f58, 0x333_64c8, 0x333_64b4, 0x333_63c4, 0x333_63a0, 0x333_6400,
-    0x33d_40a0, 0x33d_3d28, 0x343_6358, 0x20c_fc18, 0x20c_fc38, 0x20c_fcbc, 0x333_1990, 0x219_e5c0,
-    0x21a_05c8, 0x323_0740, 0x323_0530, 0x323_0778, 0x322_0a90, 0x320_4b30, 0x31a_5698, 0x31a_5478,
-    0x15b_9412, 0x17c_92e0, 0x20b_5130, 0x6e_6030,
+    0x154_6520, 0x14e_dfa1, 0x156_5090, 0x154_6677, 0x101_e360, 0x14e_dbf0, 0x153_ade7, 0x154_4df4,
+    0x101_e130, 0x100_9f70, 0x100_9960, 0x100_ae80, 0x101_2320, 0x116_ac80, 0x101_0de0, 0x116_9530,
+    0x116_9590, 0x65_8870, 0xcf_95f0, 0x65_65b0, 0xcf_a650, 0x65_6e60, 0x7a_d900, 0x8f_d590,
+    0x60_eaf0, 0x60_eb80, 0x77_6290, 0x74_5200, 0x55_8e70, 0x65_8b14, 0x65_9334, 0x65_6e32,
+    0xeb_c248, 0x333_0188, 0x333_63f4, 0x333_0198, 0x333_1f40, 0x333_1f30, 0x333_3f58, 0x333_64c8,
+    0x333_64b4, 0x333_63c4, 0x333_63a0, 0x333_6400, 0x33d_40a0, 0x33d_3d28, 0x343_6358, 0x20c_fc18,
+    0x20c_fc38, 0x20c_fcbc, 0x333_1990, 0x219_e5c0, 0x21a_05c8, 0x323_0740, 0x323_0530, 0x323_0778,
+    0x322_0a90, 0x320_4b30, 0x31a_5698, 0x31a_5478, 0x15b_9412, 0x17c_92e0, 0x20b_5130, 0x6e_6030,
 ];
 
 /// Field of the renderer reached only through its base (`renderer + A58`): the first
@@ -484,9 +506,16 @@ fn resolve_image(
     image_base: u64,
     read: impl FnMut(usize, &mut [u8]) -> bool,
 ) -> Result<[usize; SITES], String> {
-    let found = signature::resolve(code, &SIGNATURES).map_err(|refusal| refusal.to_string())?;
+    let required = Site::Jitter as usize;
+    let found =
+        signature::resolve(code, &SIGNATURES[required..]).map_err(|refusal| refusal.to_string())?;
     let mut sites = [0; SITES];
-    sites[..PATTERN_SITES].copy_from_slice(&found);
+    sites[required..PATTERN_SITES].copy_from_slice(&found);
+    for (slot, signature) in sites[..required].iter_mut().zip(&SIGNATURES[..required]) {
+        if let Ok(found) = signature::resolve(code, std::slice::from_ref(signature)) {
+            *slot = found[0];
+        }
+    }
     derive(code, data, image_base, read, &mut sites)?;
     Ok(sites)
 }
@@ -589,8 +618,14 @@ pub(crate) fn verify(platform: &Platform, base: usize, site: Site) -> bool {
     };
     platform.read(base.wrapping_add(start), bytes)
         && pattern.matches(bytes)
-        && (site != Site::CreateThunk
-            || rip_target(resolved, bytes, 2, 6) == Some(rva(Site::CreateImport)))
+        && match site {
+            Site::CreateThunk => rip_target(start, bytes, 2, 6) == Some(rva(Site::CreateImport)),
+            Site::FinalScaleReturn => {
+                rip_target(start, bytes, 8, 12) == Some(rva(Site::FinalScale))
+            }
+            Site::ScaleDrawReturn => rip_target(start, bytes, 6, 10) == Some(rva(Site::ScaleDraw)),
+            _ => true,
+        }
 }
 
 /// SSE Display Tweaks' creation wrapper (where its relay of the game's creation call lands) and

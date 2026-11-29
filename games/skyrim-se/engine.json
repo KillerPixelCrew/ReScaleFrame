@@ -1,4 +1,10 @@
 {
+  "resolved_spatial_colour": {
+    "native_sites": "MainProcess 14edbf0, TAA 14eddbf, native final scaler 14edf9c and shader draw 1546672",
+    "scope": "Engine jitter and TAA history through native imagespace, final scale at planned render extent to framebuffer 0. RVAs are evidence only.",
+    "validation": "Installed PE and packaged shader inspected, Windows synthetic checks passed. Visual acceptance pending.",
+    "research": "docs/research/bethesda-native-aa-spatial-20261129.md"
+  },
   "game": {
     "id": "skyrim-se",
     "title": "Skyrim Special Edition",
@@ -239,7 +245,7 @@
     "render_counter_rva": "0x33363f4",
     "source_frame_id": 0,
     "generation_allowed": false,
-    "taa_bypass": "Only around native processor after successful complete SR output; native enable byte restored after return",
+    "taa_bypass": "Temporal vendor SR temporarily bypasses TAA after complete pre-HDR reconstruction and restores the native enable byte on return. FSR1 retains engine TAA, jitter and history through final scale.",
     "taa_history_reset_reader_rva": "0x1544df4",
     "taa_history_reset_bytes": "44 39 71 30 74 09 e8 61 05 00 00 44 89 73 30",
     "taa_history_reset": "Preserve mask at +0x30 and set bit 0 after SR success; live off/on run observed native consumption from 1 to 0",

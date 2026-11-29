@@ -98,7 +98,11 @@ pub(crate) fn cleanup_pending() -> bool {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn rsf_skyrim_postprocess_prepare(call: &HdrCall, receipt: &mut TaaReceipt) {
+extern "C" fn rsf_skyrim_postprocess_prepare(
+    call: &HdrCall,
+    receipt: &mut TaaReceipt,
+    late: &mut rsf_game_sys::rsf_game_render_pass,
+) {
     *receipt = TaaReceipt::default();
     let platform = &Platform;
     if !drain(platform, &mut lock_or_recover(&RESTORE)) {
@@ -113,9 +117,9 @@ extern "C" fn rsf_skyrim_postprocess_prepare(call: &HdrCall, receipt: &mut TaaRe
     {
         let host = services();
         // Pre-mutation FG facts must reach the Runtime before SR can write these resources.
-        let _ = render_inputs::produce(platform, call.manager, &host, true);
+        let _ = render_inputs::produce(platform, call.manager, &host, true, late);
         reconstructed =
-            render_inputs::produce(platform, call.manager, &host, false).unwrap_or(false);
+            render_inputs::produce(platform, call.manager, &host, false, late).unwrap_or(false);
     }
     if session::accepting() {
         let number = OBSERVATIONS.fetch_add(1, Ordering::Relaxed);
@@ -150,6 +154,103 @@ extern "C" fn rsf_skyrim_postprocess_restore(receipt: &TaaReceipt) {
             c"Skyrim native TAA restore pending after guarded restore refusal.",
         );
     }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn rsf_skyrim_main_scale(caller: usize) -> bool {
+    caller
+        == Platform.main_module() + crate::discovery::rva(crate::discovery::Site::FinalScaleReturn)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn rsf_skyrim_resolved_colour(
+    basis: &rsf_game_sys::rsf_game_render_pass,
+    caller: usize,
+    source: u32,
+    dest: u32,
+) -> bool {
+    use crate::discovery::{Site, rva};
+    use crate::render_native::{call_upscale, retain};
+    use windows::Win32::Graphics::Direct3D11::{
+        ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11ShaderResourceView,
+    };
+    use windows::Win32::Graphics::Dxgi::IDXGISwapChain;
+    let platform = &Platform;
+    let base = platform.main_module();
+    let host = services();
+    if !session::accepting()
+        || host.session_id != basis.session_id
+        || dest != 0
+        || (caller == 0 && (source != dest || basis.render_rect != basis.output_rect))
+        || (caller != 0
+            && (caller != base + rva(Site::ScaleDrawReturn) || !matches!(source, 41 | 42)))
+        || platform
+            .read_u32(base + rva(Site::NativeFrame))
+            .map(u64::from)
+            != Some(basis.native_frame)
+        || platform.read_usize(base + rva(Site::ActiveWindow)) != Some(basis.window_key as usize)
+    {
+        return false;
+    }
+    let slot = |addr| platform.read_usize(addr).unwrap_or_default() as *mut std::ffi::c_void;
+    let Some(ctx) =
+        (unsafe { retain::<ID3D11DeviceContext>(slot(base + rva(Site::ImmediateContext))) })
+    else {
+        return false;
+    };
+    let Some(chain) = (unsafe { retain::<IDXGISwapChain>(slot(basis.window_key as usize + 0x18)) })
+    else {
+        return false;
+    };
+    let dest_slot = target_slot(base, dest as usize);
+    let Some(output) = (unsafe { retain::<ID3D11RenderTargetView>(slot(dest_slot + 0x10)) })
+        .and_then(|rtv| unsafe { rtv.GetResource() }.ok())
+        .and_then(|resource| resource.cast::<ID3D11Texture2D>().ok())
+    else {
+        return false;
+    };
+    let readable = unsafe { retain::<ID3D11Texture2D>(slot(dest_slot + 8)) };
+    let input = if caller == 0 {
+        Some(output.clone())
+    } else {
+        unsafe {
+            retain::<ID3D11ShaderResourceView>(slot(target_slot(base, source as usize) + 0x18))
+        }
+        .and_then(|srv| unsafe { srv.GetResource() }.ok())
+        .and_then(|resource| resource.cast::<ID3D11Texture2D>().ok())
+    };
+    let Some(input) = input else { return false };
+    let mut pass = *basis;
+    pass.pass_key = if caller == 0 {
+        rva(Site::ProcessCall)
+    } else {
+        rva(Site::ScaleDrawReturn)
+    } as u64;
+    pass.flags |= rsf_game_sys::RSF_GAME_RENDER_RESOLVED_COLOUR;
+    pass.swapchain = chain.as_raw();
+    pass.color_input = input.as_raw();
+    pass.color_output = output.as_raw();
+    pass.color_output_readable = readable
+        .as_ref()
+        .map_or(std::ptr::null_mut(), Interface::as_raw);
+    let accepted = unsafe { call_upscale(&host, ctx.as_raw(), &pass) };
+    static REPORTED: AtomicU64 = AtomicU64::new(0);
+    let bit = 1 << (u32::from(accepted) + 2 * u32::from(caller == 0));
+    if REPORTED.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+        let enabled = platform
+            .read_usize(base + rva(Site::TaaManager))
+            .and_then(|manager| taa::owner(platform, manager))
+            .and_then(|taa| {
+                let mut value = [0];
+                platform
+                    .read(taa.checked_add(taa::ENABLED)?, &mut value)
+                    .then_some(value[0])
+            });
+        platform.log_text(&host, &format!(
+            "Skyrim final scale native={} source_rt={source} output_rt={dest} taa_enabled={enabled:?} render={}x{} output={}x{} fsr1={accepted}",
+            pass.native_frame, pass.camera.render_width, pass.camera.render_height, pass.camera.output_width, pass.camera.output_height));
+    }
+    accepted
 }
 
 fn describe_target(platform: &Platform, base: usize, index: u32) -> String {

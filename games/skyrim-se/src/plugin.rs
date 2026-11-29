@@ -50,6 +50,15 @@ pub(crate) fn admit_observers() -> i32 {
     {
         return 0;
     }
+    let optional = [
+        Site::FinalScale,
+        Site::FinalScaleReturn,
+        Site::ScaleDraw,
+        Site::ScaleDrawReturn,
+    ];
+    let missing = optional
+        .into_iter()
+        .find(|&site| !discovery::verify(platform, base, site));
     crate::observers::bind_targets(
         [
             Site::Jitter,
@@ -57,8 +66,17 @@ pub(crate) fn admit_observers() -> i32 {
             Site::Resolution,
             Site::End,
             Site::Upload,
+            Site::FinalScale,
+            Site::ScaleDraw,
         ]
-        .map(|site| base.wrapping_add(discovery::rva(site))),
+        .map(|site| {
+            if optional.contains(&site) && missing.is_some() {
+                0
+            } else {
+                base + discovery::rva(site)
+            }
+        }),
+        missing,
     );
     1
 }

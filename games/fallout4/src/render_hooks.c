@@ -25,6 +25,15 @@ static TaaActive taa_active;
 static NativePresent native_present;
 static Prepass prepass;
 static DynamicResolution dynamic_resolution;
+typedef void (*EffectDispatch)(void*, uint32_t, uint32_t, uint32_t, void*);
+typedef uintptr_t (*EffectDraw)(void*, uint32_t, uint8_t);
+static EffectDispatch effect_dispatch;
+static EffectDraw effect_draw;
+static TaaActive spatial_active;
+typedef struct { uintptr_t effect; void* manager; } SpatialRange;
+typedef struct { bool active; uint32_t source; uint32_t dest; } SpatialDraw;
+RSF_FALLOUT4_THREAD_LOCAL static SpatialRange spatial_range;
+RSF_FALLOUT4_THREAD_LOCAL static SpatialDraw spatial_draw;
 
 static volatile LONG entered;
 RSF_FALLOUT4_THREAD_LOCAL static bool ordinary_world;
@@ -54,11 +63,6 @@ static void observe_world_begin(void)
         if (admitted) ordinary_world = true;
         SetLastError(error);
         world_begin();
-        if (admitted) {
-            const DWORD native_error = GetLastError();
-            rsf_fallout4_render_after_world();
-            SetLastError(native_error);
-        }
     }
     RSF_FOREIGN_FINALLY {
         ordinary_world = previous;
@@ -133,12 +137,62 @@ static void observe_effects(void* manager, uint32_t first, uint32_t last, uint32
         const bool selected = rsf_fallout4_render_before_effects(caller, (uintptr_t)manager, first, last, mode,
             flags, &admitted);
         SetLastError(error);
-        effects(manager, first, last, mode, flags);
+        const SpatialRange previous = spatial_range;
+        const SpatialRange range = {rsf_fallout4_spatial_range(caller, (uintptr_t)manager, first, last, mode, flags), manager};
+        spatial_range = range;
+        SetLastError(error);
+        RSF_FOREIGN_TRY {
+            effects(manager, first, last, mode, flags);
+            const DWORD post_error = GetLastError();
+            if (first == 15 && last == 21 && mode == 1 && !flags && !range.effect && rsf_fallout4_spatial_final_caller(caller))
+                (void)rsf_fallout4_spatial_draw(0, flags, flags);
+            SetLastError(post_error);
+        } RSF_FOREIGN_FINALLY { spatial_range = previous; }
         const DWORD native_error = GetLastError();
         if (selected) rsf_fallout4_render_after_effects(&admitted);
         SetLastError(native_error);
     }
     RSF_FOREIGN_FINALLY { InterlockedDecrement(&entered); }
+}
+
+static bool observe_spatial_active(void* effect)
+{
+    bool result = false;
+    InterlockedIncrement(&entered);
+    RSF_FOREIGN_TRY { result = spatial_range.effect == (uintptr_t)effect && effect != NULL ? true : spatial_active(effect); }
+    RSF_FOREIGN_FINALLY { InterlockedDecrement(&entered); }
+    return result;
+}
+
+static void observe_effect_dispatch(void* manager, uint32_t effect, uint32_t source, uint32_t dest, void* params)
+{
+    const SpatialDraw previous = spatial_draw;
+    const SpatialDraw current = {effect == 21 && spatial_range.effect && manager == spatial_range.manager, source, dest};
+    InterlockedIncrement(&entered);
+    spatial_draw = current;
+    RSF_FOREIGN_TRY { effect_dispatch(manager, effect, source, dest, params); }
+    RSF_FOREIGN_FINALLY { spatial_draw = previous; InterlockedDecrement(&entered); }
+}
+
+static uintptr_t observe_effect_draw(void* pass, uint32_t technique, uint8_t flags)
+{
+    uintptr_t result = 0;
+    const uintptr_t caller = RSF_FALLOUT4_CALLER();
+    InterlockedIncrement(&entered);
+    RSF_FOREIGN_TRY {
+        const DWORD error = GetLastError();
+        const SpatialDraw current = spatial_draw;
+        bool replaced = false;
+        if (current.active) {
+            spatial_draw.active = false;
+            RSF_FOREIGN_TRY { replaced = rsf_fallout4_spatial_draw(caller, current.source, current.dest); }
+            RSF_FOREIGN_FINALLY { spatial_draw = current; }
+        }
+        SetLastError(error);
+        if (!replaced) result = effect_draw(pass, technique, flags);
+    }
+    RSF_FOREIGN_FINALLY { InterlockedDecrement(&entered); }
+    return result;
 }
 
 static bool observe_taa(void* effect)
@@ -188,6 +242,9 @@ static void* render_detour(uint32_t hook)
     case RenderHookViewport: return (void*)&observe_viewport;
     case RenderHookImagespace: return (void*)&observe_imagespace;
     case RenderHookEffects: return (void*)&observe_effects;
+    case RenderHookSpatialActive: return (void*)&observe_spatial_active;
+    case RenderHookEffectDispatch: return (void*)&observe_effect_dispatch;
+    case RenderHookEffectDraw: return (void*)&observe_effect_draw;
     case RenderHookTaa: return (void*)&observe_taa;
     default: return NULL;
     }
@@ -203,6 +260,9 @@ static void** render_original(uint32_t hook)
     case RenderHookViewport: return (void**)&viewport;
     case RenderHookImagespace: return (void**)&imagespace;
     case RenderHookEffects: return (void**)&effects;
+    case RenderHookSpatialActive: return (void**)&spatial_active;
+    case RenderHookEffectDispatch: return (void**)&effect_dispatch;
+    case RenderHookEffectDraw: return (void**)&effect_draw;
     case RenderHookTaa: return (void**)&taa_active;
     default: return NULL;
     }

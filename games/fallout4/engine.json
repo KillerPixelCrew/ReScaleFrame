@@ -1,4 +1,10 @@
 {
+  "resolved_spatial_colour": {
+    "native_sites": "RenderUI second range 21fa2b7, effect 21 active predicate 225f190 and native shader draw 224e9e0",
+    "scope": "Engine jitter and TAA history through native imagespace, final scale at planned render extent to framebuffer 0. RVAs are evidence only.",
+    "validation": "Installed PE and packaged shader inspected, Windows synthetic checks passed. Visual acceptance pending.",
+    "research": "docs/research/bethesda-native-aa-spatial-20261129.md"
+  },
   "game": "Fallout 4",
   "status": "Native-first validation active: provider-concurrency/reduced-recovery build deployed in PID47776; user rejects repeated SR dropout/jitter, temporal and spatial recovery alternate. Exit0/method unverified,21of21 restored. PID56312 FG flicker also remains rejected. No moving/shader/TAA-history/stable-FG/end-to-end latency acceptance; compatibility deferred, readiness0",
   "executable": {
@@ -57,7 +63,7 @@
   },
   "sr_callback_lifetime": "Effects holds the input COM lease across host evaluation without borrowing the thread World. See docs/research/rust-fallout4-render-hooks.md, 29 November 2026. Synthetic re-entry covered; the historical inner detour is unknown.",
   "source_inputs": {
-    "sr": "Pre-tonemap Render_UI+AE0x83 before RenderEffectRange, Main logical1 R11G11B10_FLOAT reference contract",
+    "sr": "Temporal SR uses pre-tonemap Main logical1 before Render_UI calls the first effects range. FSR1 consumes resolved colour at the native final scale draw after TAA, or RT0 on the native-size path.",
     "depth": "Native partitioned Main logical1 depth; copied same-source post-prepass domains required before generic ABI23 normalization, live native snapshot/normalization acceptance pending",
     "motion": "GBufferMotionVectors logical32 R16G16_FLOAT, previous-minus-current UV source convention, valid zero; native coverage unverified",
     "fg": "Freeze depth/motion before SR; HUD-less RT0 after imagespace before UI at Render_UI+AE0xc5 post-call; final WINDOW lease through actual outer Present",

@@ -61,19 +61,66 @@ typedef void (*upload_frame_fn)(void*, uint8_t);
 #define RSF_OBSERVER_ACTIVITY_TRY rsf_skyrim_observer_enter(); RSF_FOREIGN_TRY {
 #define RSF_OBSERVER_ACTIVITY_END } RSF_FOREIGN_FINALLY { rsf_skyrim_observer_leave(); }
 
+// Stack-owned only while the corresponding native processor or scaler is running.
+static __declspec(thread) const rsf_game_render_pass* late_colour;
+typedef struct { const rsf_game_render_pass* pass; uint32_t source; uint32_t dest; } scale_call;
+static __declspec(thread) scale_call scale;
+
+uint32_t rsf_skyrim_observe_scale(void* effect, uint32_t source, uint32_t dest, uint8_t full)
+{
+    const scale_call previous = scale;
+    const uintptr_t caller = (uintptr_t)_ReturnAddress();
+    uint32_t result = 0;
+    RSF_OBSERVER_ACTIVITY_TRY
+        const scale_call current = {late_colour && dest == 0 && full && rsf_skyrim_main_scale(caller) ? late_colour : NULL, source, dest};
+        scale = current;
+        RSF_FOREIGN_TRY {
+            result = ((uint32_t (*)(void*, uint32_t, uint32_t, uint8_t))
+                rsf_skyrim_observer_original(RSF_SKYRIM_OBSERVER_SCALE))(effect, source, dest, full);
+        } RSF_FOREIGN_FINALLY { scale = previous; }
+    RSF_OBSERVER_ACTIVITY_END
+    return result;
+}
+
+uintptr_t rsf_skyrim_observe_scale_draw(void* shader, void* geometry)
+{
+    const uintptr_t caller = (uintptr_t)_ReturnAddress();
+    uintptr_t result = 0;
+    RSF_OBSERVER_ACTIVITY_TRY
+        const scale_call current = scale;
+        bool replaced = false;
+        if (current.pass && current.pass == late_colour) {
+            scale.pass = NULL;
+            RSF_FOREIGN_TRY { replaced = rsf_skyrim_resolved_colour(current.pass, caller, current.source, current.dest); }
+            RSF_FOREIGN_FINALLY { scale = current; }
+        }
+        if (!replaced) {
+            result = ((uintptr_t (*)(void*, void*))rsf_skyrim_observer_original(RSF_SKYRIM_OBSERVER_SCALE_DRAW))(shader, geometry);
+        }
+    RSF_OBSERVER_ACTIVITY_END
+    return result;
+}
+
 uintptr_t rsf_skyrim_observe_process(void* manager, uint32_t input, uint32_t output, uintptr_t argument4,
     uint8_t argument5)
 {
     const uintptr_t caller = (uintptr_t)_ReturnAddress();
     rsf_skyrim_taa_receipt receipt = {0};
+    rsf_game_render_pass late = {0};
+    const rsf_game_render_pass* previous = late_colour;
     uintptr_t result = 0;
     RSF_OBSERVER_ACTIVITY_TRY
         RSF_FOREIGN_TRY {
             const rsf_skyrim_cs_hdr_call call = {caller, (uintptr_t)manager, argument4, input, output, argument5};
-            rsf_skyrim_postprocess_prepare(&call, &receipt);
+            late_colour = NULL;
+            rsf_skyrim_postprocess_prepare(&call, &receipt, &late);
+            late_colour = late.struct_size ? &late : NULL;
             result = ((process_main_fn)rsf_skyrim_observer_original(RSF_SKYRIM_OBSERVER_PROCESS))(
                 manager, input, output, argument4, argument5);
+            if (late_colour && late.camera.render_width == late.camera.output_width && late.camera.render_height == late.camera.output_height)
+                (void)rsf_skyrim_resolved_colour(&late, 0, output, output);
         } RSF_FOREIGN_FINALLY {
+            late_colour = previous;
             rsf_skyrim_postprocess_restore(&receipt);
         }
     RSF_OBSERVER_ACTIVITY_END

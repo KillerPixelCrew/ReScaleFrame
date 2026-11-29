@@ -630,6 +630,38 @@ fn first_scene_lease_configures_and_evaluates() {
 }
 
 #[test]
+fn spatial_waits_for_native_aa_and_a_vendor_keeps_the_early_lease() {
+    let fixture = Fixture::new();
+    assert_eq!(fixture.evaluate(), OK);
+    let mut pass = fixture.pass(5);
+    pass.flags |= rsf_game_sys::RSF_GAME_RENDER_HAS_RESOLVED_SEAM;
+    fixture.host.shared().desired.sr_backend = rsf_game_sys::RSF_SR_SPATIAL;
+    assert_eq!(
+        fixture.host.process(fixture.context(), &pass, None),
+        NOT_READY
+    );
+    assert!(fixture.host.shared().planned.takes_resolved_colour());
+    assert_eq!(fixture.host.lock_graphics().evaluated, 1);
+    pass.flags |= rsf_game_sys::RSF_GAME_RENDER_RESOLVED_COLOUR;
+    pass.camera_valid = 0;
+    assert_eq!(
+        unsafe { host_process(fixture.host.user(), fixture.context(), &pass) },
+        OK
+    );
+    fixture.host.shared().desired.sr_backend = RSF_SR_DLSS;
+    assert_eq!(
+        fixture.host.process(fixture.context(), &pass, None),
+        NOT_READY
+    );
+    pass.flags &= !rsf_game_sys::RSF_GAME_RENDER_RESOLVED_COLOUR;
+    pass.camera_valid = 1;
+    assert_eq!(
+        unsafe { host_process(fixture.host.user(), fixture.context(), &pass) },
+        OK
+    );
+}
+
+#[test]
 fn a_pending_backend_plans_the_active_one_until_the_pipeline_commits() {
     let fixture = Fixture::new();
     assert_eq!(fixture.evaluate(), OK);

@@ -69,7 +69,9 @@ use Ordering::{AcqRel, Acquire, Relaxed, Release};
 // ---------------------------------------------------------------------------------------------
 // Hook records and native guards.
 
-const HOOK_COUNT: usize = 8;
+const HOOK_COUNT: usize = 11;
+const REQUIRED_HOOKS: usize = 8;
+static SPATIAL_HOOKS: AtomicBool = AtomicBool::new(false);
 
 // NativeRenderHook order, which is also the creation and enable order. Each entry is verified at
 // its discovered site before creation and before every start; the TAA query must still be slot 8
@@ -83,6 +85,9 @@ const HOOKS: [Site; HOOK_COUNT] = [
     Site::Imagespace,
     Site::Effects,
     Site::TaaQuery,
+    Site::SpatialActive,
+    Site::EffectDispatch,
+    Site::EffectDraw,
 ];
 
 const IMAGESPACE_CALLS: [Site; 3] = [
@@ -100,7 +105,7 @@ const IMAGESPACE_CALLS: [Site; 3] = [
 /// pattern) and temporal update calls, the Effects and HUDless calls inside imagespace, and the
 /// three selected imagespace calls.
 pub(crate) fn verify() -> bool {
-    discovery::verify_all(&HOOKS)
+    discovery::verify_all(&HOOKS[..REQUIRED_HOOKS])
         && resolution::verify()
         && screen::verify_queries()
         && depth_domains::verify()
@@ -308,8 +313,24 @@ pub(crate) fn prepare(services: &rsf_game_host_services) -> bool {
         return false;
     }
     let mut created = lock_or_recover(&CREATED);
+    let spatial_missing = discovery::SPATIAL_SITES
+        .into_iter()
+        .find(|&site| !discovery::verify(site));
+    SPATIAL_HOOKS.store(spatial_missing.is_none(), Release);
+    if let Some(site) = spatial_missing {
+        let _ = crate::log_host(
+            services,
+            &message(format!(
+                "Fallout4 native final scaler unavailable at {}",
+                discovery::name(site)
+            )),
+        );
+    }
     let mut added = Vec::with_capacity(HOOK_COUNT);
     for (index, hook) in HOOKS.iter().enumerate() {
+        if index >= REQUIRED_HOOKS && !SPATIAL_HOOKS.load(Acquire) {
+            break;
+        }
         if created[index] {
             continue;
         }
@@ -317,6 +338,17 @@ pub(crate) fn prepare(services: &rsf_game_host_services) -> bool {
             created[index] = true;
             added.push(index);
             continue;
+        }
+        if index >= REQUIRED_HOOKS {
+            SPATIAL_HOOKS.store(false, Release);
+            let _ = crate::log_host(
+                services,
+                &message(format!(
+                    "Fallout4 native final scaler hook refused at {}",
+                    discovery::name(*hook)
+                )),
+            );
+            break;
         }
         while let Some(index) = added.pop() {
             if unsafe { rsf_fallout4_render_remove_hook(index as u32, target(&HOOKS[index])) } {
@@ -341,8 +373,22 @@ pub(crate) fn start() -> bool {
         return false;
     }
     let created = lock_or_recover(&CREATED);
+    if SPATIAL_HOOKS.load(Acquire)
+        && let Some(site) = discovery::SPATIAL_SITES
+            .into_iter()
+            .find(|&site| !discovery::verify(site))
+    {
+        SPATIAL_HOOKS.store(false, Release);
+        report(&message(format!(
+            "Fallout4 native final scaler changed at {}",
+            discovery::name(site)
+        )));
+    }
     let mut queued = true;
     for (index, hook) in HOOKS.iter().enumerate() {
+        if index >= REQUIRED_HOOKS && !SPATIAL_HOOKS.load(Acquire) {
+            break;
+        }
         if !created[index] || unsafe { MH_QueueEnableHook(target(hook)) } != MH_OK {
             queued = false;
         }
@@ -1243,6 +1289,7 @@ fn read_sr(world: &mut World) -> Option<(Inputs, rsf_game_render_pass)> {
     let mut pass = inputs.pass;
     identify(&mut pass, &world.cpu);
     pass.role = RSF_GAME_RENDER_SR;
+    pass.flags |= rsf_game_sys::RSF_GAME_RENDER_HAS_RESOLVED_SEAM;
     pass.pass_key = (address(Site::EffectsCall) - CALL) as u64;
     if !resolution::inputs_match(&pass) {
         diagnostic(
@@ -1406,7 +1453,7 @@ fn publish_sr(owner: &CpuIdentity, inputs: Inputs, mut pass: rsf_game_render_pas
     pass.screen = fg.screen;
     notify(&fg, context, 1);
     notify(&fg, context, 0);
-    if sr_off {
+    if sr_off || resolution::resolved_colour() || requested.takes_resolved_colour() {
         return;
     }
     let Some(prepared) = on_effects_owner(owner, |world| {
@@ -1517,29 +1564,6 @@ fn emit_hudless(world: &mut World) {
 /// The ordinary WorldBegin from the verified MainDraw call on the current, unrendered source,
 /// with no FRAME, auxiliary scope, recovery token or resolution ownership left: reset the World on
 /// the source and open FRAME then SUBMISSION. True makes the call the ordinary World.
-/// After the admitted ordinary WorldBegin returned. Its last call is the temporal update
-/// (+21f0e4c -> +182d580), which stores this frame's TAA jitter; the camera cache updates build
-/// the jittered projection from it later in MainDraw. A plan whose backend takes no jitter (FSR1)
-/// clears it here, so the frame is drawn and reported unjittered. Said on each change.
-#[unsafe(no_mangle)]
-extern "C" fn rsf_fallout4_render_after_world() {
-    static LAST: AtomicU32 = AtomicU32::new(0);
-    let Some(unjittered) = resolution::follow_plan_jitter(&bound().services) else {
-        return;
-    };
-    let state = if unjittered { 2 } else { 1 };
-    if LAST.swap(state, Relaxed) != state {
-        report(&message(
-            if unjittered {
-                "Fallout4 camera jitter off: the selected backend takes no jitter (FSR1)."
-            } else {
-                "Fallout4 camera jitter follows the engine's TAA sample."
-            }
-            .to_owned(),
-        ));
-    }
-}
-
 #[unsafe(no_mangle)]
 extern "C" fn rsf_fallout4_render_begin_world(caller: usize, ordinary_world: bool) -> bool {
     let cpu = current_identity();
@@ -1858,6 +1882,126 @@ extern "C" fn rsf_fallout4_render_after_effects(admitted: &CpuIdentity) {
     })
 }
 
+/// The Windows executable constructs the native upsample effect in slot 21 even though its
+/// active predicate returns false. Its shader and parameter arrays must exist before reducing.
+pub(crate) fn native_spatial_effect() -> Option<usize> {
+    if !SPATIAL_HOOKS.load(Acquire) {
+        return None;
+    }
+    let manager = read::<usize>(address(Site::ImagespaceManager)).filter(|&p| p != 0)?;
+    spatial_effect_resources(manager, address(Site::SpatialVtable), read::<usize>)
+}
+
+fn spatial_effect_resources(
+    manager: usize,
+    expected_vtable: usize,
+    read_pointer: impl Fn(usize) -> Option<usize>,
+) -> Option<usize> {
+    let effects = read_pointer(manager + 0x18).filter(|&p| p != 0)?;
+    let effect = read_pointer(effects + 21 * size_of::<usize>()).filter(|&p| p != 0)?;
+    if read_pointer(effect) != Some(expected_vtable) {
+        return None;
+    }
+    for offset in [0x18, 0x30] {
+        let array = read_pointer(effect + offset).filter(|&p| p != 0)?;
+        read_pointer(array).filter(|&p| p != 0)?;
+    }
+    Some(effect)
+}
+
+/// Return the final effect only inside the ordinary second RenderUI range. The native
+/// range uses the same active answer when planning its ping-pong targets and when drawing.
+#[unsafe(no_mangle)]
+extern "C" fn rsf_fallout4_spatial_range(
+    caller: usize,
+    manager: usize,
+    first: u32,
+    last: u32,
+    input: u32,
+    output: u32,
+) -> usize {
+    if caller != address(Site::FinalRangeReturn)
+        || (first, last, input, output) != (15, 21, 1, 0)
+        || !resolution::reduced_resolved_colour()
+        || read::<usize>(address(Site::ImagespaceManager)) != Some(manager)
+    {
+        return 0;
+    }
+    native_spatial_effect().unwrap_or_default()
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn rsf_fallout4_spatial_final_caller(caller: usize) -> bool {
+    caller == address(Site::FinalRangeReturn)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn rsf_fallout4_spatial_draw(caller: usize, source: u32, dest: u32) -> bool {
+    if dest != 0
+        || !resolution::resolved_colour()
+        || (caller != 0 && caller != address(Site::SpatialDrawReturn))
+        || (caller == 0 && (source != dest || resolution::reduced_resolved_colour()))
+    {
+        return false;
+    }
+    let lease = with_world("resolved_colour", None, |world| {
+        if !live()
+            || !world.in_imagespace
+            || !world.frame_open
+            || !world.same_source()
+            || world.raster_refused
+            || !read_owner(image()).is_some_and(|owner| leased(world, &owner))
+        {
+            return None;
+        }
+        let frame = &world.frame_pass;
+        let (render, output) = resolution::resolved_extent(frame)?;
+        let mut pass = if world.inputs {
+            world.pass
+        } else {
+            frame.without_resources()
+        };
+        pass.render_rect = [0, 0, render[0] as i32, render[1] as i32];
+        pass.output_rect = [0, 0, output[0] as i32, output[1] as i32];
+        [pass.camera.render_width, pass.camera.render_height] = render;
+        [pass.camera.output_width, pass.camera.output_height] = output;
+        Some((pass, world.context.clone()?, world.chain.clone()?))
+    });
+    let Some((mut pass, context, chain)) = lease else {
+        return false;
+    };
+    let Some((input, output, readable)) = render_inputs::spatial_targets(source, dest) else {
+        return false;
+    };
+    pass.role = RSF_GAME_RENDER_SR;
+    pass.flags |= rsf_game_sys::RSF_GAME_RENDER_RESOLVED_COLOUR;
+    pass.pass_key = address(if caller == 0 {
+        Site::FinalRangeReturn
+    } else {
+        Site::SpatialDrawReturn
+    }) as u64;
+    pass.swapchain = chain.as_raw();
+    pass.color_input = input.as_raw();
+    pass.color_output = output.as_raw();
+    pass.color_output_readable = raw(&readable);
+    let mut result = RSF_ERROR_NOT_READY;
+    let accepted = guarded_upscale(&bound().services, context.as_raw(), &pass, &mut result)
+        && result == RSF_OK;
+    static REPORTED: AtomicU32 = AtomicU32::new(0);
+    let bit = 1 << (u32::from(accepted) + 2 * u32::from(caller == 0));
+    if REPORTED.fetch_or(bit, Relaxed) & bit == 0 {
+        report(&message(format!(
+            "Fallout4 final scale native={} source_rt={source} output_rt={dest} render={}x{} output={}x{} fsr1={accepted} result={result}",
+            pass.native_frame,
+            pass.camera.render_width,
+            pass.camera.render_height,
+            pass.camera.output_width,
+            pass.camera.output_height
+        )));
+    }
+    accepted
+}
+
 /// The native TAA answer, excluded while the World's imagespace owns resolved full output on the
 /// current raster snapshot (or, without one, the current source). The first sighting of each gate
 /// combination is reported.
@@ -1866,7 +2010,8 @@ extern "C" fn rsf_fallout4_render_gate_taa(original: bool) -> bool {
     static RECEIPTS: AtomicU32 = AtomicU32::new(0);
     // A refused step keeps the native answer.
     with_world("gate_taa", original, |world| {
-        let excluded = world.in_imagespace
+        let excluded = !resolution::resolved_colour()
+            && world.in_imagespace
             && world.full_output_resolved
             && if world.raster_snapshot.raster_valid {
                 depth_domains::raster_current(&world.raster_snapshot)
@@ -2008,6 +2153,30 @@ const _: () = assert!(size_of::<PrepassCall>() == 48 && size_of::<CpuIdentity>()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reduced_spatial_preflight_requires_the_native_fallback_shader_and_parameters() {
+        let (manager, slots, effect, vtable, shaders, parameters) =
+            (0x10, 0x100, 0x300, 0x500, 0x600, 0x700);
+        let mut native = std::collections::HashMap::from([
+            (manager + 0x18, slots),
+            (slots + 21 * size_of::<usize>(), effect),
+            (effect, vtable),
+            (effect + 0x18, shaders),
+            (effect + 0x30, parameters),
+            (shaders, 0x800),
+            (parameters, 0x900),
+        ]);
+        let ready = |native: &std::collections::HashMap<usize, usize>| {
+            spatial_effect_resources(manager, vtable, |ptr| native.get(&ptr).copied())
+        };
+        assert_eq!(ready(&native), Some(effect));
+        for field in [shaders, parameters, effect] {
+            let original = native.insert(field, 0).unwrap();
+            assert_eq!(ready(&native), None);
+            native.insert(field, original);
+        }
+    }
 
     #[test]
     fn host_evaluation_reenters_a_render_detour_and_returns_the_outer_result() {

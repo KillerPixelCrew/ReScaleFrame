@@ -30,6 +30,8 @@ enum rsf_skyrim_observer_hook {
     RSF_SKYRIM_OBSERVER_RESOLUTION,
     RSF_SKYRIM_OBSERVER_END,
     RSF_SKYRIM_OBSERVER_UPLOAD,
+    RSF_SKYRIM_OBSERVER_SCALE,
+    RSF_SKYRIM_OBSERVER_SCALE_DRAW,
     RSF_SKYRIM_OBSERVER_HOOK_COUNT
 };
 typedef enum rsf_skyrim_observer_hook rsf_skyrim_observer_hook;

@@ -148,7 +148,10 @@ fn a_refused_stage_and_its_predecessors_retire() {
             "creation_stop",
         ]
     );
-    assert_eq!(DISABLED.get(), 5);
+    assert_eq!(
+        DISABLED.get(),
+        crate::sys::RSF_SKYRIM_OBSERVER_HOOK_COUNT as u32
+    );
     assert!(!session.enabled);
     assert_eq!(session.reason, Stage::Cpu.refusal().as_ptr());
 }

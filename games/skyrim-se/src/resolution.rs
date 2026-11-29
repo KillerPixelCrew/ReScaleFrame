@@ -29,6 +29,7 @@ struct Owner {
     session: u64,
     output: [u32; 2],
     render: [u32; 2],
+    resolved_colour: bool,
     saved_ratios: [f32; 4],
     saved_lock: u32,
     last_ratios: [f32; 2],
@@ -122,6 +123,25 @@ fn reconfigure(
     }
     let mut config = rsf_game_render_config::request();
     call_render_config(host, &mut config);
+    if config.takes_resolved_colour() {
+        if !crate::observers::has_final_scale() {
+            return None;
+        }
+        if config.checked_render_extent(output)? != output {
+            // MainProcess only emits the final scaler when its wrapper has an enabled shader.
+            let manager = platform
+                .read_usize(base + rva(Site::TaaManager))
+                .filter(|&m| m != 0)?;
+            let effect = platform.read_usize(manager + 0x1f8).filter(|&p| p != 0)?;
+            let mut enabled = [0];
+            if !platform.read(effect + 8, &mut enabled)
+                || enabled[0] == 0
+                || platform.read_usize(effect)? == 0
+            {
+                return None;
+            }
+        }
+    }
     config
         .checked_render_extent(output)
         .map(|render| (render, config))
@@ -161,17 +181,6 @@ pub(crate) fn configure(
         render[0] as f32 / output[0] as f32,
         render[1] as f32 / output[1] as f32,
     ];
-    // The backend vendor's phase count; one phase is a scaler that takes no jitter.
-    let phases = plan.jitter_phases.max(1);
-    let sample = frame % phases + 1;
-    let jitter = if phases > 1 {
-        [
-            -2.0 * (halton(sample, 2) - 0.5) / render[0] as f32,
-            2.0 * (halton(sample, 3) - 0.5) / render[1] as f32,
-        ]
-    } else {
-        [0.0; 2]
-    };
     let (saved_ratios, saved_lock, prior) = if let Some(previous) = previous {
         (
             previous.saved_ratios,
@@ -183,21 +192,23 @@ pub(crate) fn configure(
         let [lock] = words(platform, pointer + RATIO_LOCK)?;
         (saved, lock, [saved[0], saved[1]])
     };
-    let changed =
-        previous.is_none_or(|previous| previous.render != render || previous.output != output);
+    let resolved_colour = plan.takes_resolved_colour();
+    let changed = previous.is_none_or(|previous| {
+        previous.render != render
+            || previous.output != output
+            || previous.resolved_colour != resolved_colour
+    });
     unsafe {
         write_values(pointer + RATIO, &[ratios[0], ratios[1], prior[0], prior[1]]);
         ptr::with_exposed_provenance_mut::<u32>(pointer + RATIO_LOCK).write(0);
-        write_values(
-            pointer + JITTER,
-            &[jitter[0], jitter[1], jitter[0], jitter[1]],
-        );
+        apply_jitter(pointer, &plan, frame, render);
     }
     state().owner = Some(Owner {
         pointer,
         session: host.session_id,
         output,
         render,
+        resolved_colour,
         saved_ratios,
         saved_lock,
         last_ratios: ratios,
@@ -208,11 +219,41 @@ pub(crate) fn configure(
         if host.log.is_some() {
             platform.log_text(host, &format!(
                 "Skyrim native resolution plan {}x{} -> {}x{} ratios={},{} phases={} saved_lock={}; native auxiliary handoff required for reduced SR",
-                render[0], render[1], output[0], output[1], ratios[0], ratios[1], phases, saved_lock,
+                render[0], render[1], output[0], output[1], ratios[0], ratios[1], plan.jitter_phases, saved_lock,
             ));
         }
     }
     Some(())
+}
+
+/// The original jitter update has already advanced the native sequence and written its four
+/// projection offsets. A resolved-colour plan uses those values through the engine's TAA.
+unsafe fn apply_jitter(
+    pointer: usize,
+    plan: &rsf_game_render_config,
+    frame: u32,
+    render: [u32; 2],
+) {
+    if plan.takes_resolved_colour() {
+        return;
+    }
+    // The backend vendor's phase count; one phase is a scaler that takes no jitter.
+    let phases = plan.jitter_phases.max(1);
+    let sample = frame % phases + 1;
+    let jitter = if phases > 1 {
+        [
+            -2.0 * (halton(sample, 2) - 0.5) / render[0] as f32,
+            2.0 * (halton(sample, 3) - 0.5) / render[1] as f32,
+        ]
+    } else {
+        [0.0; 2]
+    };
+    unsafe {
+        write_values(
+            pointer + JITTER,
+            &[jitter[0], jitter[1], jitter[0], jitter[1]],
+        )
+    };
 }
 
 unsafe fn write_values<const N: usize>(address: usize, values: &[f32; N]) {
@@ -237,6 +278,13 @@ fn upload(base: usize, extent: [u32; 2], flags: u8) {
         upload(renderer, flags);
         viewport(renderer, extent[0], extent[1], 0);
     }
+}
+
+pub(crate) fn resolved_extent(session: u64) -> Option<([u32; 2], [u32; 2])> {
+    state()
+        .owner
+        .filter(|owner| owner.resolved_colour && owner.session == session)
+        .map(|owner| (owner.render, owner.output))
 }
 
 pub(crate) fn owned() -> bool {
@@ -343,4 +391,28 @@ pub(crate) fn leave() -> bool {
     );
     state().output = None;
     true
+}
+
+#[cfg(test)]
+mod sampling_tests {
+    use super::*;
+
+    #[test]
+    fn spatial_keeps_all_four_engine_samples_and_temporal_writes_its_plan() {
+        let render = [1280, 720];
+        let engine = [0.001, -0.0004, 0.001, -0.0004];
+        let mut state = [0.0f32; JITTER / 4 + 4];
+        state[JITTER / 4..].copy_from_slice(&engine);
+        let pointer = state.as_mut_ptr() as usize;
+        let spatial =
+            rsf_game_render_config::plan(true, rsf_game_sys::RSF_SR_SPATIAL, [1920, 1080], render);
+        unsafe { apply_jitter(pointer, &spatial, 21, render) };
+        assert_eq!(&state[JITTER / 4..], &engine);
+        let temporal =
+            rsf_game_render_config::plan(true, rsf_game_sys::RSF_SR_DLSS, [1920, 1080], render);
+        unsafe { apply_jitter(pointer, &temporal, 21, render) };
+        assert_ne!(&state[JITTER / 4..], &engine);
+        assert_eq!(state[JITTER / 4], state[JITTER / 4 + 2]);
+        assert_eq!(state[JITTER / 4 + 1], state[JITTER / 4 + 3]);
+    }
 }

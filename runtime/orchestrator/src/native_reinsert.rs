@@ -13,6 +13,17 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 use windows::core::{IUnknown, Interface};
 
+fn display_colour(format: u32) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_R10G10B10A2_UNORM,
+    };
+    matches!(
+        DXGI_FORMAT(format as i32),
+        DXGI_FORMAT_R10G10B10A2_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM
+    )
+}
+
 fn float_colour(format: u32) -> bool {
     matches!(
         format,
@@ -51,7 +62,7 @@ impl Output {
         if dest.format != source.format {
             let format = rsf_d3d11_output_srv_format(dest.format);
             if !float_colour(source.format)
-                || !float_colour(format)
+                || !(float_colour(format) || display_colour(format))
                 || source.bind_flags & RSF_D3D11_BIND_SHADER_RESOURCE == 0
             {
                 return None;

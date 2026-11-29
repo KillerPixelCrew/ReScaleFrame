@@ -258,6 +258,8 @@ struct Scope {
     input_writes: TargetWrites,
     full: FullOutput,
     input: bool,
+    resolved_colour: bool,
+    planned_render: [u32; 2],
     output: bool,
     changed: bool,
 }
@@ -433,27 +435,6 @@ fn output_size(pass: &rsf_game_render_pass) -> [u32; 2] {
     [pass.camera.output_width, pass.camera.output_height]
 }
 
-/// The engine's TAA jitter pair, written each world frame by the temporal update (+182d580) at
-/// the end of WorldBegin and read by the camera builder (+182d750, only with State+ac set) and the
-/// TAA effect. The offset is fixed by the verified temporal size site, the update's two stores
-/// `movss [rdi+4], xmm7; movss [rdi+8], xmm3`.
-const JITTER: usize = 4;
-
-/// After WorldBegin: clears this frame's engine jitter when the host's plan takes none (FSR1,
-/// `rsf_game_render_config::unjittered`). Returns whether the plan was unjittered; the temporal
-/// update writes the pair again next frame, so a temporal plan simply stops clearing it.
-pub(crate) fn follow_plan_jitter(host: &rsf_game_host_services) -> Option<bool> {
-    let mut config = rsf_game_render_config::request();
-    if query_config(host, &mut config) != 1 {
-        return None;
-    }
-    let unjittered = config.unjittered();
-    if unjittered && !write(state_at(image()) + JITTER, &[0.0f32; 2]) {
-        return None;
-    }
-    Some(unjittered)
-}
-
 /// The host's render configuration: 1 when read, 0 when unbound or refused, -1 when it threw.
 pub(crate) fn query_config(
     host: &rsf_game_host_services,
@@ -469,7 +450,7 @@ fn configured_targets(
     frame: &rsf_game_render_pass,
     context: *mut c_void,
     size: [u32; 2],
-) -> Option<[u32; 2]> {
+) -> Option<([u32; 2], bool)> {
     let mut planning = *frame;
     planning.role = RSF_GAME_RENDER_SR;
     planning.flags = RSF_GAME_RENDER_RECONFIGURE | RSF_GAME_RENDER_NO_FG;
@@ -482,7 +463,10 @@ fn configured_targets(
     if query_config(host, &mut config) != 1 {
         return None;
     }
-    config.checked_render_extent(size)
+    Some((
+        config.checked_render_extent(size)?,
+        config.takes_resolved_colour(),
+    ))
 }
 
 /// The full-output owner of `pass` on `context`.
@@ -552,7 +536,7 @@ pub(crate) fn configure(
     if !size.iter().all(|value| (1..=16384).contains(value)) || !input_enabled(base) {
         return None;
     }
-    let render = configured_targets(host, &pass, context, size)?;
+    let (render, resolved_colour) = configured_targets(host, &pass, context, size)?;
     if !render_source_is_current(&cpu)
         || ordinary_refusals(&cpu) != WORLD_LEASE_INVALID
         || !input_enabled(base)
@@ -561,6 +545,8 @@ pub(crate) fn configure(
     }
 
     let mut scope = Scope {
+        resolved_colour,
+        planned_render: render,
         frame: FrameOwner::from_pass(&pass, size, context as usize, pass.swapchain as usize),
         ..Scope::default()
     };
@@ -582,7 +568,14 @@ pub(crate) fn configure(
         active: u8::from(render != size),
     };
     SCOPE.set(scope);
-    if scope.input_targets.active != 0 {
+    if scope.input_targets.active != 0
+        && resolved_colour
+        && crate::render_hooks::native_spatial_effect().is_none()
+    {
+        SCOPE.set(Scope::default());
+        return None;
+    }
+    if scope.input_targets.active != 0 && !resolved_colour {
         let mut planning = pass;
         planning.role = RSF_GAME_RENDER_SR;
         [planning.camera.output_width, planning.camera.output_height] = size;
@@ -1019,6 +1012,27 @@ pub(crate) fn finish_current_source() -> bool {
 
 pub(crate) fn is_busy() -> bool {
     OWNERS.load(Ordering::Acquire) != 0
+}
+
+pub(crate) fn resolved_colour() -> bool {
+    let scope = SCOPE.get();
+    scope.input && scope.resolved_colour
+}
+
+pub(crate) fn resolved_extent(frame: &rsf_game_render_pass) -> Option<([u32; 2], [u32; 2])> {
+    let scope = SCOPE.get();
+    (scope.input
+        && scope.resolved_colour
+        && scope.frame.native_frame == frame.native_frame
+        && scope.frame.window == frame.window_key
+        && scope.frame.view == frame.view_key
+        && scope.current(image(), false)
+        && TargetValues::capture(image())?.ratios == scope.input_targets.ratios)
+        .then_some((scope.planned_render, scope.frame.size))
+}
+
+pub(crate) fn reduced_resolved_colour() -> bool {
+    resolved_colour() && SCOPE.get().input_targets.active != 0
 }
 
 pub(crate) fn owns_full_output() -> bool {

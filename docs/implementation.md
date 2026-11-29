@@ -3,6 +3,8 @@
 The [29 November DLSS-G experiment](research/dlssg-31091-phase-20261129.md) found thin-edge residue with correct guides on RTX 40. All 24 generated 3× images matched the provider's multi-frame kernel control. The offscreen fixture reproduced the result without launching a game.
 Fallout 4 now releases its World borrow across the SR host calls. A Windows callback fixture covers synchronous re-entry and successful publication. The historical inner detour has no recorded stack. [Native investigation](research/rust-fallout4-render-hooks.md#29-november-2026-releasing-the-world-across-sr-callbacks)
 
+Skyrim SE and Fallout 4 preserve engine AA for FSR1 and publish resolved colour at the final scale draw. Installed executable checks, Windows synthetic tests and shader compilation passed. Moving-image acceptance is pending. [Native AA and spatial scaling](research/bethesda-native-aa-spatial-20261129.md)
+
 The [28 November Drag'n Wash investigation](research/drag-n-wash-temporal-20261128.md) records the installed motion producer, corrected SR/FG row orientation, and the output-sized depth binding for URP DoF. Headless GPU checks passed with the installed shaders. Player visual acceptance is pending.
 
 This page tracks what is built, synthetic-tested, game-tested and device-tested. Dated entries below

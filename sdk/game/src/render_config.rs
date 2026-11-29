@@ -40,15 +40,18 @@ impl rsf_game_render_config {
         }
     }
 
-    /// Whether the integration jitters its camera for this plan: an enabled plan whose backend
-    /// resolves jitter (`sampling::backend_jitters`, published as more than one phase). False
-    /// for FSR1: the camera stays unjittered and the engine keeps its own anti-aliasing. A
-    /// change in either direction restarts the integration's temporal history.
+    /// Whether the upscaler consumes individual camera jitter samples. A spatial plan instead
+    /// accepts a resolved image, which an engine can produce with its own jitter and AA history.
     pub const fn jitters(&self) -> bool {
         self.enabled != 0 && self.jitter_phases > 1
     }
 
-    /// Whether the integration must draw without camera jitter: an enabled plan whose backend
+    /// The plan consumes resolved colour. Native AA may jitter the scene while producing it.
+    pub const fn takes_resolved_colour(&self) -> bool {
+        self.enabled != 0 && self.sr_backend == crate::RSF_SR_SPATIAL
+    }
+
+    /// Whether an adapter supplying raw scene colour must draw without camera jitter: an enabled plan whose backend
     /// takes none (FSR1). An integration whose engine jitters by itself clears that jitter; with
     /// no plan the engine keeps its own sampling.
     pub const fn unjittered(&self) -> bool {
@@ -81,17 +84,18 @@ mod tests {
         assert_eq!(plan.checked_render_extent([3840, 2160]), Some([2560, 1440]));
         let spatial =
             rsf_game_render_config::plan(true, RSF_SR_SPATIAL, [3840, 2160], [2560, 1440]);
+        assert!(spatial.takes_resolved_colour() && !plan.takes_resolved_colour());
         assert_eq!(spatial.jitter_phases, 1, "a spatial scaler takes no jitter");
         let native = rsf_game_render_config::plan(false, 0, [1920, 1080], [1920, 1080]);
         assert_eq!((native.jitter_phases, native.lod_bias), (8, 0.0));
         assert_eq!(native.checked_render_extent([1920, 1080]), None);
         assert!(plan.jitters());
-        assert!(!spatial.jitters(), "FSR1 keeps the camera unjittered");
+        assert!(!spatial.jitters(), "FSR1 consumes resolved colour");
         assert!(!native.jitters(), "no plan, no jitter request");
         assert!(!rsf_game_render_config::request().jitters());
         assert!(
             spatial.unjittered(),
-            "an engine that jitters by itself clears it for FSR1"
+            "a raw-colour producer supplies unjittered pixels for FSR1"
         );
         assert!(!plan.unjittered() && !native.unjittered());
         assert!(!rsf_game_render_config::request().unjittered());

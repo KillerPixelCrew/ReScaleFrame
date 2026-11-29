@@ -613,6 +613,27 @@ pub(super) struct Pipeline {
 // device and one Streamline.
 static PROCESS: Pipeline = Pipeline::new();
 
+/// The late D3D11 lease contains the resolved scene and its real camera metadata. The scaler
+/// only reads the active colour rectangle. Publish before settling a pending backend switch.
+pub(super) unsafe fn resolved_colour(
+    context: Raw,
+    pass: &rsf_game_sys::rsf_game_render_pass,
+    render: [u32; 2],
+    output: [u32; 2],
+) -> i32 {
+    unsafe {
+        PROCESS.evaluate_resolved(context, pass, render, output, |texture| {
+            crate::native_reinsert::rsf_native_reinsert(
+                context,
+                texture,
+                pass.color_output,
+                pass.color_output_readable,
+                &pass.output_rect,
+            )
+        })
+    }
+}
+
 // Applies saved settings to the process pipeline; used by the overlay in every build.
 pub(crate) fn rsf_core_dlss_pipeline_apply_sharpening(settings: &crate::sys::rsf_render_settings) {
     let options = crate::settings_store::sharpening_of(settings, &sharpening_policy::defaults());
@@ -1117,6 +1138,88 @@ impl Pipeline {
         result
     }
 
+    unsafe fn evaluate_resolved(
+        &self,
+        context: Raw,
+        pass: &rsf_game_sys::rsf_game_render_pass,
+        render: [u32; 2],
+        output: [u32; 2],
+        publish: impl FnOnce(Raw) -> bool,
+    ) -> i32 {
+        let Some(mut o) = self.owned() else {
+            return NOT_RUNNING;
+        };
+        let shared = self.shared();
+        let range = shared.range;
+        let options = shared
+            .sharpening
+            .unwrap_or_else(sharpening_policy::defaults);
+        if shared.backend != RSF_SR_SPATIAL
+            || shared.output != output
+            || o.spatial.is_null()
+            || o.output.is_none()
+            || render
+                .into_iter()
+                .enumerate()
+                .any(|(i, v)| v == 0 || v < range.min[i] || v > range.max[i])
+        {
+            return INVALID;
+        }
+        drop(shared);
+        let target = o.output();
+        let mut result = unsafe {
+            leaf::spatial_run(
+                o.spatial,
+                context,
+                pass.color_input,
+                target,
+                [render, output],
+                true,
+            )
+        };
+        if result == OK {
+            let mapping = SharpenFrame {
+                depth_linear: 0,
+                hdr: 0,
+                exposure: 1.0,
+                depth_inverted: pass.camera.depth_inverted,
+                motion_x: 1.0,
+                motion_y: 1.0,
+                near_plane: pass.camera.near_plane,
+                far_plane: pass.camera.far_plane,
+            };
+            if unsafe {
+                leaf::sharpen(
+                    &mut o.sharpen,
+                    context,
+                    target,
+                    pass.motion,
+                    pass.depth,
+                    pass.exposure,
+                    &options,
+                    &mapping,
+                )
+            } == 0
+                && !o.sharpen_reported
+            {
+                o.sharpen_reported = true;
+                self.say("Sharpening unavailable for resolved colour; retaining the FSR1 output");
+            }
+            if !publish(target) {
+                result = RESOURCE_FAILED;
+            }
+        }
+        if result == OK && o.last_evaluated != [RSF_SR_SPATIAL, render[0], render[1]] {
+            self.say(format!(
+                "FSR1 resolved colour {}x{} -> {}x{} published after native AA",
+                render[0], render[1], output[0], output[1]
+            ));
+            o.last_evaluated = [RSF_SR_SPATIAL, render[0], render[1]];
+        }
+        self.settle(&mut o);
+        self.finish(&mut o, result)
+    }
+
     unsafe fn evaluate_scene(&self, o: &mut Owned, context: Raw, frame: &Frame) -> i32 {
         if o.device.is_none() || o.output.is_none() {
             return NOT_RUNNING;
@@ -1418,6 +1521,7 @@ impl Pipeline {
                     frame.scene_color,
                     o.output(),
                     [render, [ow, oh]],
+                    false,
                 )
             }
         } else {

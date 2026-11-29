@@ -1206,6 +1206,16 @@ impl Host {
                 g.running, g.backend, pipeline_ready, g.last_result
             ));
         }
+        // The two leases can straddle a backend switch. Only the effective plan decides which
+        // lease evaluates. A caller that only supplies pre-AA colour keeps its existing route.
+        let late_colour = pass.flags & rsf_game_sys::RSF_GAME_RENDER_RESOLVED_COLOUR != 0;
+        let has_late_seam = pass.flags & rsf_game_sys::RSF_GAME_RENDER_HAS_RESOLVED_SEAM != 0;
+        let resolved_plan = self.shared().planned.takes_resolved_colour();
+        if !reconfigure
+            && ((late_colour && !resolved_plan) || (has_late_seam && !late_colour && resolved_plan))
+        {
+            return NOT_READY;
+        }
         let configure_only = reconfigure;
         // Planning returns no output. An unchanged successful plan also has no new
         // evaluation result to publish, including when the last evaluation failed.
@@ -2424,7 +2434,12 @@ unsafe extern "C" fn host_process(user: Raw, context: Raw, pass: *const Pass) ->
     if context.is_null()
         || pass.role != RSF_GAME_RENDER_SR
         || pass.swapchain.is_null()
-        || (pass.camera_valid == 0 && pass.flags & RSF_GAME_RENDER_RECONFIGURE == 0)
+        || (pass.camera_valid == 0
+            && pass.flags
+                & (RSF_GAME_RENDER_RECONFIGURE | rsf_game_sys::RSF_GAME_RENDER_RESOLVED_COLOUR)
+                == 0)
+        || (pass.flags & rsf_game_sys::RSF_GAME_RENDER_RESOLVED_COLOUR != 0
+            && (pass.color_input.is_null() || pass.color_output.is_null()))
         || pass.camera.output_width == 0
         || pass.camera.output_height == 0
     {

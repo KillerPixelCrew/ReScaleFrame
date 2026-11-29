@@ -2,12 +2,17 @@
 // FidelityFX Super Resolution 1.0 edge-adaptive spatial upsampling (EASU), the 32-bit path of
 // FsrEasuF in AMD's ffx_fsr1.h (Copyright (c) 2021 Advanced Micro Devices, Inc., MIT). This
 // version loads the twelve taps instead of gathering them and works in a tonemapped gamma-2 space
-// like Unity's FSR1 pass. FSR1 has no history, so its source is an unjittered frame
-// (rsf_game_render_config::jitters is false for it) and no sub-pixel offset is applied here, as the
-// auxiliary scaler's spatial mode also requires.
+// like Unity's FSR1 pass. FSR1 has no history, so its source is resolved colour. An engine can jitter its scene and
+// resolve that jitter with its own AA before this pass. EASU applies no sub-pixel offset.
 Texture2D<float4> source : register(t0);
 RWTexture2D<float4> target : register(u0);
-cbuffer Constants : register(b0) { uint2 input; uint2 output; };
+cbuffer Constants : register(b0) {
+    uint2 input;
+    uint2 output;
+#ifdef RSF_EASU_RESOLVED_COLOUR
+    uint preserveAlpha;
+#endif
+};
 
 float3 Perceptual(float3 c) {
     c = max(c, 0.0);
@@ -108,5 +113,16 @@ void Accumulate(inout float3 color, inout float weight, float2 offset, float2 di
     // Deringing: no result outside the four nearest texels.
     float3 low = min(min(f, g), min(j, k));
     float3 high = max(max(f, g), max(j, k));
-    target[id.xy] = float4(Linear(min(high, max(low, color * rcp(weight)))), 1.0);
+    float alpha = 1.0;
+#ifdef RSF_EASU_RESOLVED_COLOUR
+    if (preserveAlpha) {
+        int2 last = int2(input) - 1;
+        float a00 = source.Load(int3(clamp(o, 0, last), 0)).a;
+        float a10 = source.Load(int3(clamp(o + int2(1, 0), 0, last), 0)).a;
+        float a01 = source.Load(int3(clamp(o + int2(0, 1), 0, last), 0)).a;
+        float a11 = source.Load(int3(clamp(o + 1, 0, last), 0)).a;
+        alpha = lerp(lerp(a00, a10, pp.x), lerp(a01, a11, pp.x), pp.y);
+    }
+#endif
+    target[id.xy] = float4(Linear(min(high, max(low, color * rcp(weight)))), alpha);
 }

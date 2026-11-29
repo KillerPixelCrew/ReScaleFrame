@@ -208,11 +208,12 @@ pub(super) unsafe fn spatial_run(
     source: Raw,
     target: Raw,
     extents: [[u32; 2]; 2],
+    resolved_colour: bool,
 ) -> i32 {
-    let Some(pass) = (unsafe { pass.cast::<crate::spatial_d3d11::Spatial>().as_ref() }) else {
+    let Some(pass) = (unsafe { pass.cast::<crate::spatial_d3d11::Spatial>().as_mut() }) else {
         return INVALID;
     };
-    if unsafe { pass.run(context, source, target, extents) } {
+    if unsafe { pass.run(context, source, target, extents, resolved_colour) } {
         0
     } else {
         RESOURCE_FAILED
