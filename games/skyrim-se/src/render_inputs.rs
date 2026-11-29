@@ -225,6 +225,7 @@ pub(crate) fn produce(
     host: &rsf_game_host_services,
     fg: bool,
     late: &mut rsf_game_render_pass,
+    trace_frame: &mut u64,
 ) -> Option<bool> {
     let admitted = if fg {
         begin_inputs(host)
@@ -307,11 +308,36 @@ pub(crate) fn produce(
     pass.flags |= RSF_GAME_RENDER_NO_FG;
     bind_inputs(&mut pass, &view, &inputs);
     pass.flags |= rsf_game_sys::RSF_GAME_RENDER_HAS_RESOLVED_SEAM;
-    let reconstructed = if view.render == view.output {
+    static NATIVE: AtomicU32 = AtomicU32::new(0);
+    static REDUCED: AtomicU32 = AtomicU32::new(0);
+    let native = view.render == view.output;
+    let budget = if native { &NATIVE } else { &REDUCED };
+    if budget.fetch_add(1, Ordering::Relaxed) < 4 {
+        *trace_frame = pass.native_frame;
+    }
+    crate::postprocess::trace(
+        host,
+        *trace_frame,
+        if native {
+            "before native-size SR callback"
+        } else {
+            "before reduced SR callback"
+        },
+    );
+    let reconstructed = if native {
         unsafe { call_upscale(host, context, &pass) }
     } else {
-        auxiliary::reconstruct(platform, context, &pass, host)
+        auxiliary::reconstruct(platform, context, &pass, host, *trace_frame)
     };
+    crate::postprocess::trace(
+        host,
+        *trace_frame,
+        if reconstructed {
+            "SR output accepted"
+        } else {
+            "SR refused, native TAA and final draw retained"
+        },
+    );
     if reconstructed {
         accept_sr(host.session_id, view.frame);
     }

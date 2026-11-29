@@ -23,13 +23,35 @@ struct TaaReceipt {
     manager: usize,
     taa: usize,
     enabled: u8,
+    trace_frame: u64,
 }
 
 const _: () = {
-    assert!(size_of::<TaaReceipt>() == 24 && std::mem::offset_of!(TaaReceipt, enabled) == 16);
+    assert!(size_of::<TaaReceipt>() == 32 && std::mem::offset_of!(TaaReceipt, enabled) == 16);
 };
 
 static OBSERVATIONS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn trace(host: &rsf_game_host_services, frame: u64, step: &str) {
+    if frame != 0 {
+        Platform.log_text(host, &format!("Skyrim SR handoff native={frame} {step}"));
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn rsf_skyrim_processor_boundary(receipt: &TaaReceipt, stage: u32) {
+    if receipt.trace_frame != 0 {
+        trace(
+            &services(),
+            receipt.trace_frame,
+            match stage {
+                0 => "before native imagespace",
+                1 => "native imagespace returned",
+                _ => "native imagespace unwound",
+            },
+        );
+    }
+}
 
 fn services() -> rsf_game_host_services {
     // The C record consists of numeric fields, raw pointers and nullable callbacks.
@@ -84,6 +106,7 @@ fn bypass(platform: &Platform, manager: usize) -> Option<TaaReceipt> {
         manager,
         taa,
         enabled: enabled[0],
+        trace_frame: 0,
     })
 }
 
@@ -117,9 +140,23 @@ extern "C" fn rsf_skyrim_postprocess_prepare(
     {
         let host = services();
         // Pre-mutation FG facts must reach the Runtime before SR can write these resources.
-        let _ = render_inputs::produce(platform, call.manager, &host, true, late);
-        reconstructed =
-            render_inputs::produce(platform, call.manager, &host, false, late).unwrap_or(false);
+        let _ = render_inputs::produce(
+            platform,
+            call.manager,
+            &host,
+            true,
+            late,
+            &mut receipt.trace_frame,
+        );
+        reconstructed = render_inputs::produce(
+            platform,
+            call.manager,
+            &host,
+            false,
+            late,
+            &mut receipt.trace_frame,
+        )
+        .unwrap_or(false);
     }
     if session::accepting() {
         let number = OBSERVATIONS.fetch_add(1, Ordering::Relaxed);
@@ -131,7 +168,27 @@ extern "C" fn rsf_skyrim_postprocess_prepare(
         }
     }
     if reconstructed {
+        let frame = receipt.trace_frame;
+        if frame != 0 {
+            trace(
+                &services(),
+                frame,
+                "before native TAA history clear and bypass",
+            );
+        }
         *receipt = bypass(platform, call.manager).unwrap_or_default();
+        receipt.trace_frame = frame;
+        if frame != 0 {
+            trace(
+                &services(),
+                frame,
+                if receipt.taa != 0 {
+                    "native TAA bypass applied"
+                } else {
+                    "native TAA bypass refused"
+                },
+            );
+        }
     }
 }
 
@@ -141,11 +198,29 @@ extern "C" fn rsf_skyrim_postprocess_restore(receipt: &TaaReceipt) {
         return;
     }
     let platform = &Platform;
+    if receipt.trace_frame != 0 {
+        trace(
+            &services(),
+            receipt.trace_frame,
+            "before native TAA restore",
+        );
+    }
     let restored = {
         let mut state = lock_or_recover(&RESTORE);
         *state = Restore::Pending(*receipt);
         drain(platform, &mut state)
     };
+    if receipt.trace_frame != 0 {
+        trace(
+            &services(),
+            receipt.trace_frame,
+            if restored {
+                "native TAA restored"
+            } else {
+                "native TAA restore pending"
+            },
+        );
+    }
     if !restored {
         let mut retained: rsf_game_host_services = unsafe { std::mem::zeroed() };
         unsafe { session::lease(false, &mut retained) };

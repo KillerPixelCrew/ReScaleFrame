@@ -24,8 +24,19 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::core::Interface;
 
-type Upscale = unsafe extern "C" fn(*mut c_void, *mut c_void, &Pass) -> i32;
-type Restore = unsafe extern "C" fn(*mut c_void, &Scope) -> i32;
+unsafe extern "C" {
+    fn rsf_skyrim_auxiliary_evaluate_guarded(
+        address: usize,
+        user: *mut c_void,
+        context: *mut c_void,
+        pass: &Pass,
+    ) -> i32;
+    fn rsf_skyrim_auxiliary_restore_guarded(
+        address: usize,
+        user: *mut c_void,
+        scope: &Scope,
+    ) -> i32;
+}
 type CaptureTexture = unsafe extern "C" fn(*mut c_void, *mut c_void, &Capture) -> i32;
 
 const FORMATS: [u32; 4] = [44, 28, 34, 61]; // R24G8, RGBA8, RG16F, R8
@@ -50,8 +61,10 @@ impl Owner {
 struct Receipt {
     owner: Owner,
     scope: Scope,
-    restore: Restore,
-    entered: bool,
+    restore: usize,
+    accepted: bool,
+    output_owned: bool,
+    trace_frame: u64,
     restored: bool,
 }
 
@@ -143,6 +156,7 @@ fn apply(
     context: *mut c_void,
     pass: &rsf_game_render_pass,
     host: &rsf_game_host_services,
+    trace_frame: u64,
 ) -> Option<Receipt> {
     if pass.session_id != owner.session
         || pass.camera.output_width == 0
@@ -191,42 +205,112 @@ fn apply(
         surface_count: surfaces.len() as u32,
         surfaces: surfaces.as_ptr(),
     };
-    let upscale: Upscale = unsafe { std::mem::transmute(upscale) };
-    if unsafe { upscale(host.user, context, &request) } != 0 {
+    // Acquire the engine output scope before the host can publish into the native colour.
+    crate::postprocess::trace(host, trace_frame, "before full-output ratios and viewport");
+    if !resolution::enter(platform, pass) {
+        crate::postprocess::trace(
+            host,
+            trace_frame,
+            "full-output scope refused before evaluation",
+        );
         return None;
     }
-    let entered = resolution::enter(platform, pass);
+    crate::postprocess::trace(
+        host,
+        trace_frame,
+        "full-output scope entered, before auxiliary evaluation",
+    );
+    let accepted =
+        unsafe { rsf_skyrim_auxiliary_evaluate_guarded(upscale, host.user, context, &request) }
+            == 0;
+    crate::postprocess::trace(
+        host,
+        trace_frame,
+        if accepted {
+            "auxiliary evaluation accepted"
+        } else {
+            "auxiliary evaluation refused"
+        },
+    );
     Some(Receipt {
         owner,
         scope,
-        restore: unsafe { std::mem::transmute::<usize, Restore>(restore) },
-        entered,
+        restore,
+        accepted,
+        output_owned: true,
+        trace_frame,
         restored: false,
     })
 }
 
+// A GPU cleanup refusal retains its own obligation. The engine still gets its producer
+// viewport back before the original effects continue, and a retry only repeats pending work.
+fn retire_parts(
+    restored: &mut bool,
+    output_owned: &mut bool,
+    restore: impl FnOnce() -> bool,
+    leave: impl FnOnce() -> bool,
+) -> bool {
+    if !*restored {
+        *restored = restore();
+    }
+    if *output_owned {
+        *output_owned = !leave();
+    }
+    *restored && !*output_owned
+}
+
 fn retire(platform: &Platform, host: &rsf_game_host_services, mut receipt: Receipt) {
-    if !receipt.restored {
-        if unsafe { (receipt.restore)(host.user, &receipt.scope) } != 0 {
-            *state() = State::Pending(receipt);
-            return;
-        }
-        receipt.restored = true;
-        if host.log.is_some()
-            && RESTORE_REPORTS
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                    (n < 4).then_some(n + 1)
-                })
-                .is_ok()
-        {
-            report_restore(platform, host, receipt.scope.native_frame);
-        }
-    }
-    if receipt.entered && !resolution::leave() {
-        *state() = State::Pending(receipt);
-        return;
-    }
-    *state() = State::Idle;
+    let frame = receipt.trace_frame;
+    let cleaned = retire_parts(
+        &mut receipt.restored,
+        &mut receipt.output_owned,
+        || {
+            crate::postprocess::trace(host, frame, "before auxiliary restore");
+            let restored = unsafe {
+                rsf_skyrim_auxiliary_restore_guarded(receipt.restore, host.user, &receipt.scope)
+            } == 0;
+            crate::postprocess::trace(
+                host,
+                frame,
+                if restored {
+                    "auxiliary restore returned"
+                } else {
+                    "auxiliary restore pending"
+                },
+            );
+            if restored
+                && host.log.is_some()
+                && RESTORE_REPORTS
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                        (n < 4).then_some(n + 1)
+                    })
+                    .is_ok()
+            {
+                report_restore(platform, host, receipt.scope.native_frame);
+            }
+            restored
+        },
+        || {
+            crate::postprocess::trace(host, frame, "before producer ratio and viewport restore");
+            let restored = resolution::leave();
+            crate::postprocess::trace(
+                host,
+                frame,
+                if restored {
+                    "producer ratios and viewport restored"
+                } else {
+                    "producer restore pending"
+                },
+            );
+            restored
+        },
+    );
+    *state() = if cleaned {
+        State::Idle
+    } else {
+        State::Pending(receipt)
+    };
 }
 
 pub(crate) fn reconstruct(
@@ -234,6 +318,7 @@ pub(crate) fn reconstruct(
     context: *mut c_void,
     pass: &rsf_game_render_pass,
     host: &rsf_game_host_services,
+    trace_frame: u64,
 ) -> bool {
     let owner = Owner::new(host);
     {
@@ -246,13 +331,13 @@ pub(crate) fn reconstruct(
             finish: false,
         };
     }
-    let Some(receipt) = apply(platform, owner, context, pass, host) else {
+    let Some(receipt) = apply(platform, owner, context, pass, host, trace_frame) else {
         *state() = State::Idle;
         return false;
     };
     {
         let mut state = state();
-        if receipt.entered && !matches!(*state, State::Applying { finish: true, .. }) {
+        if receipt.accepted && !matches!(*state, State::Applying { finish: true, .. }) {
             *state = State::Pending(receipt);
             return true;
         }
@@ -465,5 +550,32 @@ fn describe_allocation(
         };
         let capture: CaptureTexture = unsafe { std::mem::transmute(facts.capture) };
         unsafe { capture(host.user, context, &request) };
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+    #[test]
+    fn refused_auxiliary_cleanup_restores_engine_state_before_native_continuation() {
+        let (mut restored, mut output_owned) = (false, true);
+        let mut ratios = [1.0; 4];
+        assert!(!retire_parts(
+            &mut restored,
+            &mut output_owned,
+            || false,
+            || {
+                ratios = [0.5; 4];
+                true
+            }
+        ));
+        assert_eq!(ratios, [0.5; 4]);
+        assert!(!output_owned);
+        assert!(retire_parts(
+            &mut restored,
+            &mut output_owned,
+            || true,
+            || panic!("already restored")
+        ));
     }
 }

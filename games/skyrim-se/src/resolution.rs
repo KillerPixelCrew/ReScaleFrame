@@ -356,13 +356,13 @@ pub(crate) fn enter(platform: &Platform, pass: &rsf_game_render_pass) -> bool {
     let Some(numbers) = words::<4>(platform, owner.pointer + RATIO) else {
         return false;
     };
-    unsafe { write_values(owner.pointer + RATIO, &[1.0; 4]) };
-    upload(owner.pointer - rva(Site::RenderState), owner.output, flags);
     state().output = Some(Output {
         producer_ratios: numbers.map(f32::from_bits),
         thread,
         flags,
     });
+    unsafe { write_values(owner.pointer + RATIO, &[1.0; 4]) };
+    upload(owner.pointer - rva(Site::RenderState), owner.output, flags);
     true
 }
 

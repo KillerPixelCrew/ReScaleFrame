@@ -41,6 +41,22 @@ int32_t rsf_skyrim_upscale_guarded(const rsf_game_host_services* host, void* con
     }
 }
 
+int32_t rsf_skyrim_auxiliary_evaluate_guarded(uintptr_t address, void* user, void* context,
+    const rsf_d3d11_auxiliary_pass* pass)
+{
+    typedef int32_t (*evaluate_fn)(void*, void*, const rsf_d3d11_auxiliary_pass*);
+    RSF_FOREIGN_TRY { return ((evaluate_fn)address)(user, context, pass); }
+    RSF_FOREIGN_CATCH { return RSF_ERROR_NOT_READY; }
+}
+
+int32_t rsf_skyrim_auxiliary_restore_guarded(uintptr_t address, void* user,
+    const rsf_d3d11_auxiliary_scope* scope)
+{
+    typedef int32_t (*restore_fn)(void*, const rsf_d3d11_auxiliary_scope*);
+    RSF_FOREIGN_TRY { return ((restore_fn)address)(user, scope); }
+    RSF_FOREIGN_CATCH { return RSF_ERROR_NOT_READY; }
+}
+
 bool rsf_skyrim_render_config_guarded(const rsf_game_host_services* host, rsf_game_render_config* config)
 {
     RSF_FOREIGN_TRY {
@@ -109,18 +125,23 @@ uintptr_t rsf_skyrim_observe_process(void* manager, uint32_t input, uint32_t out
     rsf_game_render_pass late = {0};
     const rsf_game_render_pass* previous = late_colour;
     uintptr_t result = 0;
+    volatile bool entered_original = false, returned = false;
     RSF_OBSERVER_ACTIVITY_TRY
         RSF_FOREIGN_TRY {
             const rsf_skyrim_cs_hdr_call call = {caller, (uintptr_t)manager, argument4, input, output, argument5};
             late_colour = NULL;
             rsf_skyrim_postprocess_prepare(&call, &receipt, &late);
             late_colour = late.struct_size ? &late : NULL;
+            rsf_skyrim_processor_boundary(&receipt, 0);
+            entered_original = true;
             result = ((process_main_fn)rsf_skyrim_observer_original(RSF_SKYRIM_OBSERVER_PROCESS))(
                 manager, input, output, argument4, argument5);
+            returned = true;
             if (late_colour && late.camera.render_width == late.camera.output_width && late.camera.render_height == late.camera.output_height)
                 (void)rsf_skyrim_resolved_colour(&late, 0, output, output);
         } RSF_FOREIGN_FINALLY {
             late_colour = previous;
+            if (entered_original) rsf_skyrim_processor_boundary(&receipt, returned ? 1u : 2u);
             rsf_skyrim_postprocess_restore(&receipt);
         }
     RSF_OBSERVER_ACTIVITY_END

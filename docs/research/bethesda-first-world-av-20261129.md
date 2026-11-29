@@ -112,3 +112,29 @@ On a first gameplay source without a CPU token, expect
 `SR submitted successfully` with the actual render/output sizes. A genuine token shortage
 leaves a bounded sr-token diagnostic and retains native output. The pace-dependency receipt
 may still appear independently.
+
+## Skyrim refusal and native continuation
+
+Success at native resolution allows bypass() to save and disable TAA, preserve other history
+bits and mark the main history for reset. The native processor then runs once. Its finally
+restores the saved enable byte. Refusal never enters bypass(). At reduced resolution the
+adapter now acquires its ratio/viewport scope before the host can overwrite native colour.
+Previously a successful host call could publish into the target and only then discover the
+engine scope was unavailable. The saved producer ratios and upload flags are recorded before
+the native writes. Native-size SR goes directly through the existing guarded callback.
+
+A reduced refusal retires the host auxiliary lease and restores the engine's ratios and
+viewport independently. A busy auxiliary restore keeps its receipt for retry while the game
+runs its ordinary native processor with producer state. The host already captures the native
+colour and readable alias before auxiliary evaluation. AuxiliarySr::restore uses the captured
+backups on a failed transaction. The new typed C guards turn a foreign C++ exception in
+auxiliary evaluation or restoration into an ordinary refusal. Access violations retain normal
+Windows dispatch. The fake cleanup fixture refuses one GPU restore, verifies the engine state
+is restored before continuing, then retries only the outstanding work.
+
+Startup samples bracket the host handoff, the native output scope, cleanup, TAA bypass and
+the actual imagespace call/return or unwind. On the historical native-size path, a refusal
+should show `before native-size SR callback`, `SR refused, native TAA and final draw retained`,
+`before native imagespace`, then `native imagespace returned`. A reduced refusal additionally
+reports the full-output scope and producer ratio/viewport restore. There is no FSR1 dispatch
+on either DLSS path.
