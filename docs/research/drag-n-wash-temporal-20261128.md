@@ -1,5 +1,7 @@
 # Drag'n Wash temporal inputs, 28 November 2026
 
+The [29 November offscreen provider experiment](dlssg-31091-phase-20261129.md) resolved the 3× question left open below. Correctly oriented inputs still produced thin-edge residue at both thirds. All 24 RSF 3× output images matched the installed provider's Blackwell program control byte for byte on the same RTX 4070.
+
 ## DLSS frame generation at occlusion edges
 
 The user saw displaced or blocky background fragments beside a dark arch and character edges only with DLSS-G. The November 28 log records DLSS-G presenting about three images per source frame with the RTX 40 temporal patch active. The comparison FSR and XeSS intervals present about two. The October reference was running 2×. The guide defect below affects the common seam. These observations do not identify how much of the visible difference is specific to 3× interpolation.

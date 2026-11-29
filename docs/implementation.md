@@ -1,5 +1,7 @@
 # Implementation tracker
 
+The [29 November DLSS-G experiment](research/dlssg-31091-phase-20261129.md) found thin-edge residue with correct guides on RTX 40. All 24 generated 3× images matched the provider's multi-frame kernel control. The offscreen fixture reproduced the result without launching a game.
+
 The [28 November Drag'n Wash investigation](research/drag-n-wash-temporal-20261128.md) records the installed motion producer, corrected SR/FG row orientation, and the output-sized depth binding for URP DoF. Headless GPU checks passed with the installed shaders. Player visual acceptance is pending.
 
 This page tracks what is built, synthetic-tested, game-tested and device-tested. Dated entries below

@@ -1,5 +1,7 @@
 # RTX 40 MFG unlock
 
+The [310.9.1 phase experiment](dlssg-31091-phase-20261129.md) measures the actual generated D3D12 textures on RTX 40, including a stock midpoint control, both 3× intermediates, HUD-less composition and NVIDIA's SM120 kernel programs compiled on the same device.
+
 ## Question and implementation
 
 Can ReScaleFrame's existing Streamline 2.14.1 path generate more than one intermediate

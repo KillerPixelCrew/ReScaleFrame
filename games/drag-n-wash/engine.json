@@ -1,4 +1,12 @@
 {
+  "dlssg_phase_20261129": {
+    "provider": "NGX DLSS-G 310.9.1",
+    "device": "RTX 4070 Laptop, driver 617.42",
+    "checked": "Headless D3D12 NGX output texture readbacks from two synthetic moving contours, with and without a HUD-less companion. All 24 3x outputs matched the provider's SM120 PTX control compiled on SM89.",
+    "finding": "Correct guides still leave some foreground colour in disoccluded background. The tested scatter, warp, inpainting and UI paths showed no extra edge error specific to the RSF multi-frame transform.",
+    "game_tested": false,
+    "research": "../../docs/research/dlssg-31091-phase-20261129.md"
+  },
   "temporal_inputs_20261128": {
     "steam_build": 26443382,
     "character_asset_sha256": "8d4bbfc29a8ed3d418acef747da0792a72a2c7cb79b41a64c43982f81db53c49",
