@@ -75,3 +75,40 @@ balanced` message preceded close_submission. Its host callback records the end i
 An open WINDOW would close next, then FRAME, recovery, auxiliaries and native resolution. There
 is no unconditional next message. CarrierLog emitted the timestamp prefix and body in separate
 writes. A terminal `[` does not identify the writer, the next message or the faulting instruction.
+
+## Shared Streamline token
+
+For source 387, reservation_state=1 means the prospective input poll was open.
+predecessor_present=5 is UNVERIFIED: the owned chain presented without a window scope
+attributing the result to that predecessor. In native_fg_cpu::join_predecessor, detail 4
+means a terminal predecessor outcome other than PRESENTED. pace_frame marks the pace attempt
+failed, calls abort(387), and returns before provider sleep. Later CPU sample/bind facts do
+not reinstate that source's vendor token. This is a valid pacing refusal.
+
+The D3D11 shared SR bridge previously required an exact CPU token before interop, checked
+for the same token again in dlss_streamline and required that source's viewport constants.
+That explains sr-token -8 before vendor evaluation. The native D3D12 SR route at d17c8b1a
+can use the newest live token because its viewport is private (2 and above). D3D11 viewport
+0 can also be used by DLSS-G. Reusing a predecessor's index there could mix constants and
+resource tags from different frames.
+
+The D3D11 bridge now pins the source's exact token when present, otherwise mints an SR-only
+token from the same host's monotonic index. Streamline's slGetNewFrameToken implementation
+rotates six physical handles. The host advances its cursor for every successful mint,
+protects CPU-owned and SR-pinned slots, and releases the SR pin after the interop submission.
+A token loan holds no frame-ledger mutex through GPU work. Graphics-only work uses private
+SR surfaces and does not create a CPU frame, mark a predecessor presented, sleep or grant FG
+eligibility. A busy slot or failed mint refuses that frame before copying or evaluation.
+Transient NOT_READY also leaves the pipeline available for the following frame after any
+number of such refusals. Other backend failures retain the existing failure limit.
+
+The same bridge serves Fallout 4 and AC7 when they run DLSS through the shared D3D11 host.
+The observed Fallout run never reached it. Fixtures cover source 387 with a live predecessor,
+no CPU frame at all, SDK refusal then retry, ring protection after CPU retirement, repeated
+SR-only use and a good frame after more than the consecutive vendor failure limit.
+
+On a first gameplay source without a CPU token, expect
+`DLSS SR acquired graphics-only token source=... native=...`, then
+`SR submitted successfully` with the actual render/output sizes. A genuine token shortage
+leaves a bounded sr-token diagnostic and retains native output. The pace-dependency receipt
+may still appear independently.

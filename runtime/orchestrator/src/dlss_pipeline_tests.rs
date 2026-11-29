@@ -834,6 +834,21 @@ fn transport_replaces_colour_and_exposure_and_decodes_the_output() {
 }
 
 #[test]
+fn missing_shared_token_refuses_only_the_current_frame() {
+    let pipeline = Pipeline::new();
+    started(&pipeline);
+    let camera = camera();
+    let f = frame(&camera, [640, 360]);
+    with(|world| world.evaluate = rsf_game_sys::backend_result::NOT_READY);
+    for _ in 0..=FAILURE_LIMIT {
+        assert_eq!(run(&pipeline, &f), EVALUATE_FAILED);
+    }
+    assert_eq!(pipeline.shared().failures, 0);
+    with(|world| world.evaluate = OK);
+    assert_eq!(run(&pipeline, &f), OK);
+}
+
+#[test]
 fn repeated_failures_give_up_until_a_setting_restarts_history() {
     let pipeline = Pipeline::new();
     started(&pipeline);

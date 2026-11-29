@@ -80,7 +80,6 @@ struct Token {
     handle: NonNull<c_void>,
     // The index this token was minted with, which the SDK token reports back.
     index: u32,
-    common: [bool; 2],
     markers: u32,
     controller_sampled: bool,
     ping_sampled: bool,
@@ -93,6 +92,10 @@ struct Frames {
     tokens: [Option<Token>; TOKEN_SLOTS],
     cursor: usize,
     native_index: u32,
+    sr_only_announced: bool,
+    sr_pins: [usize; TOKEN_SLOTS],
+    common: [[bool; 2]; TOKEN_SLOTS],
+    last_sr: Option<((u64, u64), usize, NonNull<c_void>)>,
     last_begin: u64,
     sleep_calls: u64,
     marker_calls: u64,
@@ -116,6 +119,10 @@ impl Frames {
             tokens: [None; TOKEN_SLOTS],
             cursor: 0,
             native_index: 0,
+            sr_only_announced: false,
+            sr_pins: [0; TOKEN_SLOTS],
+            common: [[false; 2]; TOKEN_SLOTS],
+            last_sr: None,
             last_begin: 0,
             sleep_calls: 0,
             marker_calls: 0,
@@ -131,6 +138,47 @@ impl Frames {
             last_slow_log: None,
             cached_capability: unsafe { zeroed() },
         }
+    }
+
+    // The SDK rotates six physical handles. CPU frames and in-flight SR work both own
+    // their slot until retirement. A refusal leaves the SDK cursor and slot intact.
+    fn mint(
+        &mut self,
+        issue: impl FnOnce(u32) -> Option<NonNull<c_void>>,
+    ) -> Result<(usize, u32, NonNull<c_void>), i32> {
+        let slot = self.cursor;
+        if self.tokens[slot].is_some() || self.sr_pins[slot] != 0 {
+            return Err(NOT_READY);
+        }
+        self.native_index = self.native_index.checked_add(1).ok_or(NEEDS_RESTART)?;
+        let handle = issue(self.native_index).ok_or(FEATURE_FAILED)?;
+        self.cursor = (slot + 1) % TOKEN_SLOTS;
+        self.common[slot] = [false; 2];
+        if self.last_sr.is_some_and(|(_, i, _)| i == slot) {
+            self.last_sr = None;
+        }
+        Ok((slot, self.native_index, handle))
+    }
+
+    fn pin_sr(
+        &mut self,
+        id: u64,
+        native: u64,
+        issue: impl FnOnce(u32) -> Option<NonNull<c_void>>,
+    ) -> Result<(usize, NonNull<c_void>, bool), i32> {
+        let (slot, handle, cpu_owned) = if let Some(slot) = self.slot(id) {
+            (slot, self.tokens[slot].unwrap().handle, true)
+        } else if let Some((_, slot, handle)) =
+            self.last_sr.filter(|(frame, _, _)| *frame == (id, native))
+        {
+            (slot, handle, false)
+        } else {
+            let (slot, _, handle) = self.mint(issue)?;
+            self.last_sr = Some(((id, native), slot, handle));
+            (slot, handle, false)
+        };
+        self.sr_pins[slot] += 1;
+        Ok((slot, handle, cpu_owned))
     }
 
     fn slot(&self, id: u64) -> Option<usize> {
@@ -208,6 +256,15 @@ impl Drop for Host {
 }
 
 impl Host {
+    fn mint(&self, index: u32) -> Option<NonNull<c_void>> {
+        let mut token = null();
+        let issue = core(self.core.get_new_frame_token);
+        if unsafe { issue(&mut token, &index) } != sdk::OK {
+            return None;
+        }
+        NonNull::new(token.cast_mut())
+    }
+
     fn frames(&self) -> MutexGuard<'_, Frames> {
         self.frames.lock().unwrap()
     }
@@ -560,31 +617,18 @@ fn acquire(host: &Host, id: u64) -> i32 {
         return INVALID;
     }
     let mut frames = host.frames();
-    let cursor = frames.cursor;
-    if id <= frames.last_begin || frames.tokens[cursor].is_some() {
+    if id <= frames.last_begin {
         return NOT_READY;
     }
-    if frames.native_index == u32::MAX {
-        return NEEDS_RESTART;
-    }
-    // SDK token indices stay monotonic even when minting fails.
-    frames.native_index += 1;
-    let index = frames.native_index;
-    let mut token = null();
-    let new_token = core(host.core.get_new_frame_token);
-    if unsafe { new_token(&mut token, &index) } != sdk::OK {
-        return FEATURE_FAILED;
-    }
-    let Some(handle) = NonNull::new(token.cast_mut()) else {
-        return FEATURE_FAILED;
+    let (cursor, index, handle) = match frames.mint(|index| host.mint(index)) {
+        Ok(frame) => frame,
+        Err(status) => return status,
     };
-    frames.cursor = (cursor + 1) % TOKEN_SLOTS;
     frames.last_begin = id;
     frames.tokens[cursor] = Some(Token {
         id,
         handle,
         index,
-        common: [false; 2],
         markers: 0,
         controller_sampled: false,
         ping_sampled: false,
@@ -757,32 +801,61 @@ fn controller_sample(host: &Host, frames: &mut Frames, slot: usize) -> i32 {
     OK
 }
 
-/// Shared D3D11 DLSS SR sets this frame's common constants. Each viewport is set once per frame.
-pub(crate) unsafe fn common_set(
-    host: *mut Host,
-    id: u64,
-    viewport: u32,
-    constants: &sdk::Constants,
-) -> bool {
-    let Some(host) = (unsafe { host.as_ref() }) else {
-        return false;
-    };
-    if id == 0 || viewport >= 2 {
-        return false;
+/// D3D11 shares viewport zero with generation. Reusing a predecessor's token would
+/// replace its viewport constants and tags. Mint a graphics-only token when the source
+/// has no CPU token, without beginning, pacing or publishing a latency/FG frame.
+pub(crate) struct SharedSrFrame<'a> {
+    host: &'a Host,
+    slot: usize,
+    pub(crate) handle: NonNull<c_void>,
+    pub(crate) cpu_owned: bool,
+}
+
+impl Host {
+    pub(crate) fn sr_frame(&self, id: u64, native: u64) -> Result<SharedSrFrame<'_>, i32> {
+        let mut frames = self.frames();
+        let (slot, handle, cpu_owned) = frames.pin_sr(id, native, |index| self.mint(index))?;
+        let announce = !cpu_owned && !std::mem::replace(&mut frames.sr_only_announced, true);
+        drop(frames);
+        if announce {
+            self.say(&format!(
+                "DLSS SR acquired graphics-only token source={id} native={native}"
+            ));
+        }
+        Ok(SharedSrFrame {
+            host: self,
+            slot,
+            handle,
+            cpu_owned,
+        })
     }
-    let mut frames = host.frames();
-    let Some(token) = frames.token_mut(id) else {
-        return false;
-    };
-    let slot = sdk::viewport(viewport);
-    let set_constants = core(host.core.set_constants);
-    if token.common[viewport as usize]
-        || unsafe { set_constants(constants, token.handle.as_ptr(), &slot) } != sdk::OK
-    {
-        return false;
+}
+
+impl SharedSrFrame<'_> {
+    pub(crate) fn belongs_to(&self, host: Handle) -> bool {
+        std::ptr::eq(self.host, host.cast::<Host>())
     }
-    token.common[viewport as usize] = true;
-    true
+
+    pub(crate) fn set_common(&self, viewport: u32, constants: &sdk::Constants) -> bool {
+        let mut frames = self.host.frames();
+        let Some(done) = frames.common[self.slot].get_mut(viewport as usize) else {
+            return false;
+        };
+        let set = core(self.host.core.set_constants);
+        if *done
+            || unsafe { set(constants, self.handle.as_ptr(), &sdk::viewport(viewport)) } != sdk::OK
+        {
+            return false;
+        }
+        *done = true;
+        true
+    }
+}
+
+impl Drop for SharedSrFrame<'_> {
+    fn drop(&mut self) {
+        self.host.frames().sr_pins[self.slot] -= 1;
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -868,9 +941,10 @@ pub(crate) unsafe extern "C" fn rsf_streamline_host_reset_sources(host: *mut Hos
         return INVALID;
     };
     let mut frames = host.frames();
-    if frames.tokens.iter().any(Option::is_some) {
+    if frames.tokens.iter().any(Option::is_some) || frames.sr_pins.iter().any(|&pins| pins != 0) {
         return NOT_READY;
     }
+    frames.last_sr = None;
     frames.last_begin = 0;
     OK
 }
@@ -1066,12 +1140,51 @@ mod sr_token_tests {
             id,
             handle: NonNull::new(handle as *mut c_void).unwrap(),
             index,
-            common: [false; 2],
             markers: 0,
             controller_sampled: false,
             ping_sampled: false,
             sleep_claimed: false,
         })
+    }
+
+    #[test]
+    fn sr_without_a_paced_source_mints_once_and_pins_its_own_physical_slot() {
+        let mut f = Frames::new(0);
+        let issue = |index| NonNull::new(index as usize as Handle);
+        let (old, index, h) = f.mint(issue).unwrap();
+        f.tokens[old] = token(386, index, h.as_ptr() as usize);
+        let (slot, handle, cpu) = f.pin_sr(387, 728, issue).unwrap();
+        assert!(!cpu && slot != old && handle != h);
+        assert!(f.slot(387).is_none());
+        assert_eq!(f.last_begin, 0);
+        assert_eq!(
+            f.pin_sr(387, 728, |_| panic!("duplicate mint")).unwrap(),
+            (slot, handle, false)
+        );
+        f.sr_pins[slot] -= 2;
+        assert_eq!(
+            f.pin_sr(386, 727, |_| panic!("own token exists")).unwrap(),
+            (old, h, true)
+        );
+        f.tokens[old] = None;
+        f.cursor = old;
+        assert_eq!(f.mint(issue), Err(NOT_READY));
+        f.sr_pins[old] -= 1;
+        assert!(f.mint(issue).is_ok());
+    }
+
+    #[test]
+    fn sr_can_start_before_any_cpu_frame_and_sdk_refusal_is_retryable() {
+        let mut f = Frames::new(0);
+        assert_eq!(f.pin_sr(387, 728, |_| None), Err(FEATURE_FAILED));
+        assert_eq!(
+            (f.cursor, f.sr_pins, f.last_sr),
+            (0, [0; TOKEN_SLOTS], None)
+        );
+        assert!(
+            f.pin_sr(387, 728, |_| NonNull::new(1usize as Handle))
+                .is_ok()
+        );
     }
 
     #[test]

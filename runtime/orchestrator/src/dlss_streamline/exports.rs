@@ -24,14 +24,15 @@ pub(crate) unsafe extern "C" fn rsf_dlss_query_support(support: *mut Support) ->
 
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn rsf_dlss_evaluate(context: Handle, frame: *const Frame) -> i32 {
-    unsafe { rsf_core_dlss_streamline_evaluate(context, frame, 0) }
+    unsafe { rsf_core_dlss_streamline_evaluate(context, frame, None) }
 }
 
-pub(crate) unsafe fn rsf_dlss_evaluate_shared(list: Handle, frame: *const Frame, id: u64) -> i32 {
-    if id == 0 {
-        return NOT_READY;
-    }
-    unsafe { rsf_core_dlss_streamline_evaluate(list, frame, id) }
+pub(crate) unsafe fn rsf_dlss_evaluate_shared(
+    list: Handle,
+    frame: *const Frame,
+    token: &crate::streamline_host::SharedSrFrame<'_>,
+) -> i32 {
+    unsafe { rsf_core_dlss_streamline_evaluate(list, frame, Some(token)) }
 }
 
 #[unsafe(no_mangle)]

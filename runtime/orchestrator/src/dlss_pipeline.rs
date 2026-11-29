@@ -1625,6 +1625,13 @@ impl Pipeline {
             unsafe { leaf::fg_capture(context, &generation) };
         }
         if evaluated != 0 {
+            if backend == RSF_SR_DLSS && evaluated == rsf_game_sys::backend_result::NOT_READY {
+                self.shared().reset_pending = true;
+                if o.reported.worth_saying(EVALUATE_FAILED, render) {
+                    self.say("DLSS SR unavailable for this frame; retaining native output and retrying on the next frame");
+                }
+                return self.finish(o, EVALUATE_FAILED);
+            }
             let failures = {
                 let mut shared = self.shared();
                 shared.failures += 1;

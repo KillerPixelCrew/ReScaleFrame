@@ -44,7 +44,6 @@ pub(super) use crate::native_scene::{
     rsf_native_scene_for_window as scene_for_window,
 };
 pub(super) use crate::native_window::rsf_native_window_match as window_match;
-use crate::streamline_host::rsf_streamline_host_token;
 pub(super) use rsf_game_sys::rsf_frame_allows_fg as allows_fg;
 
 pub(super) unsafe fn query_texture(object: Handle) -> Handle {
@@ -62,10 +61,6 @@ pub(super) unsafe fn present_graphics() -> Option<(Handle, Handle, Handle)> {
         graphics.queue,
         graphics.native_device,
     ))
-}
-
-pub(super) unsafe fn host_token(host: Handle, source: u64) -> bool {
-    !unsafe { rsf_streamline_host_token(host.cast(), source) }.is_null()
 }
 
 pub(super) unsafe fn context_device(context: Handle) -> Handle {

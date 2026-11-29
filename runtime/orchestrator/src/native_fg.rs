@@ -966,7 +966,7 @@ pub(crate) unsafe extern "C" fn rsf_native_fg_evaluate(
         1
     } else if frame.is_none() {
         2
-    } else if scene.source_frame_id == 0 {
+    } else if scene.source_frame_id == 0 && scene.native_frame == 0 {
         4
     } else if frame.is_some_and(|f| f.camera_motion_included == 0) {
         8
@@ -987,11 +987,17 @@ pub(crate) unsafe extern "C" fn rsf_native_fg_evaluate(
         return NOT_READY;
     };
     let source = scene.source_frame_id;
-    if !call!(host_token, host, source) {
-        failure(Failure::SrToken, NOT_READY, 0);
-        return NOT_READY;
+    let host = unsafe { &*host.cast::<crate::streamline_host::Host>() };
+    let token = match host.sr_frame(source, scene.native_frame) {
+        Ok(token) => token,
+        Err(status) => {
+            failure(Failure::SrToken, status, 0);
+            return NOT_READY;
+        }
+    };
+    if token.cpu_owned {
+        cpu_owner::count_sr(source);
     }
-    cpu_owner::count_sr(source);
     let Some(device) = initialize(context) else {
         failure(Failure::SrInitialize, NOT_READY, 0);
         return NOT_READY;
@@ -1003,7 +1009,8 @@ pub(crate) unsafe extern "C" fn rsf_native_fg_evaluate(
         && fg_slot.source == source
         && fg_slot.pass.session_id == scene.session_id
         && fg_slot.pass.role == RSF_GAME_RENDER_FG_INPUTS;
-    let mut slot = if explicit_inputs {
+    let private_sr = explicit_inputs || !token.cpu_owned;
+    let mut slot = if private_sr {
         drop(fg_slot);
         lock(&SR_SLOTS[index])
     } else {
@@ -1011,7 +1018,7 @@ pub(crate) unsafe extern "C" fn rsf_native_fg_evaluate(
     };
     // A failed SR evaluation cannot keep an inferred FG lease eligible after overwriting it.
     slot.prepared = false;
-    let fg_index = (!explicit_inputs).then_some(index);
+    let fg_index = (!private_sr).then_some(index);
     if !resources(device, fg_index, &mut slot, frame, true) {
         return FEATURE_FAILED;
     }
@@ -1105,7 +1112,7 @@ pub(crate) unsafe extern "C" fn rsf_native_fg_evaluate(
     if call!(queue_wait, device.queue, device.fence12, uploaded) == 0 {
         return FEATURE_FAILED;
     }
-    let result = call!(dlss_evaluate_shared, list, &translated, source);
+    let result = call!(dlss_evaluate_shared, list, &translated, &token);
     if result == NOT_READY {
         failure(Failure::SrSharedEvaluate, result, 0);
     }
@@ -1150,7 +1157,7 @@ pub(crate) unsafe extern "C" fn rsf_native_fg_evaluate(
     if !signalled {
         return FEATURE_FAILED;
     }
-    if !explicit_inputs {
+    if !private_sr {
         slot.source = source;
         slot.pass = scene;
         slot.prepared = result == OK;

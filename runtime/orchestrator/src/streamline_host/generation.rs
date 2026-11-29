@@ -616,19 +616,19 @@ unsafe extern "C" fn prepare(pointer: Handle, command: Handle, frame: *const Fra
         };
     }
     let mut frames = host.frames();
-    let Some(token) = frames.token_mut(record.frame_id) else {
+    let Some(slot) = frames.slot(record.frame_id) else {
         return NOT_READY;
     };
-    let handle = token.handle.as_ptr();
+    let handle = frames.tokens[slot].unwrap().handle.as_ptr();
     let reset = before.order.reset_for(record);
     // The SR side may already have set this frame's shared constants.
-    let apply = !token.common[0];
+    let apply = !frames.common[slot][0];
     let result = unsafe { set_constants(host, handle, frame, reset, apply) };
     if result != OK {
         return result;
     }
     if apply {
-        token.common[0] = true;
+        frames.common[slot][0] = true;
     }
     if unsafe { set_tags(host, handle, command, frame) } != OK {
         return FEATURE_FAILED;

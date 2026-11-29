@@ -773,7 +773,7 @@ fn frame_constants(frame: &Frame) -> Constants {
 unsafe fn rsf_core_dlss_streamline_evaluate(
     context: Handle,
     frame: *const Frame,
-    source: u64,
+    shared_frame: Option<&crate::streamline_host::SharedSrFrame<'_>>,
 ) -> i32 {
     let Ok(mut state) = SESSION.try_lock() else {
         return NOT_READY;
@@ -782,7 +782,8 @@ unsafe fn rsf_core_dlss_streamline_evaluate(
         .as_ref()
         .map_or(null_mut(), |session| session.route.host());
     let shared = !host.is_null();
-    if shared != (source != 0) {
+    if shared != shared_frame.is_some() || shared_frame.is_some_and(|frame| !frame.belongs_to(host))
+    {
         return NOT_READY;
     }
     if context.is_null() || !unsafe { has_capacity(frame) } {
@@ -808,8 +809,8 @@ unsafe fn rsf_core_dlss_streamline_evaluate(
         return NOT_READY;
     };
     let entries = session.entries;
-    let token = if shared {
-        unsafe { crate::streamline_host::rsf_streamline_host_token(host.cast(), source) }
+    let token = if let Some(frame) = shared_frame {
+        frame.handle.as_ptr()
     } else {
         match entries.get_new_frame_token {
             Some(token) => {
@@ -832,8 +833,8 @@ unsafe fn rsf_core_dlss_streamline_evaluate(
     let slot = frame.viewport;
     let viewport = viewport(slot);
     let constants = sdk::constants(&frame_constants(frame));
-    let submitted = if shared {
-        unsafe { crate::streamline_host::common_set(host.cast(), source, slot, &constants) }
+    let submitted = if let Some(frame) = shared_frame {
+        frame.set_common(slot, &constants)
     } else {
         match entries.set_constants {
             Some(set) => (unsafe { set(&constants, token, &viewport) }) == RESULT_OK,
