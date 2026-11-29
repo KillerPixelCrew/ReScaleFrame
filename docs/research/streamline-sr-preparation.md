@@ -62,3 +62,30 @@ fakes exercised a ready candidate superseded before adoption, an aborted cold
 registration, a private allocation refusal, compatible views continuing to
 evaluate, and fence-delayed context destruction. The selected-device build and
 the opt-in fixtures provide separate evidence from the SDK contract.
+
+## Windows device results, 29 November 2026
+
+The VS 2026 Release build of core revision `fd706136` ran on the RTX 4070
+Laptop GPU with NVIDIA driver 617.42. The five headless fixture invocations
+each exited 0. The vendor input was the main checkout's `vendor/runtimes`
+directory. The runner copied it into build scratch space. The standalone
+switch measurements are CPU elapsed times on this machine.
+
+| Fixture or switch | Observed receipt |
+| --- | --- |
+| Hidden D3D11 presentation bridge | Shared D3D12 DLSS output readback passed. DLSS-G accepted 16 tagged frames in fixed mode, SDK status 0, 28 aggregate Presents, 112 latency markers and all CPU tokens retired. The hidden chain reported `active=0`. |
+| Shared SR callback host | Sources 4, 5 and 10 reported successful DLSS evaluation across the quality change. The cold source without a token and source 6 without depth returned the expected refusals. |
+| D3D11, previously initialized DLSS | Select 0.2 ms, selection to commit 28 ms, maximum serving frame 19.5 ms, first DLSS frame 0.7 ms. |
+| D3D11, fresh standalone registration after FSR3 | Select 0.1 ms, selection to commit 3,517 ms, maximum serving frame 16.4 ms, first DLSS frame 93.2 ms, maximum later frame 1.1 ms. |
+| D3D12, fresh standalone registration | Private queue preallocation returned 0. Registration, resource creation, allocation and worker fence completion took 2,326 ms. |
+
+An earlier fresh-process run measured 113.8 ms for the first native D3D11
+DLSS frame. Moving initialization off-thread eliminates the measured multi-second
+selection stall. First use can still miss a frame budget when NGX requires
+live graphics ownership. Vulkan has fake-owner coverage here. Displayed frame generation and game playback require separate observations.
+
+The first hardware attempt exposed two fixture dependencies. The '--enable' mode required the SDK to report active generation, and the callback fixture needed the real
+overlay panel to publish its report. The existing ordering mode still calls
+the real DLSS-G SDK in a hidden window. With the panel loaded, the quality
+test exposed a commit between choosing the raster and reinserting its output.
+The evaluation now retains the output for the already-rendered extent.

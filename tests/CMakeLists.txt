@@ -509,6 +509,8 @@ rsf_add_fixture_test(rsf_d3d11_present_bridge_test NAME d3d11_present_bridge ENT
 set_target_properties(rsf_fg_present_bridge_test rsf_d3d11_present_bridge_test PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/fixtures/fg/$<CONFIG>")
 add_dependencies(rsf_d3d11_present_bridge_test rsf_proxy_ac7)
+add_custom_target(rsf_streamline_device_fixtures DEPENDS rsf_d3d11_present_bridge_test
+    rsf_d3d11_host_shared_sr_device rsf_sr_backend_switch_device_test)
 add_test(NAME ac7_proxy_startup COMMAND rsf_d3d11_present_bridge_test
     --proxy-smoke $<TARGET_FILE:rsf_proxy_ac7>)
 set_tests_properties(ac7_proxy_startup PROPERTIES TIMEOUT 120)

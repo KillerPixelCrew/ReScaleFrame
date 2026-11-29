@@ -3,7 +3,9 @@
 # silently picking whichever studio is installed.
 param(
     [ValidateSet('Debug', 'Release')][string]$Configuration = 'Debug',
-    [switch]$VS2026
+    [switch]$VS2026,
+    [switch]$Device,
+    [string]$VendorRoot
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -33,6 +35,9 @@ try {
     # the shipping plugin entries (native-entry, mono-plugin) and every fixture feature.
     Invoke-Checked cargo @('clippy', '--workspace', '--all-targets', '--locked', '--', '-D', 'warnings')
     Invoke-Checked cargo @('clippy', '--workspace', '--all-targets', '--all-features', '--locked', '--', '-D', 'warnings')
+    if ($Device) {
+        & (Join-Path $PSScriptRoot 'verify-device.ps1') -Configuration $Configuration -VS2026:$VS2026 -VendorRoot $VendorRoot
+    }
 }
 finally {
     Pop-Location

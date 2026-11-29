@@ -6,6 +6,8 @@ Fallout 4 now releases its World borrow across the SR host calls. A Windows call
 Skyrim SE and Fallout 4 preserve engine AA for FSR1 and publish resolved colour at the final scale draw. Installed executable checks, Windows synthetic tests and shader compilation passed. Moving-image acceptance is pending. [Native AA and spatial scaling](research/bethesda-native-aa-spatial-20261129.md)
 Vendor SR switches on D3D11, D3D12 and Vulkan now stage DLSS graphics resources through the same worker as FSR and XeSS. Private D3D registrations initialize on the worker. The shared Streamline host retains its source-frame tokens and serializes feature calls. The workspace tests passed on Windows (1,054 passed, three ignored). The [Streamline threading audit](research/streamline-sr-preparation.md) records the SDK requirements and remaining first-evaluation cost.
 
+The [headless device check](tooling.md#headless-streamline-device-verification) passed all five runs on the RTX 4070 Laptop. The cold D3D11 select returned in 0.1 ms and the first live DLSS frame took 93.2 ms. The private D3D12 feature preallocation completed on the worker. Hidden-window DLSS-G accepted 16 tagged frames and reported inactive.
+
 Use `eng/deploy-game.ps1 -Game Anomaly -GameDirectory 'D:\Anomaly 1.5.3\bin' -WhatIf` to inspect a deployment.
 SkyrimSE, Fallout4 and RDR2 take their game root. The dry runs resolved and hashed 28 files for Anomaly and 27 for each other game, including the canonical vendor payload. Anomaly used the thin carrier and its authored motion pack. Removing `-WhatIf` backs up replaced files under `.local/deploy-backups` and verifies each installed hash. Only the dry runs were tested.
 

@@ -267,3 +267,53 @@ routes research and validation. TrueSky reference folders may be source snapshot
 Git repositories; record their actual provenance/file hashes instead of inventing revisions.
 
 Keep licensed source and captures outside Git. Commit the method, evidence references, conclusions, uncertainty, and implementation use as required by [the agent instructions](../AGENTS.md).
+
+## Headless Streamline device verification
+
+From a Windows checkout with the SDK headers and fetched vendor payload, run
+`./eng/verify-device.ps1 -Configuration Release -VS2026`. Omit `-VS2026` for
+the VS 2022 preset. `-BuildDirectory` accepts a configured out-of-tree build.
+`-VendorRoot` accepts a directory containing `streamline`, `fidelityfx` and
+`xess`. The runner copies these into build scratch space, builds the real panel
+and fixtures, and treats exit 77 as incomplete. The same checks can follow the
+normal verification suite with `./eng/verify.ps1 -Device`.
+
+The D3D11 presentation fixture now builds in `fixtures/fg/<Config>`. Its
+existing hidden-window ordering mode evaluates DLSS on the shared D3D12
+device, reads the result back, supplies DLSS-G resources, checks source-frame
+ordering and retires tokens. A hidden window can report zero active generated
+frames. The shared-SR callback fixture also reads real reconstructed output
+through a quality change. The standalone backend switch fixture checks
+selection and serving-frame times while vendors prepare, including the first
+switch from FSR3 into an uninitialized D3D11 Streamline host. A separate fresh
+process checks explicit DLSS allocation on a private D3D12 queue.
+
+CTest registers the following argument-driven fixtures without vendor paths
+on a normal build. Their entry points return 77, registered as a skip in
+`tests/CMakeLists.txt`.
+
+| Fixture | Inputs for a hardware run |
+| --- | --- |
+| d3d11_present_bridge | Streamline directory, PCI vendor ID, optional mode. The runner uses `0x10de --ordering-only`. |
+| sr_bridge | FidelityFX and XeSS directories, optional DXGI adapter index. |
+| sr_pipeline | Streamline, FidelityFX and XeSS directories, in that order. |
+| fg_provider | Numeric provider, matching runtime directory and PCI vendor ID. |
+| shared_fg_present_bridge | Provider, runtime directory, vendor ID and `11`, `12` or `12-hot`, with optional XeSS and Streamline directories. |
+| fg_switching | FidelityFX directory, XeFG directory and vendor ID. |
+| latency_host | Streamline directory, vendor ID and profile (`1` Reflex or `2` PCL). |
+| native_vulkan_device, native_vulkan_dlss_device | Vulkan headers at build time and `RSF_VULKAN_SR_RUNTIME`. DLSS additionally requires `RSF_VULKAN_SL_RUNTIME` and the matching selected-device Streamline build. |
+| native_xess_vulkan_device | Vulkan headers and `RSF_VULKAN_XESS_RUNTIME`. |
+| sr_backend_switch_device | Vendor root and mode. `tests/anomaly_support.cmake` registers hardware variants only when `RSF_ANOMALY_SR_VENDOR_ROOT` identifies the requisite files. The runner passes `select` directly. |
+
+Other device fixtures have individual prerequisites.
+
+| Device fixtures | Cause of a skip |
+| --- | --- |
+| native_reinsert, depth_scale, auxiliary_sr, sampler_bias | WARP D3D11 device creation failed. |
+| anomaly_sr_roundtrip, anomaly_sr_jitter | No usable D3D11 device. The round-trip fixture also tries WARP. |
+| anomaly_sr_temporal, anomaly_motion_tess | No hardware D3D11 device. The optional temporal provider mode also needs a vendor root. |
+| anomaly_motion, anomaly_motion_far, anomaly_motion_tess_chain | Missing local motion shader deployment, device or required compiler. The tessellation-chain mode also checks its hull/domain shader roots and device support. |
+
+The explicit shared-SR callback fixture is excluded from the default build
+and has no default CTest registration. The shader-patch synthetic device and
+Streamline selected-device contract register without a skip return code.
