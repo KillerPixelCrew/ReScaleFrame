@@ -427,6 +427,7 @@ struct World {
     motion: Option<ID3D11Texture2D>,
     full_output_resolved: bool,
     in_imagespace: bool,
+    evaluating: bool,
     inputs: bool,
     published: bool,
     window_open: bool,
@@ -1083,20 +1084,20 @@ fn screen_facts(world: &mut World, pass: &mut rsf_game_render_pass, first: bool)
 
 // Keep the depth mapping on the integer render rectangle. The colour surfaces share the producer's
 // fractional viewport and the same camera jitter.
-fn reconstruct(world: &mut World, inputs: &Inputs, pass: &rsf_game_render_pass) -> rsf_result {
-    let Bound { services, exports } = bound();
-    let context = inputs.context.as_raw();
+fn prepare_evaluation(
+    world: &mut World,
+    inputs: &Inputs,
+    pass: &rsf_game_render_pass,
+) -> Result<Evaluation, rsf_result> {
     let reduced = pass.camera.render_width != pass.camera.output_width
         || pass.camera.render_height != pass.camera.output_height
         || pass.render_rect[0] != 0
         || pass.render_rect[1] != 0;
     if !reduced {
-        let mut result = RSF_ERROR_NOT_READY;
-        if !guarded_upscale(&services, context, pass, &mut result) {
-            let _ = drain_auxiliaries(world);
-            return RSF_ERROR_NOT_READY;
-        }
-        return result;
+        return Ok(Evaluation {
+            surfaces: [Surface::default(); 5],
+            count: 0,
+        });
     }
     let [width, height] = [pass.camera.output_width, pass.camera.output_height];
     let auxiliary = |slot| {
@@ -1109,7 +1110,7 @@ fn reconstruct(world: &mut World, inputs: &Inputs, pass: &rsf_game_render_pass) 
         .is_some_and(d3d11::auxiliary_depth)
         || auxiliary(MOTION).is_none()
     {
-        return RSF_ERROR_NATIVE_REFUSED;
+        return Err(RSF_ERROR_NATIVE_REFUSED);
     }
     let [x, y, w, h] = [0, 1, 2, 3].map(|index| world.depth_snapshot.actual_raster[index]);
     let colours = [x, y, x + w, y + h];
@@ -1157,15 +1158,8 @@ fn reconstruct(world: &mut World, inputs: &Inputs, pass: &rsf_game_render_pass) 
         count += 1;
     }
     if world.recovery.token != 0 && count != surfaces.len() {
-        return RSF_ERROR_NATIVE_REFUSED;
+        return Err(RSF_ERROR_NATIVE_REFUSED);
     }
-    let request = rsf_d3d11_auxiliary_pass {
-        struct_size: size_of::<rsf_d3d11_auxiliary_pass>() as u32,
-        abi_version: RSF_D3D11_HOST_ABI_VERSION,
-        pass,
-        surface_count: count as u32,
-        surfaces: surfaces.as_ptr(),
-    };
     if world.recovery.token == 0 {
         world.auxiliary_scope = rsf_d3d11_auxiliary_scope {
             struct_size: size_of::<rsf_d3d11_auxiliary_scope>() as u32,
@@ -1177,34 +1171,54 @@ fn reconstruct(world: &mut World, inputs: &Inputs, pass: &rsf_game_render_pass) 
         world.auxiliary_open = true;
         AUXILIARIES.fetch_add(1, AcqRel);
     }
-    // The host adopts the sealed recovery originals while retaining this actual fractional
-    // viewport/jitter temporal mapping. One evaluation, one owner.
-    let mut result = RSF_ERROR_NOT_READY;
-    let returned = exports.upscale_auxiliaries.is_some_and(|upscale| unsafe {
-        rsf_fallout4_guard_auxiliaries(upscale, services.user, context, &request, &mut result)
-    });
-    if !returned {
-        let _ = drain_auxiliaries(world);
-        return RSF_ERROR_NOT_READY;
-    }
-    if result != RSF_OK && world.recovery.token == 0 {
-        let _ = drain_auxiliaries(world);
-    }
-    result
+    Ok(Evaluation { surfaces, count })
 }
 
-/// The SR seam before the original Effects range. The recovery token is SEALed before any
-/// temporal reader, CPU attribution or screen gate, and FINISHed when the seam returns.
-fn emit_sr(world: &mut World) {
-    if seal(world) {
-        publish_sr(world);
-    } else {
-        world.refused = true;
-    }
-    let _ = finish(world);
+struct Evaluation {
+    surfaces: [Surface; 5],
+    count: usize,
 }
 
-fn publish_sr(world: &mut World) {
+impl Evaluation {
+    fn execute(
+        &self,
+        bound: Bound,
+        context: *mut c_void,
+        pass: &rsf_game_render_pass,
+    ) -> rsf_result {
+        let mut result = RSF_ERROR_NOT_READY;
+        let returned = if self.count == 0 {
+            guarded_upscale(&bound.services, context, pass, &mut result)
+        } else {
+            let request = rsf_d3d11_auxiliary_pass {
+                struct_size: size_of::<rsf_d3d11_auxiliary_pass>() as u32,
+                abi_version: RSF_D3D11_HOST_ABI_VERSION,
+                pass,
+                surface_count: self.count as u32,
+                surfaces: self.surfaces.as_ptr(),
+            };
+            bound
+                .exports
+                .upscale_auxiliaries
+                .is_some_and(|upscale| unsafe {
+                    rsf_fallout4_guard_auxiliaries(
+                        upscale,
+                        bound.services.user,
+                        context,
+                        &request,
+                        &mut result,
+                    )
+                })
+        };
+        if returned {
+            result
+        } else {
+            RSF_ERROR_NOT_READY
+        }
+    }
+}
+
+fn read_sr(world: &mut World) -> Option<(Inputs, rsf_game_render_pass)> {
     let services = bound().services;
     if !live()
         || !world.in_imagespace
@@ -1214,11 +1228,9 @@ fn publish_sr(world: &mut World) {
         || world.auxiliary_open
         || services.process_upscale.is_none()
     {
-        return;
+        return None;
     }
-    let Some(inputs) = render_inputs::read_temporal(REPORT, Some(&world.depth_snapshot)) else {
-        return;
-    };
+    let inputs = render_inputs::read_temporal(REPORT, Some(&world.depth_snapshot))?;
     if world.recovery.token != 0
         && !world
             .recovery
@@ -1226,7 +1238,7 @@ fn publish_sr(world: &mut World) {
             .as_ref()
             .is_some_and(|held| inputs.same_resources(held, false))
     {
-        return;
+        return None;
     }
     let mut pass = inputs.pass;
     identify(&mut pass, &world.cpu);
@@ -1236,7 +1248,7 @@ fn publish_sr(world: &mut World) {
         diagnostic(
             c"Fallout4 SR refused: actual producer LTRB crop/camera/output extents disagree.",
         );
-        return;
+        return None;
     }
     let context = inputs.context.as_raw();
     let frame = &world.frame_pass;
@@ -1251,7 +1263,7 @@ fn publish_sr(world: &mut World) {
         diagnostic(
             c"Fallout4 SR refused: native lease differs from the pre-world FRAME/SUBMISSION owner.",
         );
-        return;
+        return None;
     }
     let domains = if world.depth_snapshot.valid {
         depth_domains::make(&world.depth_snapshot, &world.cpu, &pass, REPORT)
@@ -1263,9 +1275,115 @@ fn publish_sr(world: &mut World) {
         diagnostic(
             c"Fallout4 temporal publication refused: same-source native prepass depth mapping unavailable; raw mixed depth not substituted.",
         );
-        return;
+        return None;
     };
     pass.depth_domains = domains;
+    Some((inputs, pass))
+}
+
+fn fg_inputs(
+    world: &mut World,
+    inputs: &Inputs,
+    pass: rsf_game_render_pass,
+) -> Option<rsf_game_render_pass> {
+    world.colour = inputs.textures[crate::sys::native_input_colour as usize].clone();
+    world.depth = inputs.textures[DEPTH as usize].clone();
+    world.motion = inputs.textures[MOTION as usize].clone();
+    world.screen_basis = pass;
+    let mut fg = pass;
+    screen_facts(world, &mut fg, true);
+    if world.screen.refusals != 0
+        || world.screen.screen != RSF_SCREEN_GAMEPLAY
+        || !world.same_source()
+    {
+        return None;
+    }
+    // SR and diagnostic consumers receive the same verified screen fact.
+    fg.role = RSF_GAME_RENDER_FG_INPUTS;
+
+    // The host normalizes and retains these contents synchronously before SR. No borrowed
+    // resource pointer survives in the scalar identity.
+    world.pass = fg.without_resources();
+    world.context = Some(inputs.context.clone());
+    world.chain = Some(inputs.chain.clone());
+    world.inputs = true;
+    Some(fg)
+}
+
+fn prepare_output(
+    world: &mut World,
+    inputs: &Inputs,
+    pass: &rsf_game_render_pass,
+) -> Option<Result<Evaluation, rsf_result>> {
+    let context = inputs.context.as_raw();
+    if resolution::begin_output(&world.depth_snapshot, pass).is_none() {
+        resolution::report(
+            OUTPUT_READY,
+            pass,
+            context,
+            false,
+            RSF_ERROR_NOT_READY,
+            REPORT,
+        );
+        world.refused = true;
+        return None;
+    }
+    resolution::report(OUTPUT_READY, pass, context, false, RSF_OK, REPORT);
+    Some(prepare_evaluation(world, inputs, pass))
+}
+
+fn commit_evaluation(world: &mut World, pass: &rsf_game_render_pass, result: rsf_result) {
+    // A nested producer change disqualifies FG. A host that already wrote this owner's full
+    // output still needs its success committed so the native pass consumes the right extent.
+    if world.raster_refused || world.depth_interrupted || !world.depth_snapshot.valid {
+        world.refused = true;
+    }
+    resolution::report(
+        EVALUATED,
+        pass,
+        world.context(),
+        result == RSF_OK,
+        result,
+        REPORT,
+    );
+    if result != RSF_OK {
+        // A sealed ticket owns rollback/recovery; retain its output scope until FINISH so spatial
+        // resolution is not followed by reduced selectors.
+        if world.recovery.token == 0 {
+            let _ = drain_auxiliaries(world);
+            if !resolution::end_current_output() {
+                world.refused = true;
+            }
+        }
+        return;
+    }
+    world.published = true;
+    // Full output is resolved here only without a token, whose FINISH decides it.
+    if world.recovery.token == 0 {
+        world.full_output_resolved = true;
+    }
+    diagnostic(
+        c"Fallout4 producer-verified SR publication accepted before imagespace; scoped native output/auxiliary consumers active, FG remains unproven.",
+    );
+}
+
+/// Only commit to the imagespace lease that prepared this operation. A host callback can
+/// synchronously re-enter a detour, including one that invalidates the native producer.
+fn on_effects_owner<R>(owner: &CpuIdentity, step: impl FnOnce(&mut World) -> R) -> Option<R> {
+    with_world("effects_owner", None, |world| {
+        (world.cpu == *owner
+            && world.evaluating
+            && world.frame_open
+            && world.in_imagespace
+            && world.same_source()
+            && read_owner(image()).is_some_and(|current| leased(world, &current)))
+        .then(|| step(world))
+    })
+}
+
+fn publish_sr(owner: &CpuIdentity, inputs: Inputs, mut pass: rsf_game_render_pass) {
+    let services = bound().services;
+    let context = inputs.context.as_raw();
     let mut planning = pass;
     planning.flags |= RSF_GAME_RENDER_RECONFIGURE;
     if !guarded_upscale(&services, context, &planning, &mut 0) {
@@ -1281,68 +1399,27 @@ fn publish_sr(world: &mut World) {
         && requested.enabled == 0
         && requested.output_width == pass.camera.output_width
         && requested.output_height == pass.camera.output_height;
-    world.colour = inputs.textures[crate::sys::native_input_colour as usize].clone();
-    world.depth = inputs.textures[DEPTH as usize].clone();
-    world.motion = inputs.textures[MOTION as usize].clone();
-    world.screen_basis = pass;
-    let mut fg = pass;
-    screen_facts(world, &mut fg, true);
-    if world.screen.refusals != 0
-        || world.screen.screen != RSF_SCREEN_GAMEPLAY
-        || !world.same_source()
-    {
+    let Some(fg) = on_effects_owner(owner, |world| fg_inputs(world, &inputs, pass)).flatten()
+    else {
         return;
-    }
-    // SR and diagnostic consumers receive the same verified screen fact.
+    };
     pass.screen = fg.screen;
-    fg.role = RSF_GAME_RENDER_FG_INPUTS;
     notify(&fg, context, 1);
     notify(&fg, context, 0);
-    if !world.same_source() {
-        world.refused = true;
-        return;
-    }
-    // The host normalizes and retains these contents synchronously before SR. No borrowed
-    // resource pointer survives in the scalar identity.
-    world.pass = fg.without_resources();
-    world.context = Some(inputs.context.clone());
-    world.chain = Some(inputs.chain.clone());
-    world.inputs = true;
     if sr_off {
-        // Keep actual FG/native output facts, with no SR/output-state mutation.
         return;
     }
-    if resolution::begin_output(&world.depth_snapshot, &pass).is_none() {
-        resolution::report(
-            OUTPUT_READY,
-            &pass,
-            context,
-            false,
-            RSF_ERROR_NOT_READY,
-            REPORT,
-        );
-        world.refused = true;
-        return;
-    }
-    resolution::report(OUTPUT_READY, &pass, context, false, RSF_OK, REPORT);
-    let result = reconstruct(world, &inputs, &pass);
-    resolution::report(EVALUATED, &pass, context, result == RSF_OK, result, REPORT);
-    if result != RSF_OK {
-        // A sealed ticket owns rollback/recovery; retain its output scope until FINISH so spatial
-        // resolution is not followed by reduced selectors.
-        if world.recovery.token == 0 && !resolution::end_current_output() {
-            world.refused = true;
+    let Some(prepared) = on_effects_owner(owner, |world| {
+        if world.raster_refused || world.depth_interrupted || !world.depth_snapshot.valid {
+            return None;
         }
+        prepare_output(world, &inputs, &pass)
+    })
+    .flatten() else {
         return;
-    }
-    world.published = true;
-    // Full output is resolved here only without a token, whose FINISH decides it.
-    if world.recovery.token == 0 {
-        world.full_output_resolved = true;
-    }
-    diagnostic(
-        c"Fallout4 producer-verified SR publication accepted before imagespace; scoped native output/auxiliary consumers active, FG remains unproven.",
-    );
+    };
+    let result = prepared.map_or_else(|err| err, |call| call.execute(bound(), context, &pass));
+    on_effects_owner(owner, |world| commit_evaluation(world, &pass, result));
 }
 
 /// MSVC `%p`: sixteen uppercase hexadecimal digits.
@@ -1714,7 +1791,8 @@ extern "C" fn rsf_fallout4_render_before_effects(
     if caller != base + rva(Site::EffectsCall) || (first, last, mode, flags) != (0, 13, 1, 1) {
         return false;
     }
-    with_world("before_effects", false, |world| {
+    let mut lease = None;
+    let selected = with_world("before_effects", false, |world| {
         if !world.in_imagespace
             || !world.frame_open
             || world.cpu.source == 0
@@ -1728,6 +1806,9 @@ extern "C" fn rsf_fallout4_render_before_effects(
         if !(world.recovery.token != 0 || world.auxiliary_open || (live() && world.same_source())) {
             return false;
         }
+        if world.evaluating {
+            return false;
+        }
         resolution::report(
             PRE_SR,
             &world.frame_pass,
@@ -1736,10 +1817,27 @@ extern "C" fn rsf_fallout4_render_before_effects(
             RSF_ERROR_NOT_READY,
             REPORT,
         );
-        emit_sr(world);
+        world.evaluating = true;
+        if seal(world) {
+            lease = read_sr(world);
+        } else {
+            world.refused = true;
+        }
         *admitted = world.cpu;
         true
-    })
+    });
+    if selected {
+        if let Some((inputs, pass)) = lease {
+            publish_sr(admitted, inputs, pass);
+        }
+        with_world("finish_effects_evaluation", (), |world| {
+            if world.cpu == *admitted && world.evaluating {
+                let _ = finish(world);
+                world.evaluating = false;
+            }
+        });
+    }
+    selected
 }
 
 /// After the admitted Effects range, on the same World source: the Effects receipt, RETIRE an
@@ -1910,6 +2008,45 @@ const _: () = assert!(size_of::<PrepassCall>() == 48 && size_of::<CpuIdentity>()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_evaluation_reenters_a_render_detour_and_returns_the_outer_result() {
+        unsafe extern "C" fn fake_upscale(
+            _: *mut c_void,
+            _: *mut c_void,
+            _: *const rsf_game_render_pass,
+        ) -> rsf_result {
+            let native_answer = rsf_fallout4_render_gate_taa(true);
+            rsf_fallout4_render_before_dynamic_resolution();
+            with_world("nested_reader", RSF_ERROR_NOT_READY, |world| {
+                if native_answer && world.frame_open {
+                    RSF_OK
+                } else {
+                    RSF_ERROR_NATIVE_REFUSED
+                }
+            })
+        }
+        let mut host = bound();
+        host.services.process_upscale = Some(fake_upscale);
+        let evaluation = with_world("prepare", None, |world| {
+            world.frame_open = true;
+            world.depth_snapshot.valid = true;
+            Some(Evaluation {
+                surfaces: [Surface::default(); 5],
+                count: 0,
+            })
+        })
+        .unwrap();
+        let pass = rsf_game_render_pass::default();
+        let result = evaluation.execute(host, null_mut(), &pass);
+        with_world("commit", (), |world| {
+            assert_eq!(result, RSF_OK);
+            commit_evaluation(world, &pass, result);
+            assert!(world.published && world.full_output_resolved);
+            assert!(!world.depth_snapshot.valid && world.refused);
+            *world = World::new();
+        });
+    }
 
     // The 28 Nov run aborted on "RefCell already borrowed": a detour step entered while another
     // step on the same thread held the World. The nested step is refused, the outer one finishes.

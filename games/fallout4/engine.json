@@ -55,6 +55,7 @@
     "owner_fields": "Verified device+0x48/context+0x50/HWND+0x58/chain+0x70; scope admits only matching output addresses/window and caller1824d45",
     "remaining": "Runtime canonical external wrapper admission and native render/resource parity validation pending"
   },
+  "sr_callback_lifetime": "Effects holds the input COM lease across host evaluation without borrowing the thread World. See docs/research/rust-fallout4-render-hooks.md, 29 November 2026. Synthetic re-entry covered; the historical inner detour is unknown.",
   "source_inputs": {
     "sr": "Pre-tonemap Render_UI+AE0x83 before RenderEffectRange, Main logical1 R11G11B10_FLOAT reference contract",
     "depth": "Native partitioned Main logical1 depth; copied same-source post-prepass domains required before generic ABI23 normalization, live native snapshot/normalization acceptance pending",

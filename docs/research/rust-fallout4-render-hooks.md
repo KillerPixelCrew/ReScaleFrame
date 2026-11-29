@@ -691,3 +691,59 @@ function; it only verifies them. Not followed: virtual calls from the window pro
 runtime pattern scans and proxy-method code, and vectored handlers. The path is therefore not
 identified. `with_world` refuses the nested step with a per-step fallback and its first refusal
 logs both step names and the native stack as module+offset, which names the path in the next run.
+
+## 29 November 2026, releasing the World across SR callbacks
+
+The last reader receipt for source 1101, native frame 1593, reports the actual render and
+output as 2560x1600, origin (0,0), and both ratios 1. If execution reached reconstruction it
+used the plain process-upscale callback. It could not have taken the reduced auxiliary branch.
+The screen receipt precedes FG notification, COM reference changes, output preparation and
+evaluation. The historical log and panic contain no return addresses distinguishing those calls.
+The scene-admission begin message was added after the failed deployment.
+
+Targeted Capstone reads of the installed Fallout4.exe (SHA-256 in engine.json) and ENB
+d3d11.dll (SHA-256 ac194bd525bb1c3cf363448f1d2b9f96dd859424e6feac00695b152b4b951388)
+give the following inventory. Addresses below are evidence RVAs.
+
+| Native entry | World steps it can drive |
+| --- | --- |
+| 1839ed0, DR writer | before/after dynamic resolution |
+| 21f38b0, depth prepass | before/after prepass |
+| 1818550, outer Present | before Present. The native body calls chain slot 8 at 181859b. Calling that slot from RSF does not execute the enclosing game function. |
+| 21f0ac0, WorldBegin | begin world |
+| 1839ec0, viewport selector | after viewport |
+| 21fa200, RenderUI | enter/leave imagespace. The body calls the effect range at 21fa283 and 21fa2b7 and the viewport selector at 21fa2c5. |
+| 2185420, effect range | before/after effects. Its loop dispatches virtual slot 8 at 2185505. |
+| 2214fc0, temporal effect active query | gate TAA. The original reads the mode, effect enable and disable fields and returns a boolean. |
+| CPU Idle entry, Consume entry, Swap entry/exit/unwind | close_frame can call finish_scope, independently of the eight render detours. |
+
+ENB RTTI identifies the context, device and chain vtables at 114558, 114248 and 1143a8.
+Context CopyResource (2c2a0) forwards directly to the underlying context slot 47. Chain
+GetBuffer (3fb50) forwards to underlying slot 9. Draw (6f550) branches into ENB processing.
+Present (3efe0) and ResizeBuffers (3f0a0) do their own work around underlying calls.
+There is no import of AddVectoredExceptionHandler in this DLL. Dynamically resolved functions,
+installed callbacks and downstream COM implementations are opaque edges. None of these reads
+identifies the historical nested detour. The earlier claim that the adapter calls no engine
+functions was too broad. Screen classification calls native menu queries before its receipt.
+
+For this session the log had already bound the presentation facade and overlay before gameplay.
+In the host, RECONFIGURE returns while the scene is unbound. The FG_INPUTS begin callback only
+calls the FG capture backend if generation was requested. The bridge reported configured mode 0.
+Plain process-upscale checks the child devices, common COM identities, immediate context and
+outer chain before scene admission and pipeline startup. ENB context QueryInterface (356c0),
+GetDevice (2b7c0) and chain GetDevice/GetDesc (2aea0/2aec0) forward to the underlying object.
+ENB device GetImmediateContext (336d0) returns a cached object and AddRefs it. There is no call
+from any of those stubs to an identifiable game render entry. The host's evaluation does not
+request a resize or present the native game chain. The Fallout and ENB import and delay-import
+tables contain no vectored-handler registration. Both import SetUnhandledExceptionFilter, which
+does not establish a handler executing on the failed frame. None of these static checks can
+recover the contents of dynamically installed callbacks on historical thread 25032.
+
+The Effects hook now holds the input references on its stack while planning, querying the
+configuration, notifying FG and evaluating outside the World borrow. The auxiliary descriptors
+are owned values and borrow textures from that lease. Re-entry can observe the actual World.
+The outer evaluation checks its session, source, submission and imagespace ownership before
+publishing, and a nested Effects range cannot begin or finish the pending evaluation.
+The native regression fixture re-enters TAA and reads the same World during a fake host
+evaluation, then commits the successful result. A game run should show scene admission
+begin/complete and an accepted SR publication after the first eligible screen receipt.
