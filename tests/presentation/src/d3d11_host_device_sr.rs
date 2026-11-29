@@ -273,17 +273,25 @@ unsafe fn run(
             struct_size: size_of::<rsf_dlss_pipeline_status>() as u32,
             ..Default::default()
         };
+        // A source without a CPU frame evaluates on the pinned graphics-only token: SR must not
+        // depend on generation pacing. It mints no CPU token, so markers keep exact ownership.
+        require(result == RSF_OK, "cold source evaluated")?;
         require(
-            result == PIPELINE_EVALUATE_FAILED
-                && unsafe { rsf_dlss_pipeline_get_status(&mut cold) } == RSF_OK
-                && cold.frames_evaluated == 0
-                && cold.frames_refused == 1
-                && unsafe { rsf_native_cpu_read(host.session_id, source, &mut facts) } == 0
-                && unsafe { token(api.user, source) } == 0
-                && selected
-                    .first()
-                    .is_some_and(|path| !path.join("sr_constants.json").exists()),
-            "cold source refused before assembled backend submission",
+            unsafe { rsf_dlss_pipeline_get_status(&mut cold) } == RSF_OK
+                && cold.frames_evaluated == 1
+                && cold.frames_refused == 0,
+            "cold source counted as evaluated",
+        )?;
+        require(
+            unsafe { rsf_native_cpu_read(host.session_id, source, &mut facts) } == 0
+                && unsafe { token(api.user, source) } == 0,
+            "cold source mints no CPU token",
+        )?;
+        require(
+            selected
+                .first()
+                .is_some_and(|path| path.join("sr_constants.json").exists()),
+            "cold source reaches assembled backend submission",
         )?;
     } else if failed_evaluation {
         require(
@@ -314,7 +322,8 @@ unsafe fn run(
         let constants = fs::read_to_string(path.join("sr_constants.json"))
             .map_err(|_| "read assembled constants")?;
         let render = (pass.camera.render_width, pass.camera.render_height);
-        let reset = u8::from(matches!(source, 2 | 4 | 7 | 9) || previous_render != Some(render));
+        // The cold source 1 starts history; source 2 continues it.
+        let reset = u8::from(matches!(source, 4 | 7 | 9) || previous_render != Some(render));
         require(
             constants.contains(&format!("\"reset\":{reset}")),
             "actual provider reset matched source policy",
@@ -395,9 +404,9 @@ unsafe fn run_scenario(
     };
     require(
         unsafe { rsf_dlss_pipeline_get_status(&mut before) } == RSF_OK
-            && before.frames_evaluated == 8
-            && before.frames_refused == 1,
-        "expected eight evaluations and one provider refusal after source 10",
+            && before.frames_evaluated == 9
+            && before.frames_refused == 0,
+        "expected nine evaluations and no provider refusal after source 10",
     )?;
     unsafe { recovery::recover(r, api, &last.ok_or("missing source 10 pass")?) }?;
 
