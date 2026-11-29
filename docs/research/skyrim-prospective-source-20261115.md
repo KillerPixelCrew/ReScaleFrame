@@ -368,3 +368,54 @@ Frames without a prospective record retain the explicitly labelled substitute
 path described there. Neither path establishes measured FG admission for
 excluded frames. These source corrections await the coordinator's current gate
 and any separately authorized bounded runtime validation.
+
+## Correction 2026-11-28: the predecessor join hung the game at the first world frame
+
+Question: why Skyrim SE stops responding with a black screen when a save loads, audio still
+playing. Two retained runs (`loader.log` sessions starting at ticks
+1579468 and 251904265) end the same way: the first `D3D11 CPU fact ... stage=2`
+(SIMULATION_BEGIN, never seen in the menu or the loading screen) for source 616, the presentation
+owner moving back to the main thread at that frame's renderer end, then nothing. No
+`stage=7` (SOURCE_RESERVE) line follows, although the host always logs the first four facts of
+each stage after the dispatch returns; the 15 Nov run that loaded logged `stage=7 source=2`
+before `stage=4 source=1`, so in the world the scheduled poll for P reserves before S's FRAME_END.
+
+Cause, from code: `pace_frame` (native_fg_cpu.rs) joined a reserved source's predecessor Present
+inside the synchronous RESERVE callback with no deadline. The predecessor outcome is recorded
+only for a Present that `window_match` attributes to an adapter WINDOW scope
+(`rsf_native_fg_present`); Skyrim opens one only after an admitted producer frame, which needs two
+frames of camera history, so S=616 presented without an outcome and stayed PENDING. The callback
+runs on the job worker inside the Main render end group (the adapter reserves only for the named
+poll of the job its manager is running), and Main's join waits on that job. Rechecked in the
+installed SkyrimSE.exe (14 Nov file, same RVAs as above) with a pefile/capstone signature scan of
+the adapter's own patterns: the main tick submits at `0x658b0f` and joins at `0x65932f`, and the
+join `0x60eb80` calls `WaitForSingleObjectEx(manager+0x60, INFINITE, FALSE)` while
+`manager+0x6c == 1`. So the main thread blocked forever behind a wait that could only end when
+Main presented again. The header already says the predecessor is "a dependency fact for the runtime,
+not a request to wait". The 16 Nov build bounded this join at 20 ms; 2755276c removed the bound
+("a slow predecessor is not an invalid frame") and the Rust port kept it unbounded.
+
+Change: the join ends after 100 ms, refuses that source's pacing (refusal 8), logs once
+("Reserved source ... gave up"), and the next 120 reservations do not wait, as
+`join_previous_present` already does. 100 ms keeps real predecessors of games running above
+10 fps joined. The D3D11 host also logs when the first scene admission begins and completes.
+Unit tests cover the bounded join and the log lines; no game run has validated the change.
+
+Cause fix (second pass, same day). Order in the installed SkyrimSE.exe, from a capstone walk of
+the main tick `0x658870` with the adapter's own signatures: jobs submit at `0x658b0f`, then render
+`0x6565b0` at `0x659319` (it reaches World `0x656e60`, DrawInterface `0x116ac80` and the renderer
+end `0x1009f70`, which holds the Present at `0x100a012`), then the job join at `0x65932f`. So the
+predecessor always presents before Main waits on the poll job; it was only never recorded. A
+completed Present on the owned chain that no WINDOW scope attributes now records "presented
+without a window scope" for every source begun before it (`Book::present_unattributed`, read as
+`RSF_NATIVE_CPU_DEPENDENCY_UNVERIFIED`), and the previous-Present join
+(`join_previous_present`, used by keyed AC7, Anomaly and Skyrim frames) reads the same fact. A
+reserved successor therefore stops waiting at that Present and is refused pacing, with no 100 ms
+wait; the 120-join pause is removed. The 100 ms bound and its log line stay for an outcome that
+does not arrive for any other reason. Only Skyrim and Fallout 4 reserve sources; AC7 and Anomaly
+report keyed INPUT_SAMPLE frames. Fallout 4's own frame facts are not INPUT_KEYED because it
+reports no INPUT_SAMPLE: its sample is the reserved poll, and a bound reservation promotes the
+frame to keyed in the reservation book, which is the correct path for it. A pipelined engine
+presenting an older source after a newer one began would see that newer source resolved early:
+one refused pacing, never a wait. Checks: unit tests of the book and the join, and the
+`native_fg_cpu_contract` fixture run once through a temporary cargo wrapper with a new case.

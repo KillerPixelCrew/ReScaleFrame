@@ -3,6 +3,7 @@ using System;
 using System.Runtime.InteropServices;
 using System.Runtime.CompilerServices;
 using HarmonyLib;
+using ReScaleFrame.Engine;
 using ReScaleFrame.Unity;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.RenderGraphModule;
@@ -62,19 +63,22 @@ internal static class Program
             new UnityEngine.LowLevel.PlayerLoopSystem { type = typeof(UnityEngine.PlayerLoop.EarlyUpdate), subSystemList = new[] {
                 new UnityEngine.LowLevel.PlayerLoopSystem { type = typeof(UpdateInputManager), updateDelegate = () => seen.Add(2) },
                 new UnityEngine.LowLevel.PlayerLoopSystem { type = typeof(NewInputUpdate), updateDelegate = () => seen.Add(3) } } },
-            new UnityEngine.LowLevel.PlayerLoopSystem { type = typeof(UnityEngine.PlayerLoop.PreLateUpdate), updateDelegate = () => seen.Add(5) } } };
-        UnityEngine.LowLevel.PlayerLoopSystem.UpdateFunction begin = () => seen.Add(1), received = () => seen.Add(4), end = () => seen.Add(6);
-        loop = ReScaleFrame.Engine.InputLoop.Plan(loop, begin, received, end);
-        loop = ReScaleFrame.Engine.InputLoop.Plan(loop, begin, received, end);
+            new UnityEngine.LowLevel.PlayerLoopSystem { type = typeof(UnityEngine.PlayerLoop.PreLateUpdate), updateDelegate = () => seen.Add(5) },
+            // PostLateUpdate records and queues the frame's rendering; the frame ends after it.
+            new UnityEngine.LowLevel.PlayerLoopSystem { type = typeof(UnityEngine.PlayerLoop.PostLateUpdate), updateDelegate = () => seen.Add(7) } } };
+        UnityEngine.LowLevel.PlayerLoopSystem.UpdateFunction begin = () => seen.Add(1), received = () => seen.Add(4),
+            simulated = () => seen.Add(6), finished = () => seen.Add(8);
+        loop = ReScaleFrame.Engine.InputLoop.Plan(loop, begin, received, simulated, finished);
+        loop = ReScaleFrame.Engine.InputLoop.Plan(loop, begin, received, simulated, finished);
         if (!ReScaleFrame.Engine.InputLoop.PollBoundaryAvailable) throw new InvalidOperationException("Real input phases were not found.");
         Action<UnityEngine.LowLevel.PlayerLoopSystem> run = null;
         run = node => { node.updateDelegate?.Invoke(); foreach (var child in node.subSystemList ?? Array.Empty<UnityEngine.LowLevel.PlayerLoopSystem>()) run(child); };
         run(loop);
-        if (string.Join(",",seen) != "1,2,3,4,5,6") throw new InvalidOperationException("Input loop duplicated or misplaced a boundary.");
+        if (string.Join(",",seen) != "1,2,3,4,5,6,7,8") throw new InvalidOperationException("Input loop duplicated or misplaced a boundary.");
         seen.Clear(); run(ReScaleFrame.Engine.InputLoop.Remove(loop));
-        if (string.Join(",",seen) != "2,3,5") throw new InvalidOperationException("Input cleanup removed engine delegates.");
+        if (string.Join(",",seen) != "2,3,5,7") throw new InvalidOperationException("Input cleanup removed engine delegates.");
         var missing = new UnityEngine.LowLevel.PlayerLoopSystem { subSystemList = new[] { new UnityEngine.LowLevel.PlayerLoopSystem { type = typeof(UnityEngine.PlayerLoop.EarlyUpdate) } } };
-        ReScaleFrame.Engine.InputLoop.Plan(missing, begin, received, end);
+        ReScaleFrame.Engine.InputLoop.Plan(missing, begin, received, simulated, finished);
         if (ReScaleFrame.Engine.InputLoop.PollBoundaryAvailable) throw new InvalidOperationException("Missing input phase was reported as measured.");
         Console.WriteLine("PASS: real input phase insertion, idempotence, cleanup and missing-phase reporting.");
     }
@@ -83,12 +87,27 @@ internal static class Program
         try
         {
             if (Marshal.SizeOf<CameraFrame>() != 384 || Marshal.SizeOf<Packet>() != 520 ||
-                Marshal.SizeOf<Api>() != 72 || Marshal.SizeOf<Native.CpuFact>() != 64 || Marshal.SizeOf<Configuration>() != 40 ||
+                Marshal.SizeOf<Api>() != 72 || Marshal.SizeOf<CpuFact>() != 64 || Marshal.SizeOf<Configuration>() != 40 ||
                 Marshal.OffsetOf<Packet>(nameof(Packet.Camera)).ToInt32() != 72)
                 throw new InvalidOperationException("Managed/native packet layout differs.");
             InputLoopContract();
+            var flipped = UrpAdapter.SourceRect(0.75f, 0.5f, true);
+            if (flipped.x != 0.75f || flipped.y != -0.5f || flipped.w != 0.5f)
+                throw new InvalidOperationException("The flipped active rectangle must end at its own last row.");
+            var camera = new CameraFrame { RenderWidth = 853, RenderHeight = 533, Jitter = new UnityEngine.Vector2(0.25f, -0.375f) };
+            foreach (bool sourceUp in new[] { false, true })
+            foreach (bool outputUp in new[] { false, true }) {
+                var rect = UrpAdapter.SceneSampleRect(camera, 854, 534, sourceUp, outputUp);
+                const float u = 0.7f, v = 0.3f;
+                float srcX = (u * rect.x + rect.z) * 854;
+                float srcY = ((outputUp ? 1 - v : v) * rect.y + rect.w) * 534;
+                float displayY = sourceUp ? 533 - srcY : srcY;
+                if (Math.Abs(srcX - (u * 853 + 0.25f)) > 0.0001f ||
+                    Math.Abs(displayY - (v * 533 - 0.375f)) > 0.0001f)
+                    throw new InvalidOperationException("DoF depth samples must follow colour's active rectangle and raster jitter.");
+            }
             var methods = UrpAdapter.Contracts();
-            if (methods.Length != 13) throw new InvalidOperationException("Incomplete URP contract.");
+            if (methods.Length != 14) throw new InvalidOperationException("Incomplete URP contract.");
             foreach (var method in methods) Console.WriteLine("Matched " + method.DeclaringType.FullName + "." + method.Name);
             ImportedBackbufferSnapshot();
             // Invalid graph targets cannot queue a native capture callback. Imported targets
@@ -122,6 +141,12 @@ internal static class Program
             // Exercise the deployed fat Harmony assembly in Mono, not the CoreCLR reference facade.
             const string owner = "org.killerpixelcrew.rescaleframe.contract-test";
             var harmony = new Harmony(owner);
+            var dof = Array.Find(methods, method => method.Name == "RenderDoF") ??
+                throw new MissingMethodException("URP RenderDoF");
+            harmony.Patch(dof, prefix: new HarmonyMethod(typeof(UrpAdapter), "PrepareDofDepth"),
+                finalizer: new HarmonyMethod(typeof(UrpAdapter), "RestoreDofDepth"));
+            if (!Harmony.GetPatchInfo(dof).Owners.Contains(owner))
+                throw new InvalidOperationException("DoF recorder patch did not bind.");
             harmony.Patch(typeof(Program).GetMethod(nameof(Original), System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static),
                 postfix: new HarmonyMethod(typeof(Program), nameof(Result)));
             if (Original(3) != 8) throw new InvalidOperationException("Harmony patch did not execute.");

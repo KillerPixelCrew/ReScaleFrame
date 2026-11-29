@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 using System;
 using System.Runtime.InteropServices;
+using ReScaleFrame.Engine;
 using UnityEngine;
 
 namespace ReScaleFrame
@@ -8,32 +9,6 @@ namespace ReScaleFrame
     internal static class Native
     {
         private const string Library = "ReScaleFrame.Unity.Native.dll";
-        [StructLayout(LayoutKind.Sequential)] internal struct CameraFrame {
-            internal uint Size, Version;
-            internal Matrix4x4 Projection, InverseProjection, ViewToWorld, WorldToView, ClipToPrevious;
-            internal Vector2 Jitter, PreviousJitter;
-            internal uint RenderWidth, RenderHeight, OutputWidth, OutputHeight;
-            internal float Near, Far, Fov;
-            internal uint ReversedDepth, MotionJittered;
-            internal float DeltaTime;
-        }
-        [StructLayout(LayoutKind.Sequential)] internal struct Packet {
-            internal uint Size, Version;
-            internal ulong Session, Frame, View;
-            internal uint Generation, Flags;
-            internal IntPtr Color, Depth, Motion, Output;
-            internal CameraFrame Camera;
-            internal Matrix4x4 PreviousToClip;
-        }
-        [StructLayout(LayoutKind.Sequential)] internal struct Configuration {
-            internal uint Size, Version, Enabled, EngineSpatial, Quality, Generation;
-            internal uint RenderWidth, RenderHeight, OutputWidth, OutputHeight;
-        }
-        [StructLayout(LayoutKind.Sequential)] internal struct Api {
-            internal uint Size, Version;
-            internal ulong Session;
-            internal IntPtr Log, Config, Enqueue, RenderEvent, ManagedState, CpuEvent, CpuFact;
-        }
         [StructLayout(LayoutKind.Sequential)] internal struct Sharpening {
             internal uint Size, Version;
             internal uint mode;
@@ -70,11 +45,6 @@ namespace ReScaleFrame
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate int ConfigDelegate(uint width, uint height, ref Configuration config);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate IntPtr EnqueueDelegate(ref Packet packet);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate void StateDelegate(uint state);
-        [StructLayout(LayoutKind.Sequential)] internal struct CpuFact {
-            internal uint Size, Stage;
-            internal ulong Session, Source, Timestamp, Frequency;
-            internal uint Expected, Kinds, Message, EventVersion, Flags;
-        }
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate void FactDelegate(ref CpuFact fact);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate void CpuDelegate(uint stage, ulong frame);
         [DllImport(Library, CallingConvention = CallingConvention.Cdecl)] internal static extern int rsfu_initialize(
@@ -107,13 +77,13 @@ namespace ReScaleFrame
         internal static bool ProjectionReady;
         internal static ulong FrameId => (Bridge.Session << 32) | ((ulong)(uint)Time.frameCount + 1);
         internal static Configuration GetConfiguration(uint width, uint height) {
-            var config = new Configuration { Size = (uint)Marshal.SizeOf<Configuration>(), Version = 2 };
+            var config = new Configuration { Size = (uint)Marshal.SizeOf<Configuration>(), Version = UnityBridgeAbi.BridgeVersion };
             Config?.Invoke(width, height, ref config); ProjectionReady = config.Enabled != 0; return config;
         }
         internal static bool Start(string runtime, string project) {
             InitializationResult = rsfu_initialize(runtime, Application.unityVersion, project, out Bridge);
             if (InitializationResult != 1) return false;
-            if (Bridge.Size != Marshal.SizeOf<Api>() || Bridge.Version != 5 || Bridge.Session == 0)
+            if (Bridge.Size != Marshal.SizeOf<Api>() || Bridge.Version != UnityBridgeAbi.NativeVersion || Bridge.Session == 0)
                 throw new InvalidOperationException("ReScaleFrame native bridge ABI mismatch.");
             Config = Marshal.GetDelegateForFunctionPointer<ConfigDelegate>(Bridge.Config);
             Enqueue = Marshal.GetDelegateForFunctionPointer<EnqueueDelegate>(Bridge.Enqueue);

@@ -10,9 +10,11 @@ The repository pins Rust in `rust-toolchain.toml` and selects Visual Studio 2022
 | --- | --- |
 | [Git](https://git-scm.com/downloads) | Repository and reference revisions |
 | [Visual Studio / C++ Build Tools](https://visualstudio.microsoft.com/downloads/) | VS 2022 or 2026 C++ tools and Windows SDK for the reference x64 build |
-| [CMake](https://cmake.org/download/) | A version supporting the selected VS generator (preset schema requires 3.25+; VS 2026 needs a newer generator-capable CMake). Configuring fetches [MinHook](https://github.com/TsudaKageyu/minhook) v1.3.4 (BSD-2-Clause) from GitHub for the Present and cursor detours, so the first configure needs the network |
-| [Streamline SDK](https://github.com/NVIDIA-RTX/Streamline/releases) | `sl.h` and its headers under `vendor/streamline/include` (untracked), or the DLSS backend compiles out and reports `RSF_DLSS_ERROR_NOT_COMPILED`; the game folder's `ReScaleFrame\streamline` holds the release's `bin/x64` |
-| [Rust via rustup](https://rustup.rs/) | Pinned Rust toolchain and egui tests |
+| [CMake](https://cmake.org/download/) | A version supporting the selected VS generator (preset schema requires 3.25+; VS 2026 needs a newer generator-capable CMake). [MinHook](https://github.com/TsudaKageyu/minhook) v1.3.4 (BSD-2-Clause), for the Present and cursor detours, is the `vendor/minhook` submodule; CMake and Cargo build it from there. Only a checkout without that submodule fetches it from GitHub at the first configure or Cargo build |
+| Vendor SDKs | `git submodule update --init --depth 1` checks out Streamline, FidelityFX (2.4.0 and 1.1.4), XeSS and MinHook under `vendor/` at their pinned revisions (about 950 MB); their headers switch the DLSS, FSR and XeSS backends on. `./eng/fetch-vendor.ps1` then fetches the signed Streamline runtime from the pinned 2.14.1 release zip into `vendor/streamline-sdk` and links the package layout into `vendor/runtimes`. See [Vendor SDKs](dependencies.md#vendor-sdks) |
+| [Rust via rustup](https://rustup.rs/) | CMake invokes Cargo to build the orchestrator static library. The MSVC build uses the `x86_64-pc-windows-msvc` Rust target and the MinGW cross-build needs `x86_64-pc-windows-gnu`. Cargo also builds the overlay and upscaler. |
+| [LLVM](https://github.com/llvm/llvm-project/releases/tag/llvmorg-22.1.8) 22.1.8 | `libclang.dll` for bindgen. The crates that own C headers generate their bindings in `build.rs` through `tools/bindgen`, so every Cargo build needs it. Install with `winget install --id LLVM.LLVM --exact --version 22.1.8` (puts it in `C:\Program Files\LLVM\bin`, which the build finds) or set `LIBCLANG_PATH` to the directory holding `libclang.dll`. bindgen also asks a `clang` executable for its builtin headers; `tools/bindgen` sets `CLANG_PATH` to the `clang` beside the libclang it loads, so a different LLVM first on PATH (LLVM-MinGW, for one) does not hand libclang headers it cannot parse. An explicit `CLANG_PATH` wins. CI installs the same release |
+| [bindgen-cli](https://crates.io/crates/bindgen-cli) 0.72.1 | Only for the few bindings that stay committed (vendor SDK headers, bare-rustc builds): `cargo install bindgen-cli --version 0.72.1`, then run the generator named in each output's comment; `--check` compares without writing |
 | [PowerShell](https://github.com/PowerShell/PowerShell) | `eng/verify.ps1` |
 | [Python 3](https://www.python.org/downloads/) | PE, capture, and view-buffer tools |
 
@@ -21,8 +23,9 @@ Run `./eng/verify.ps1` and `cargo test --workspace --locked`. The script current
 Unity managed builds also need a .NET SDK capable of building the netstandard2.1 helper, locked
 Harmony 2.4.2, the researched game's Managed directory and Unity native rendering headers.
 See [dependencies](dependencies.md) and [the build script](../eng/build-unity-sr.ps1).
-SDK/GPU/managed fixtures are separate from a clean native CI run; availability depends on local
-untracked dependencies. Recorded runs in research are not automatic results for this workspace.
+CI checks out the vendor submodules, so it compiles and links the DLSS, FSR and XeSS paths, but it
+does not fetch the Streamline runtime and has no vendor GPU. SDK/GPU/managed fixtures are separate
+from that run; their availability depends on local hardware and untracked dependencies. Recorded runs in research are not automatic results for this workspace.
 
 ## Binary and frame analysis
 
@@ -31,8 +34,9 @@ Use [Ghidra](https://github.com/NationalSecurityAgency/ghidra) with PyGhidra and
 Use [RenderDoc](https://github.com/baldurk/renderdoc) for capture and replay. The recorded AC7 workflow used 1.45: the Windows DLL captured through DXVK under Proton, Windows `renderdoccmd` converted XML under Wine, and Windows replay supplied pixels. Keep this evidence separate from assumptions about other versions/platforms.
 
 The accepted AC7 build uses [Streamline 2.14.1](https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.14.1)
-and the runtimes recorded in [dependencies](dependencies.md). Check existing local SDK/reference
-folders before recommending downloads. SDK headers, deployed DLLs and Ghidra tooling are distinct.
+and the runtimes recorded in [dependencies](dependencies.md). The vendor SDKs are submodules and a
+verified fetch (see Build above); check existing local reference folders before recommending other
+downloads. SDK headers, deployed DLLs and Ghidra tooling are distinct.
 
 The Windows DLSS integration and the observed RenderDoc route did not coexist. AC7's bounded
 F9 instrumentation supplies raw colour/depth/motion, constants, shader/binding facts and native
@@ -263,3 +267,53 @@ routes research and validation. TrueSky reference folders may be source snapshot
 Git repositories; record their actual provenance/file hashes instead of inventing revisions.
 
 Keep licensed source and captures outside Git. Commit the method, evidence references, conclusions, uncertainty, and implementation use as required by [the agent instructions](../AGENTS.md).
+
+## Headless Streamline device verification
+
+From a Windows checkout with the SDK headers and fetched vendor payload, run
+`./eng/verify-device.ps1 -Configuration Release -VS2026`. Omit `-VS2026` for
+the VS 2022 preset. `-BuildDirectory` accepts a configured out-of-tree build.
+`-VendorRoot` accepts a directory containing `streamline`, `fidelityfx` and
+`xess`. The runner copies these into build scratch space, builds the real panel
+and fixtures, and treats exit 77 as incomplete. The same checks can follow the
+normal verification suite with `./eng/verify.ps1 -Device`.
+
+The D3D11 presentation fixture now builds in `fixtures/fg/<Config>`. Its
+existing hidden-window ordering mode evaluates DLSS on the shared D3D12
+device, reads the result back, supplies DLSS-G resources, checks source-frame
+ordering and retires tokens. A hidden window can report zero active generated
+frames. The shared-SR callback fixture also reads real reconstructed output
+through a quality change. The standalone backend switch fixture checks
+selection and serving-frame times while vendors prepare, including the first
+switch from FSR3 into an uninitialized D3D11 Streamline host. A separate fresh
+process checks explicit DLSS allocation on a private D3D12 queue.
+
+CTest registers the following argument-driven fixtures without vendor paths
+on a normal build. Their entry points return 77, registered as a skip in
+`tests/CMakeLists.txt`.
+
+| Fixture | Inputs for a hardware run |
+| --- | --- |
+| d3d11_present_bridge | Streamline directory, PCI vendor ID, optional mode. The runner uses `0x10de --ordering-only`. |
+| sr_bridge | FidelityFX and XeSS directories, optional DXGI adapter index. |
+| sr_pipeline | Streamline, FidelityFX and XeSS directories, in that order. |
+| fg_provider | Numeric provider, matching runtime directory and PCI vendor ID. |
+| shared_fg_present_bridge | Provider, runtime directory, vendor ID and `11`, `12` or `12-hot`, with optional XeSS and Streamline directories. |
+| fg_switching | FidelityFX directory, XeFG directory and vendor ID. |
+| latency_host | Streamline directory, vendor ID and profile (`1` Reflex or `2` PCL). |
+| native_vulkan_device, native_vulkan_dlss_device | Vulkan headers at build time and `RSF_VULKAN_SR_RUNTIME`. DLSS additionally requires `RSF_VULKAN_SL_RUNTIME` and the matching selected-device Streamline build. |
+| native_xess_vulkan_device | Vulkan headers and `RSF_VULKAN_XESS_RUNTIME`. |
+| sr_backend_switch_device | Vendor root and mode. `tests/anomaly_support.cmake` registers hardware variants only when `RSF_ANOMALY_SR_VENDOR_ROOT` identifies the requisite files. The runner passes `select` directly. |
+
+Other device fixtures have individual prerequisites.
+
+| Device fixtures | Cause of a skip |
+| --- | --- |
+| native_reinsert, depth_scale, auxiliary_sr, sampler_bias | WARP D3D11 device creation failed. |
+| anomaly_sr_roundtrip, anomaly_sr_jitter | No usable D3D11 device. The round-trip fixture also tries WARP. |
+| anomaly_sr_temporal, anomaly_motion_tess | No hardware D3D11 device. The optional temporal provider mode also needs a vendor root. |
+| anomaly_motion, anomaly_motion_far, anomaly_motion_tess_chain | Missing local motion shader deployment, device or required compiler. The tessellation-chain mode also checks its hull/domain shader roots and device support. |
+
+The explicit shared-SR callback fixture is excluded from the default build
+and has no default CTest registration. The shader-patch synthetic device and
+Streamline selected-device contract register without a skip return code.
