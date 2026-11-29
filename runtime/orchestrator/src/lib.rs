@@ -425,6 +425,15 @@ pub extern "C" fn rsf_get_runtime_version() -> *const std::ffi::c_char {
 #[unsafe(no_mangle)]
 pub extern "C" fn rsf_core_install_panic_record() {
     rsf_game_sys::panic_record::install();
+    #[cfg(target_arch = "x86_64")]
+    rsf_game_sys::panic_record::install_native();
+}
+
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub extern "C" fn rsf_core_remove_fault_record() {
+    #[cfg(target_arch = "x86_64")]
+    rsf_game_sys::panic_record::remove_native();
 }
 
 // C callers can recover from allocation failure. A successful handle is

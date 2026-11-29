@@ -30,9 +30,12 @@ impl CarrierLog {
         let Some(path) = self.path.get() else { return };
         let _writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
         if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-            let _ = write!(file, "[{tick}] ");
-            let _ = file.write_all(message.as_ref());
-            let _ = file.write_all(b"\n");
+            // Other carriers can share this file. Build the receipt before its first write,
+            // so a process exit between formatting operations cannot leave a bare timestamp.
+            let mut line = format!("[{tick}] ").into_bytes();
+            line.extend_from_slice(message.as_ref());
+            line.push(b'\n');
+            let _ = file.write_all(&line);
         }
     }
 

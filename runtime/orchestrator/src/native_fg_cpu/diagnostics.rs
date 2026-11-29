@@ -257,17 +257,20 @@ impl Failure {
 }
 
 pub(crate) fn sr_failure(stage: Failure, source: u64, session: u64, result: i32, detail: u32) {
+    let source = Source {
+        id: source,
+        session,
+    };
+    let facts = source.facts();
+    let reservation = source.reservation();
     failure(
         stage,
-        Source {
-            id: source,
-            session,
-        },
+        source,
         result,
         detail,
-        0,
-        None,
-        None,
+        leaf::generation(),
+        facts.as_ref(),
+        reservation.as_ref(),
     );
 }
 

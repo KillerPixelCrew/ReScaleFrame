@@ -45,6 +45,11 @@ pub fn install() {
     });
 }
 
+#[cfg(target_arch = "x86_64")]
+mod native;
+#[cfg(target_arch = "x86_64")]
+pub use native::{install_native, remove_native};
+
 const RECORD_CAPACITY: usize = 2048;
 const PATH_CAPACITY: usize = 1024;
 const DIRECTORY: &[u8] = b"\\ReScaleFrame";
@@ -69,7 +74,7 @@ impl Write for Record {
 
 impl Record {
     /// `2026-11-25 00:43:14.123 ReScaleFrame.Runtime.dll thread 88768 panicked at file:line:col: message`
-    fn of(info: &PanicHookInfo<'_>) -> Self {
+    fn timestamped() -> Self {
         let mut record = Self {
             bytes: [0; RECORD_CAPACITY],
             length: 0,
@@ -87,7 +92,12 @@ impl Record {
             time.wSecond,
             time.wMilliseconds
         );
-        record.module_name();
+        record
+    }
+
+    fn of(info: &PanicHookInfo<'_>) -> Self {
+        let mut record = Self::timestamped();
+        record.module_name(install as fn() as usize, false);
         let _ = write!(record, " thread {} panicked", unsafe {
             GetCurrentThreadId()
         });
@@ -96,18 +106,21 @@ impl Record {
         }
         let message = info.payload_as_str().unwrap_or("Box<dyn Any>");
         let _ = write!(record, ": {message}");
-        // Room for these was kept back.
-        record.bytes[record.length..record.length + 3].copy_from_slice(b"\r\n\0");
-        record.length += 2;
-        record
+        record.finish()
+    }
+
+    fn finish(mut self) -> Self {
+        self.bytes[self.length..self.length + 3].copy_from_slice(b"\r\n\0");
+        self.length += 2;
+        self
     }
 
     /// The file name of the binary this copy of the hook is linked into.
-    fn module_name(&mut self) {
+    fn module_name(&mut self, pc: usize, offset: bool) {
         let mut module: HMODULE = null_mut();
         let flags =
             GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
-        let address = install as fn() as *const u16;
+        let address = pc as *const u16;
         let mut path = [0; PATH_CAPACITY];
         let length = if unsafe { GetModuleHandleExW(flags, address, &mut module) } != 0 {
             (unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), PATH_CAPACITY as u32) })
@@ -121,10 +134,17 @@ impl Record {
             .next()
             .unwrap_or(path);
         if name.is_empty() {
-            let _ = self.write_str("unknown module");
+            if offset {
+                let _ = write!(self, "0x{pc:x}");
+            } else {
+                let _ = self.write_str("unknown module");
+            }
         }
         for unit in char::decode_utf16(name.iter().copied()) {
             let _ = self.write_char(unit.unwrap_or(char::REPLACEMENT_CHARACTER));
+        }
+        if offset {
+            let _ = write!(self, "+0x{:x}", pc.saturating_sub(module as usize));
         }
     }
 

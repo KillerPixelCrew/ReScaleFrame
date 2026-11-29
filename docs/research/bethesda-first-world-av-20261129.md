@@ -45,7 +45,9 @@ call is 1546672. In the recorded frame 728 the actual raster and output were bot
 The new DLSS plan of 1707x1067 describes subsequent raster production. This frame passed the
 backend's size-range check and reached motion normalization. The adapter used its native-size
 callback, bypassing reduced auxiliary preparation and resolution enter/leave. The resolved
-FSR1 callback was ineligible. A rejected pipeline result exits native_sr::evaluate before
+FSR1 callback was ineligible. The shared backend returned -8 (NOT_READY). The pipeline
+reported -10 (EVALUATE_FAILED) to the host, which the adapter treated as false. This exits
+native_sr::evaluate before
 rsf_native_reinsert and history commit. Its outer SavedBindings still restores and releases the
 snapshot. The TAA history/enable write in postprocess::bypass requires successful publication.
 On the ordinary nonfaulting refusal path the engine gets its own TAA and imagespace continuation.
@@ -72,7 +74,9 @@ committing, and the input COM references live on the outer stack through that ch
 
 Source 3782's abort reason 4 is STATE_CHANGED. The previous `refused/unpresented SUBMISSION
 balanced` message preceded close_submission. Its host callback records the end in the CPU ledger.
-An open WINDOW would close next, then FRAME, recovery, auxiliaries and native resolution. There
+The submission-end callback increments scene_ends and sets render_complete in its ledger.
+An open WINDOW would close next, then FRAME. FRAME end can finish the render marker, abort or
+complete failed CPU ownership and audit it before recovery, auxiliaries and native resolution. There
 is no unconditional next message. CarrierLog emitted the timestamp prefix and body in separate
 writes. A terminal `[` does not identify the writer, the next message or the faulting instruction.
 
@@ -82,8 +86,13 @@ For source 387, reservation_state=1 means the prospective input poll was open.
 predecessor_present=5 is UNVERIFIED: the owned chain presented without a window scope
 attributing the result to that predecessor. In native_fg_cpu::join_predecessor, detail 4
 means a terminal predecessor outcome other than PRESENTED. pace_frame marks the pace attempt
-failed, calls abort(387), and returns before provider sleep. Later CPU sample/bind facts do
-not reinstate that source's vendor token. This is a valid pacing refusal.
+failed, calls abort(387), and returns before provider sleep. reserve() acquired the vendor
+token before calling pace_frame. begin() later recognizes the prospective source and skips
+reacquisition. A CPU frame thus exists even though its token was withdrawn. The original
+sr-token reporter passed two empty diagnostic snapshots and zero generation unconditionally.
+Its cpu_known=0 and reservation_known=0 do not prove that the CPU facts were absent. The
+reporter now looks up the matching session/source and current generation. The original
+predecessor refusal remains a valid pacing decision.
 
 The D3D11 shared SR bridge previously required an exact CPU token before interop, checked
 for the same token again in dlss_streamline and required that source's viewport constants.
@@ -156,3 +165,37 @@ SR evaluation and commit or rollback. For a refused or unpresented source, recei
 each outstanding submission, window, frame, auxiliary and ratio cleanup step. Expect
 `before refused SUBMISSION end`, `refused SUBMISSION ended`, and the matching FRAME end
 and native resolution restore. A completed call is reported after it returns.
+
+## Native fault records and checks
+
+The census VEH and the AC7 carrier had limited or game-specific destinations. The ordinary
+Runtime DLL and the embedded AC7 runtime now install the shared x64 exception observer at
+process attach and unregister it at detach. The per-binary Rust panic hook remains separate.
+For a serious native exception, panic.log under the local ReScaleFrame application-data
+directory records the Win32 thread ID, exception code, faulting module+RVA, memory access
+kind/address where available, and up to 24 frames from the supplied exception CONTEXT.
+The guarded OS unwinder stops on a damaged stack or missing readable memory. Recursion is
+suppressed on the reporting thread. A carrier log line is assembled before appending it.
+
+A vectored handler sees first-chance events, including those the application later handles.
+It labels them accordingly, always continues Windows exception search and leaves the game's
+top-level handler in place. A native failure should leave a line containing
+`native first-chance exception=0xc0000005 thread=... fault=module+0x... read=... stack=...`
+(or write/execute as appropriate). Match it to the terminating process and time. An external
+termination or Windows fast-fail can bypass exception dispatch entirely.
+
+An isolated console fixture registered the real VEH, raised a synthetic continuable access
+violation, resumed it in a downstream handler, and verified one appended file record with the
+specified access address and executable stack frame. A separate captured-CONTEXT test checked
+the first PC and unwound callers. The first version of that test exposed the SDK's 16-byte x64
+alignment requirement for RtlCaptureContext. The fixture now supplies an aligned structure.
+The production handler receives the OS-owned context and the C unwinder uses a native CONTEXT
+local. Focused Windows crate checks and Clippy passed with Rust 1.94.1. The two native DLL
+entry files passed MSVC /std:c11 /W4 /WX syntax checks with the repository definitions. No
+game was launched, no device or visible-window fixture ran and nothing was deployed.
+
+
+Final focused suite on Windows: 32 Fallout adapter tests, 28 Skyrim adapter tests, 33 game
+SDK tests, 4 shared graphics tests and 73 orchestrator tests (DLSS pipeline, Streamline
+host, D3D11 host, CPU reservations, FG CPU ownership and FG admission). The 170 tests include
+the installed executable signature checks. The full release/device suite was outside this run.

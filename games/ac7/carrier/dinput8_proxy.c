@@ -1106,6 +1106,7 @@ static LONG CALLBACK on_fatal_exception(EXCEPTION_POINTERS* info)
 
 /* Rust (runtime/orchestrator/src/lib.rs). */
 void rsf_core_install_panic_record(void);
+void rsf_core_remove_fault_record(void);
 
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
 {
@@ -1128,5 +1129,6 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
         }
 
     }
+    if (reason == DLL_PROCESS_DETACH) rsf_core_remove_fault_record();
     return TRUE;
 }
