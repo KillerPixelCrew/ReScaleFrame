@@ -138,3 +138,21 @@ should show `before native-size SR callback`, `SR refused, native TAA and final 
 `before native imagespace`, then `native imagespace returned`. A reduced refusal additionally
 reports the full-output scope and producer ratio/viewport restore. There is no FSR1 dispatch
 on either DLSS path.
+
+## Fallout output ownership and retirement
+
+The early lease still owns colour, depth, motion and context across both host callbacks.
+At native size, a successful evaluation commits the full image under the matching World.
+An ordinary refusal drains any auxiliary obligations and ends the native output override.
+If a callback invalidates the World before commit, the adapter now restores the original
+non-ticketed output transaction by session, CPU source, submission, native frame, view,
+window, context and chain. It only drains auxiliaries matching the original transaction.
+A replacement source keeps its state. An owned reduced recovery ticket retains its own
+finish/retire path. A fixture checks that a replacement CPU source with all other keys
+unchanged cannot match the earlier output owner.
+
+The first in-world handoffs now bracket the FG input calls, output-scope preparation,
+SR evaluation and commit or rollback. For a refused or unpresented source, receipts bracket
+each outstanding submission, window, frame, auxiliary and ratio cleanup step. Expect
+`before refused SUBMISSION end`, `refused SUBMISSION ended`, and the matching FRAME end
+and native resolution restore. A completed call is reported after it returns.

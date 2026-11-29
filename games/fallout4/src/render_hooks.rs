@@ -771,18 +771,29 @@ pub(crate) fn finish_scope() {
         }
         // Refused or unpresented sources drain here; only the guarded pre-Present path can
         // provide completion in time for that source's generation prepare.
+        static FIRST: AtomicU32 = AtomicU32::new(0);
+        let trace_source = world.cpu.source;
+        let sampled = world.submission_open && FIRST.fetch_add(1, Relaxed) < 4;
+        let trace = |step| {
+            if sampled {
+                report(&message(format!(
+                    "Fallout4 source retirement source={trace_source} {step}"
+                )));
+            }
+        };
         if world.submission_open {
             world.refused = true;
-            diagnostic(
-                c"Fallout4 refused/unpresented SUBMISSION balanced after Swap, before FRAME end.",
-            );
+            trace("before refused SUBMISSION end");
             close_submission(world);
+            trace("refused SUBMISSION ended");
         }
         if world.refused {
             world.pass.flags |= RSF_GAME_RENDER_NO_FG;
         }
         if world.window_open {
+            trace("before WINDOW end");
             notify(&world.pass, world.context(), 0);
+            trace("WINDOW ended");
             world.window_open = false;
             WINDOWS.fetch_sub(1, AcqRel);
         }
@@ -790,13 +801,25 @@ pub(crate) fn finish_scope() {
             if world.refused {
                 world.frame_pass.flags |= RSF_GAME_RENDER_NO_FG;
             }
+            trace("before FRAME end");
             notify(&world.frame_pass, world.context(), 0);
+            trace("FRAME ended");
             world.frame_open = false;
             FRAMES.fetch_sub(1, AcqRel);
         }
+        trace("before recovery retirement");
         let _ = retire(world);
+        trace("recovery retirement returned");
+        trace("before auxiliary restore");
         let _ = drain_auxiliaries(world);
+        trace("auxiliary restore returned");
+        trace("before native resolution restore");
         let finished = resolution::finish_current_source();
+        trace(if finished {
+            "native resolution restored"
+        } else {
+            "native resolution restore pending"
+        });
         if !finished {
             world.refused = true;
         }
@@ -1451,22 +1474,57 @@ fn publish_sr(owner: &CpuIdentity, inputs: Inputs, mut pass: rsf_game_render_pas
         return;
     };
     pass.screen = fg.screen;
+    static FIRST: AtomicU32 = AtomicU32::new(0);
+    let sample = FIRST.fetch_add(1, Relaxed) < 4;
+    let trace = |step| {
+        if sample {
+            report(&message(format!(
+                "Fallout4 SR handoff source={} native={} {step}",
+                pass.source_frame_id, pass.native_frame
+            )));
+        }
+    };
+    trace("before FG input callbacks");
     notify(&fg, context, 1);
     notify(&fg, context, 0);
+    trace("FG input callbacks returned");
     if sr_off || resolution::resolved_colour() || requested.takes_resolved_colour() {
         return;
     }
-    let Some(prepared) = on_effects_owner(owner, |world| {
+    trace("before output scope preparation");
+    let Some((prepared, recovery)) = on_effects_owner(owner, |world| {
         if world.raster_refused || world.depth_interrupted || !world.depth_snapshot.valid {
             return None;
         }
-        prepare_output(world, &inputs, &pass)
+        Some((
+            prepare_output(world, &inputs, &pass)?,
+            world.recovery.token != 0,
+        ))
     })
     .flatten() else {
         return;
     };
+    trace("output scope prepared, before SR evaluation");
     let result = prepared.map_or_else(|err| err, |call| call.execute(bound(), context, &pass));
-    on_effects_owner(owner, |world| commit_evaluation(world, &pass, result));
+    trace("SR evaluation returned, before commit or rollback");
+    if on_effects_owner(owner, |world| commit_evaluation(world, &pass, result)).is_none()
+        && !recovery
+    {
+        with_world("retire_evaluation", (), |world| {
+            let scope = &world.auxiliary_scope;
+            if world.cpu == *owner
+                && world.evaluating
+                && world.auxiliary_open
+                && scope.session_id == pass.session_id
+                && scope.native_frame == pass.native_frame
+                && scope.view_key == pass.view_key
+            {
+                let _ = drain_auxiliaries(world);
+            }
+        });
+        let _ = resolution::end_matching_output(&pass, context);
+    }
+    trace("commit or rollback returned");
 }
 
 /// MSVC `%p`: sixteen uppercase hexadecimal digits.

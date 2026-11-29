@@ -83,6 +83,9 @@ const _: () = {
 
 #[derive(Clone, Copy, Default)]
 struct FrameOwner {
+    session: u64,
+    source: u64,
+    submission: u64,
     native_frame: u64,
     window: u64,
     view: u64,
@@ -99,6 +102,9 @@ impl FrameOwner {
         chain: usize,
     ) -> Self {
         Self {
+            session: pass.session_id,
+            source: pass.source_frame_id,
+            submission: pass.submission_id,
             native_frame: pass.native_frame,
             window: pass.window_key,
             view: pass.view_key,
@@ -106,6 +112,17 @@ impl FrameOwner {
             device_context,
             chain,
         }
+    }
+
+    fn matches(&self, pass: &rsf_game_render_pass, context: *mut c_void) -> bool {
+        self.session == pass.session_id
+            && self.source == pass.source_frame_id
+            && self.submission == pass.submission_id
+            && self.native_frame == pass.native_frame
+            && self.view == pass.view_key
+            && self.window == pass.window_key
+            && self.device_context == context as usize
+            && self.chain == pass.swapchain as usize
     }
 
     fn frame_size_current(self, base: usize) -> bool {
@@ -1002,6 +1019,15 @@ pub(crate) fn native_viewport(enabled: bool) -> bool {
     !enabled || write(targets_at(image()) + VIEWPORT, &0u8)
 }
 
+/// An SR callback can retire its source or enter another World. Restore only the
+/// output transaction that was reserved for this exact lease.
+pub(crate) fn end_matching_output(pass: &rsf_game_render_pass, context: *mut c_void) -> bool {
+    if !SCOPE.get().output || !SCOPE.get().frame.matches(pass, context) {
+        return false;
+    }
+    end_current_output()
+}
+
 pub(crate) fn end_current_output() -> bool {
     end_output(image())
 }
@@ -1131,6 +1157,24 @@ fn report_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refused_evaluation_cannot_restore_the_replacement_source() {
+        let mut pass = rsf_game_render_pass {
+            session_id: 2,
+            source_frame_id: 38,
+            submission_id: 5,
+            native_frame: 8,
+            view_key: 3,
+            window_key: 9,
+            ..Default::default()
+        };
+        let context = 0x1000 as *mut c_void;
+        let owner = FrameOwner::from_pass(&pass, [64, 64], context as usize, 0);
+        assert!(owner.matches(&pass, context));
+        pass.source_frame_id += 1;
+        assert!(!owner.matches(&pass, context));
+    }
 
     #[test]
     fn world_retry_waits_for_frame_advance_and_retires_the_input_scope() {
