@@ -75,6 +75,9 @@ struct Fake {
     sync_calls: Vec<&'static str>,
     query_chain_result: i32,
     reenter_physical: bool,
+    toggle_during_present: Option<usize>,
+    toggle_during_resize_fence: Option<usize>,
+    leave_during_frame: Option<usize>,
     width: u32,
     height: u32,
     format: u32,
@@ -151,6 +154,9 @@ impl Fake {
             sync_calls: Vec::new(),
             query_chain_result: S_OK,
             reenter_physical: false,
+            toggle_during_present: None,
+            toggle_during_resize_fence: None,
+            leave_during_frame: None,
             width: 640,
             height: 480,
             format: 28,
@@ -838,10 +844,26 @@ fn reenter_physical(expected: Raw) {
     }
 }
 // The application window (0x10) and the monitor or target output it covers.
+pub(super) unsafe fn associate_window(chain: Raw, window: Raw) -> i32 {
+    assert_chain(chain);
+    assert_eq!(window, raw(0x10));
+    S_OK
+}
+
 pub(super) unsafe fn window_frame(window: Raw, out: &mut WindowFrame) -> u32 {
     assert_eq!(window, raw(0x10));
     *out = with(|fake| fake.window_frame);
     1
+}
+pub(super) unsafe fn set_client_extent(
+    _: Raw,
+    frame: &mut WindowFrame,
+    width: u32,
+    height: u32,
+) -> i32 {
+    frame.right = frame.left + width as i32;
+    frame.bottom = frame.top + height as i32;
+    S_OK
 }
 pub(super) unsafe fn output_rect(window: Raw, target: Raw, out: &mut WindowFrame) -> u32 {
     assert_eq!(window, raw(0x10));
@@ -856,7 +878,7 @@ pub(super) unsafe fn output_rect(window: Raw, target: Raw, out: &mut WindowFrame
     };
     1
 }
-pub(super) unsafe fn apply_frame(window: Raw, frame: &WindowFrame) -> u32 {
+pub(super) unsafe fn apply_frame(window: Raw, frame: &WindowFrame) -> i32 {
     assert_eq!(window, raw(0x10));
     call(format!(
         "frame 0x{:x} 0x{:x} ({},{}) {}x{}",
@@ -868,7 +890,17 @@ pub(super) unsafe fn apply_frame(window: Raw, frame: &WindowFrame) -> u32 {
         frame.bottom - frame.top
     ));
     with(|fake| fake.window_frame = *frame);
-    1
+    if let Some(chain) = with(|fake| fake.leave_during_frame.take()) {
+        assert_eq!(
+            unsafe { rsf_core_d3d11p_set_fullscreen(chain as *mut Chain, 0, null_mut()) },
+            S_OK
+        );
+        assert_eq!(
+            unsafe { rsf_core_d3d11p_resize_window_target(chain as *mut Chain, 640, 480) },
+            S_OK
+        );
+    }
+    S_OK
 }
 pub(super) unsafe fn set_windowed(_: Raw, windowed: u32) {
     with(|fake| fake.windowed = windowed);
@@ -892,6 +924,18 @@ pub(super) unsafe extern "C" fn chain_presentation(
 }
 pub(super) unsafe extern "C" fn physical_present(chain: Raw, sync: u32, flags: u32) -> i32 {
     assert_chain(chain);
+    if let Some(owner) = with(|fake| fake.toggle_during_present.take()) {
+        with(|fake| fake.leave_during_frame = Some(owner));
+        let owner = owner as *mut Chain;
+        assert_eq!(
+            unsafe { rsf_core_d3d11p_set_fullscreen(owner, 1, null_mut()) },
+            S_OK
+        );
+        assert_eq!(
+            unsafe { rsf_core_d3d11p_resize_window_target(owner, 640, 480) },
+            S_OK
+        );
+    }
     reenter_physical(chain);
     if flags & DXGI_PRESENT_TEST != 0 {
         call("present_test");
@@ -1085,6 +1129,13 @@ pub(super) unsafe extern "C" fn wait_fence(fence: Raw, event: Raw, value: u64) -
     assert_eq!(fence, raw(0xF0));
     assert_eq!(event, raw(COMPLETION_EVENT));
     call(format!("wait_fence {value}"));
+    if let Some(owner) = with(|fake| fake.toggle_during_resize_fence.take()) {
+        with(|fake| fake.leave_during_frame = Some(owner));
+        assert_eq!(
+            unsafe { rsf_core_d3d11p_set_fullscreen(owner as *mut Chain, 1, null_mut()) },
+            S_OK
+        );
+    }
     S_OK
 }
 pub(super) unsafe extern "C" fn query_buffer_interface(
@@ -2038,6 +2089,55 @@ fn presentation_facts_report_flip_tearing_and_driver_state() {
         presentation_facts(None, 1 << 32, None),
         "swap_effect=unknown chain_tearing=unknown present_sync=1 present_tearing=0 driver_vrr=unknown driver_iflip=unknown"
     );
+}
+
+#[test]
+fn overlapping_native12_mode_requests_do_not_reenter_the_provider_chain() {
+    for backend in [DLSS, FSR3, FSR4, XESS] {
+        let _guard = reset();
+        let mut settings = setup(backend, 1);
+        settings.allowed_backend_choices = 0;
+        assert_eq!(prepare(&settings), 1);
+        with(|fake| {
+            fake.native12 = true;
+            fake.host_available = true;
+            fake.fsr4 = true;
+            fake.client = (640, 480);
+        });
+        let (result, bridge) = create_with(&request(0));
+        assert_eq!(result, S_OK);
+        assert_eq!(present(bridge, 0, 0), S_OK);
+        let chain = chain_of(bridge);
+        let generation = CHAIN_GENERATION.load(Ordering::Relaxed);
+        take_calls();
+        with(|fake| fake.toggle_during_present = Some(chain as usize));
+        assert_eq!(present(bridge, 0, 0), S_OK);
+        let calls = take_calls();
+        assert!(
+            calls.iter().any(|c| c.starts_with("frame 0x90020000")),
+            "{calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c.starts_with("resize ") || c.starts_with("create ")),
+            "{calls:?}"
+        );
+        assert_eq!(with(|fake| fake.window_frame), WINDOWED_FRAME);
+        assert_eq!(with(|fake| fake.windowed), 1);
+        assert_eq!(CHAIN_GENERATION.load(Ordering::Relaxed), generation);
+        assert_eq!(present(bridge, 0, 0), S_OK);
+        with(|fake| fake.toggle_during_resize_fence = Some(chain as usize));
+        assert_eq!(
+            unsafe { rsf_core_d3d11p_resize(chain, 0, 800, 600, 0, 0) },
+            S_OK
+        );
+        assert!(with(|fake| fake.toggle_during_resize_fence.is_none()));
+        assert_eq!(with(|fake| fake.window_frame), WINDOWED_FRAME);
+        assert_eq!(with(|fake| fake.windowed), 1);
+        assert_eq!(present(bridge, 0, 0), S_OK);
+        unsafe { bridge_release_owned(bridge) };
+    }
 }
 
 #[test]

@@ -186,6 +186,23 @@ forward!(get_private_data, IDXGIObject, GetPrivateData, key: *const GUID, bytes:
 // owner keeps the window over its output instead of changing a display mode.
 unsafe extern "system" fn resize_target(this: Raw, mode: *const DXGI_MODE_DESC) -> HRESULT {
     let facade = unsafe { Facade::borrow(this) };
+    if facade.native12() {
+        let result =
+            unsafe { mode.as_ref() }.map_or(windows::Win32::Foundation::E_INVALIDARG, |mode| {
+                HRESULT(unsafe {
+                    super::rsf_core_d3d11p_resize_window_target(
+                        facade.chain,
+                        mode.Width,
+                        mode.Height,
+                    )
+                })
+            });
+        log(&format!(
+            "presentation bridge: native D3D12 window ResizeTarget HRESULT=0x{:08x}",
+            result.0 as u32
+        ));
+        return result;
+    }
     let borderless =
         !mode.is_null() && unsafe { rsf_core_d3d11p_resize_borderless_target(facade.chain) } != 0;
     let result = if borderless {

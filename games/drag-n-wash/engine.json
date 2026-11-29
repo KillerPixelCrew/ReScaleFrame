@@ -5,6 +5,12 @@
     "game_tested_after_fix": false,
     "research": "../../docs/research/drag-n-wash-20261129-run.md"
   },
+  "fullscreen_and_sr_79893524": {
+    "fullscreen": "Crash dump thread 89604 stopped in UnityPlayer CheckDeviceStatus after deferred DLSS-G Present returned DXGI_ERROR_INVALID_CALL. The later FSR session has no matching dump.",
+    "sr": "15 headless Balanced/Performance/Ultra Performance cases beat the matched bilinear MSE. The asynchronous handoff fixture keeps already-recorded older rasters on the compatible provider.",
+    "validation": "Four native D3D12 FG provider fakes exercised nested fullscreen/target changes during Present. Player retest pending.",
+    "sdk_audit": "../../docs/research/drag-n-wash-streamline-checklists-20261129.md"
+  },
   "dlssg_phase_20261129": {
     "provider": "NGX DLSS-G 310.9.1",
     "device": "RTX 4070 Laptop, driver 617.42",

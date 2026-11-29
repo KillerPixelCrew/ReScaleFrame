@@ -18,7 +18,10 @@ use std::sync::RwLock;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Device};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-use windows::Win32::Graphics::Dxgi::{DXGI_SWAP_CHAIN_DESC, IDXGIOutput};
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_MWA_NO_ALT_ENTER, DXGI_MWA_NO_WINDOW_CHANGES, DXGI_SWAP_CHAIN_DESC, IDXGIFactory,
+    IDXGIOutput, IDXGISwapChain,
+};
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, IsWindow};
 use windows::core::{BOOL, GUID, IUnknown, Interface};
 
@@ -152,6 +155,65 @@ pub(super) unsafe extern "C" fn client_size(window: Raw, width: *mut u32, height
     1
 }
 
+pub(super) unsafe fn associate_window(chain: Raw, window: Raw) -> i32 {
+    let Some(chain) = (unsafe { IDXGISwapChain::from_raw_borrowed(&chain) }) else {
+        return E_FAIL;
+    };
+    unsafe {
+        chain.GetParent::<IDXGIFactory>().and_then(|factory| {
+            factory.MakeWindowAssociation(
+                HWND(window),
+                DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER,
+            )
+        })
+    }
+    .map_or_else(|e| e.code().0, |_| S_OK)
+}
+
+pub(super) unsafe fn set_client_extent(
+    window: Raw,
+    frame: &mut WindowFrame,
+    width: u32,
+    height: u32,
+) -> i32 {
+    use windows_sys::Win32::UI::{
+        HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow},
+        WindowsAndMessaging::GetMenu,
+    };
+    let (Ok(width), Ok(height)) = (i32::try_from(width), i32::try_from(height)) else {
+        return super::DXGI_ERROR_INVALID_CALL;
+    };
+    let mut rect = wm::RECT {
+        left: 0,
+        top: 0,
+        right: width,
+        bottom: height,
+    };
+    let dpi = unsafe { GetDpiForWindow(window) };
+    if dpi == 0
+        || unsafe {
+            AdjustWindowRectExForDpi(
+                &mut rect,
+                frame.style,
+                i32::from(!GetMenu(window).is_null()),
+                frame.ex_style,
+                dpi,
+            )
+        } == 0
+    {
+        return E_FAIL;
+    }
+    let (Ok(right), Ok(bottom)) = (
+        i32::try_from(i64::from(frame.left) + i64::from(rect.right) - i64::from(rect.left)),
+        i32::try_from(i64::from(frame.top) + i64::from(rect.bottom) - i64::from(rect.top)),
+    ) else {
+        return super::DXGI_ERROR_INVALID_CALL;
+    };
+    frame.right = right;
+    frame.bottom = bottom;
+    S_OK
+}
+
 pub(super) unsafe fn window_frame(window: Raw, out: &mut WindowFrame) -> u32 {
     let mut rect = wm::RECT::default();
     if unsafe { wm::GetWindowRect(window, &mut rect) } == 0 {
@@ -204,12 +266,28 @@ pub(super) unsafe fn output_rect(window: Raw, target: Raw, out: &mut WindowFrame
 
 // Styles first, then the position with a recomputed frame. A window of another thread moves
 // asynchronously, so its thread waiting on this one cannot deadlock the move.
-pub(super) unsafe fn apply_frame(window: Raw, frame: &WindowFrame) -> u32 {
+pub(super) unsafe fn apply_frame(window: Raw, frame: &WindowFrame) -> i32 {
+    let mut flags = wm::SWP_NOOWNERZORDER;
     unsafe {
-        wm::SetWindowLongPtrW(window, wm::GWL_STYLE, frame.style as i32 as isize);
-        wm::SetWindowLongPtrW(window, wm::GWL_EXSTYLE, frame.ex_style as i32 as isize);
+        for (slot, value) in [
+            (wm::GWL_STYLE, frame.style),
+            (wm::GWL_EXSTYLE, frame.ex_style),
+        ] {
+            if wm::GetWindowLongPtrW(window, slot) as u32 != value {
+                windows_sys::Win32::Foundation::SetLastError(0);
+                if wm::SetWindowLongPtrW(window, slot, value as i32 as isize) == 0
+                    && windows_sys::Win32::Foundation::GetLastError() != 0
+                {
+                    return windows::core::Error::from_thread().code().0;
+                }
+                flags |= wm::SWP_FRAMECHANGED;
+            }
+        }
     }
-    let mut flags = wm::SWP_FRAMECHANGED | wm::SWP_NOOWNERZORDER;
+    if flags & wm::SWP_FRAMECHANGED == 0 {
+        flags |= windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
+            | windows_sys::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE;
+    }
     if frame.style & wm::WS_VISIBLE != 0 {
         flags |= wm::SWP_SHOWWINDOW;
     }
@@ -229,7 +307,11 @@ pub(super) unsafe fn apply_frame(window: Raw, frame: &WindowFrame) -> u32 {
             flags,
         )
     };
-    u32::from(placed != 0)
+    if placed == 0 {
+        windows::core::Error::from_thread().code().0
+    } else {
+        S_OK
+    }
 }
 
 // The facade description carries the fullscreen state the application set.

@@ -137,6 +137,19 @@ pub(crate) struct WindowFrame {
     pub(crate) bottom: i32,
 }
 
+#[derive(Default)]
+struct WindowTransition {
+    saved: Option<WindowFrame>,
+    pending: Option<WindowFrame>,
+    applying: Option<WindowFrame>,
+}
+fn transition_failure(stage: &str, error: i32) -> i32 {
+    log(&format!(
+        "presentation transition stage={stage} HRESULT=0x{:08x}",
+        error as u32
+    ));
+    error
+}
 impl WindowFrame {
     // The same window without caption or border, covering `output`.
     fn borderless(self, output: Self) -> Self {
@@ -957,7 +970,7 @@ pub(crate) struct Owner {
     // A provider switch released the old chain but could not finish its teardown.
     switch_incomplete: AtomicBool,
     // The application's fullscreen, shown as a borderless window: the frame it replaced.
-    borderless: Mutex<Option<WindowFrame>>,
+    borderless: Mutex<WindowTransition>,
     unpublished_provider: Mutex<Option<(u32, usize)>>,
     failed_buffer_reports: AtomicU32,
     post_switch_frames: AtomicU32,
@@ -1358,9 +1371,22 @@ impl Owner {
     }
 
     fn publish_physical(&self, chain: Result<IUnknown, i32>, queue: Raw) -> i32 {
+        let chain =
+            chain.map_err(|error| transition_failure("acquire private DXGI swapchain", error));
         let Ok(chain) = chain else { return INIT_FAILED };
         if queue.is_null() {
+            transition_failure("acquire private DXGI creation queue", E_FAIL);
             return INIT_FAILED;
+        }
+        if self.native12() {
+            let result = unsafe { leaf::associate_window(chain.as_raw(), self.facts().window) };
+            if failed(result) {
+                transition_failure(
+                    "associate private DXGI factory with application window",
+                    result,
+                );
+                return INIT_FAILED;
+            }
         }
         let physical = Arc::new(Physical::new(chain, unsafe { com_ref::retain(queue) }));
         let mut current = lock(&self.physical);
@@ -1494,14 +1520,16 @@ impl Owner {
         if fence.is_null() {
             return S_OK;
         }
-        if !interop.is_null()
-            && failed(unsafe { leaf::signal_wait(interop, fence, event, self.next_serial()) })
-        {
-            return E_FAIL;
+        if !interop.is_null() {
+            let result = unsafe { leaf::signal_wait(interop, fence, event, self.next_serial()) };
+            if failed(result) {
+                return transition_failure("drain interop queue", result);
+            }
         }
-        if failed(unsafe { leaf::signal_wait(graphics.as_ptr(), fence, event, self.next_serial()) })
-        {
-            return E_FAIL;
+        let result =
+            unsafe { leaf::signal_wait(graphics.as_ptr(), fence, event, self.next_serial()) };
+        if failed(result) {
+            return transition_failure("drain graphics queue", result);
         }
         let provider = self.provider();
         if !provider.is_null() {
@@ -1516,10 +1544,16 @@ impl Owner {
                 .map_or(NOT_SUPPORTED, |call| unsafe {
                     call(provider, &mut retirement)
                 });
-            if retired != OK
-                || failed(unsafe { leaf::wait_fence(retirement.fence, event, retirement.value) })
-            {
-                return E_FAIL;
+            if retired != OK {
+                log(&format!(
+                    "presentation retirement query backend={} result={retired}",
+                    self.provider_backend.load(Ordering::Relaxed)
+                ));
+                return transition_failure("query generation retirement", E_FAIL);
+            }
+            let result = unsafe { leaf::wait_fence(retirement.fence, event, retirement.value) };
+            if failed(result) {
+                return transition_failure("wait generation retirement", result);
             }
         }
         S_OK
@@ -2693,68 +2727,127 @@ impl Owner {
             return DXGI_ERROR_DEVICE_REMOVED;
         }
         if fullscreen != 0 {
-            self.enter_borderless(target);
+            self.enter_borderless(target)
         } else {
-            self.leave_borderless();
+            self.leave_borderless()
         }
-        unsafe { leaf::set_windowed(self.b(), u32::from(fullscreen == 0)) };
-        S_OK
     }
 
-    // Covers the requested output, or the window's monitor, with the window, keeping the frame
-    // it replaces. A repeated request leaves the window as it is.
-    fn enter_borderless(&self, target: Raw) {
-        let mut saved = lock(&self.borderless);
-        if saved.is_some() {
-            return;
+    // SetWindowPos and style changes can synchronously deliver a second mode request.
+    // Publish the logical mode first. The outer writer applies the latest queued frame
+    // after the callback returns, without holding the window-state lock in Win32.
+    fn apply_window_frame<'a>(
+        &'a self,
+        mut state: std::sync::MutexGuard<'a, WindowTransition>,
+        frame: WindowFrame,
+    ) -> i32 {
+        state.pending = Some(frame);
+        if state.applying.is_some() {
+            return S_OK;
+        }
+
+        let window = self.facts().window;
+        let mut result = S_OK;
+        while let Some(frame) = state.pending.take() {
+            state.applying = Some(frame);
+            drop(state);
+            let applied = unsafe { leaf::apply_frame(window, &frame) };
+            if failed(applied) {
+                result = transition_failure("apply window frame", applied);
+            }
+            state = lock(&self.borderless);
+        }
+        state.applying = None;
+        result
+    }
+
+    fn enter_borderless(&self, target: Raw) -> i32 {
+        let mut state = lock(&self.borderless);
+        if state.saved.is_some() {
+            return S_OK;
         }
         let window = self.facts().window;
-        let (mut current, mut output) = (WindowFrame::default(), WindowFrame::default());
-        if unsafe { leaf::window_frame(window, &mut current) } == 0
+        let planned = state.pending.or(state.applying);
+        let mut current = planned.unwrap_or_default();
+        let mut output = WindowFrame::default();
+        if (planned.is_none() && unsafe { leaf::window_frame(window, &mut current) } == 0)
             || unsafe { leaf::output_rect(window, target, &mut output) } == 0
         {
-            log(
-                "presentation bridge: exclusive fullscreen requested; window or output unavailable, window left as is",
-            );
-            return;
+            let error = transition_failure("query fullscreen window or monitor", E_FAIL);
+            if self.native12() {
+                return error;
+            }
+            unsafe { leaf::set_windowed(self.b(), 0) };
+            return S_OK;
         }
-        let applied = unsafe { leaf::apply_frame(window, &current.borderless(output)) };
+        state.saved = Some(current);
+        unsafe { leaf::set_windowed(self.b(), 0) };
+        let result = self.apply_window_frame(state, current.borderless(output));
         log(&format!(
-            "presentation bridge: exclusive fullscreen requested; presenting borderless on monitor at ({},{}) {}x{} applied={applied}",
+            "presentation bridge: exclusive fullscreen requested; presenting borderless on monitor at ({},{}) {}x{} applied={}",
             output.left,
             output.top,
             output.right - output.left,
-            output.bottom - output.top
+            output.bottom - output.top,
+            u32::from(!failed(result))
         ));
-        *saved = Some(current);
+        result
     }
 
-    // Gives the window back the frame it had before the application's fullscreen.
-    fn leave_borderless(&self) {
-        let Some(frame) = lock(&self.borderless).take() else {
-            return;
+    fn leave_borderless(&self) -> i32 {
+        let mut state = lock(&self.borderless);
+        unsafe { leaf::set_windowed(self.b(), 1) };
+        let Some(frame) = state.saved.take() else {
+            return S_OK;
         };
-        let applied = unsafe { leaf::apply_frame(self.facts().window, &frame) };
-        log(&format!(
-            "presentation bridge: application left fullscreen; window frame restored applied={applied}"
-        ));
+        self.apply_window_frame(state, frame)
     }
 
-    // In the application's fullscreen there is no display mode to change: the target stays the
-    // window over its output. False when windowed, where DXGI resizes the window itself.
     fn resize_borderless_target(&self) -> bool {
-        let saved = lock(&self.borderless);
-        let Some(frame) = *saved else {
+        let state = lock(&self.borderless);
+        let Some(frame) = state.saved else {
             return false;
         };
-        let window = self.facts().window;
         let mut output = WindowFrame::default();
-        if unsafe { leaf::output_rect(window, null_mut(), &mut output) } != 0 {
-            let _ = unsafe { leaf::apply_frame(window, &frame.borderless(output)) };
+        if unsafe { leaf::output_rect(self.facts().window, null_mut(), &mut output) } != 0 {
+            self.apply_window_frame(state, frame.borderless(output));
+        } else {
+            transition_failure("query borderless target", E_FAIL);
         }
         true
     }
 
+    // A facade ResizeTarget changes the application's HWND. The vendor can be in
+    // async Present on a private windowed chain, including on another factory.
+    fn resize_window_target(&self, width: u32, height: u32) -> i32 {
+        let state = lock(&self.borderless);
+        let window = self.facts().window;
+        if let Some(frame) = state.saved {
+            let mut output = WindowFrame::default();
+            if unsafe { leaf::output_rect(window, null_mut(), &mut output) } == 0 {
+                return transition_failure("query fullscreen ResizeTarget monitor", E_FAIL);
+            }
+            return self.apply_window_frame(state, frame.borderless(output));
+        }
+        let planned = state.pending.or(state.applying);
+        let mut frame = planned.unwrap_or_default();
+        let (mut client_w, mut client_h) = (0, 0);
+        if (planned.is_none() && unsafe { leaf::window_frame(window, &mut frame) } == 0)
+            || unsafe { leaf::client_size(window, &mut client_w, &mut client_h) } == 0
+        {
+            return transition_failure("query windowed ResizeTarget extent", E_FAIL);
+        }
+        let width = if width == 0 { client_w } else { width };
+        let height = if height == 0 { client_h } else { height };
+        if planned.is_none() && (width, height) == (client_w, client_h) {
+            return S_OK;
+        }
+        let result = unsafe { leaf::set_client_extent(window, &mut frame, width, height) };
+        if failed(result) {
+            return transition_failure("calculate windowed ResizeTarget bounds", result);
+        }
+        self.apply_window_frame(state, frame)
+    }
     fn resize(
         &self,
         count: u32,
@@ -2765,31 +2858,66 @@ impl Owner {
     ) -> i32 {
         let b = self.b();
         if count > MAX_BUFFERS || self.faulted.load(Ordering::Acquire) {
-            return DXGI_ERROR_INVALID_CALL;
+            return transition_failure("validate ResizeBuffers request", DXGI_ERROR_INVALID_CALL);
         }
         let physical = match self.ensure_physical() {
             Ok(physical) => physical,
-            Err(error) => return error,
+            Err(error) => return transition_failure("acquire ResizeBuffers chain", error),
+        };
+        // Hold the provider through configuration, its retirement fence and the DXGI resize.
+        // A provider-switch callback must not destroy that session between these calls.
+        let Some(_provider) = read_guard() else {
+            return transition_failure(
+                "resize during provider replacement",
+                DXGI_ERROR_WAS_STILL_DRAWING,
+            );
         };
         let mut facts = self.facts();
-        if (width == 0 || height == 0)
-            && unsafe { leaf::client_size(facts.window, &mut width, &mut height) } == 0
-        {
-            return E_FAIL;
+        if width == 0 || height == 0 {
+            let (mut client_w, mut client_h) = (0, 0);
+            if unsafe { leaf::client_size(facts.window, &mut client_w, &mut client_h) } == 0 {
+                return transition_failure("query ResizeBuffers client size", E_FAIL);
+            }
+            if width == 0 {
+                width = client_w;
+            }
+            if height == 0 {
+                height = client_h;
+            }
         }
         if width == 0 || height == 0 {
-            return DXGI_ERROR_INVALID_CALL;
+            return transition_failure("validate ResizeBuffers request", DXGI_ERROR_INVALID_CALL);
         }
         if format == 0 {
             format = facts.format;
         }
-        if failed(self.drain()) {
-            return E_FAIL;
-        }
         let native12 = self.native12();
         let switching = switching();
         if (!native12 || switching) && self.buffers_referenced() {
-            return DXGI_ERROR_INVALID_CALL;
+            return transition_failure(
+                "application backbuffer still referenced",
+                DXGI_ERROR_INVALID_CALL,
+            );
+        }
+        let provider = self.provider();
+        if !provider.is_null() {
+            let configured = self
+                .api()
+                .and_then(|api| api.configure)
+                .map_or(NOT_SUPPORTED, |configure| unsafe {
+                    configure(provider, &FG_OFF)
+                });
+            if configured != OK {
+                log(&format!(
+                    "ResizeBuffers disable generation backend={} result={configured}",
+                    self.provider_backend.load(Ordering::Relaxed)
+                ));
+                return transition_failure("disable generation before resize", E_FAIL);
+            }
+        }
+        let drained = self.drain();
+        if failed(drained) {
+            return transition_failure("drain for ResizeBuffers", drained);
         }
         if count != 0 {
             facts.buffer_count = count;
@@ -2802,23 +2930,13 @@ impl Owner {
         let replacement = if !native12 || switching {
             match self.allocate_application_buffers(&facts) {
                 Ok(batch) => Some(batch),
-                Err(error) => return error,
+                Err(error) => {
+                    return transition_failure("allocate resized application buffers", error);
+                }
             }
         } else {
             None
         };
-        let provider = self.provider();
-        if !provider.is_null() {
-            let configured = self
-                .api()
-                .and_then(|api| api.configure)
-                .map_or(NOT_SUPPORTED, |configure| unsafe {
-                    configure(provider, &FG_OFF)
-                });
-            if configured != OK {
-                return E_FAIL;
-            }
-        }
         self.publish_status();
         // With runtime switching the application renders into its own buffers, never the physical
         // chain, so the physical count stays as created (0 keeps it). Changing it under an FG
@@ -2840,7 +2958,7 @@ impl Owner {
             )
         };
         if failed(result) {
-            return result;
+            return transition_failure("physical ResizeBuffers", result);
         }
         if let Some(batch) = replacement {
             *lock(&self.buffers) = batch;
@@ -3339,6 +3457,8 @@ facade!(
         result
     }
 );
+facade!(rsf_core_d3d11p_resize_window_target(width: u32, height: u32) -> i32, E_FAIL,
+    |o| o.resize_window_target(width, height));
 facade!(rsf_core_d3d11p_resize_borderless_target() -> u32, 0,
     |o| u32::from(o.resize_borderless_target()));
 facade!(rsf_core_d3d11p_physical_pending() -> u32, 0,

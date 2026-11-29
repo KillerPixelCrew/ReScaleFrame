@@ -70,6 +70,9 @@ pub(super) unsafe extern "C" fn rsf_d3d11p_facade_resize1(
     queues: *const Raw,
 ) -> i32 {
     if !masks.is_null() || !queues.is_null() {
+        super::log(
+            "presentation transition stage=ResizeBuffers1 per-buffer node/queue override HRESULT=0x887a0001",
+        );
         return DXGI_ERROR_INVALID_CALL;
     }
     unsafe { rsf_core_d3d11p_resize(chain, count, width, height, format, flags) }

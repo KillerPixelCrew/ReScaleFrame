@@ -130,8 +130,9 @@ pub(super) unsafe extern "C" fn wait_fence(fence: Raw, event: Raw, value: u64) -
 }
 
 pub(super) unsafe extern "C" fn signal_wait(queue: Raw, fence: Raw, event: Raw, value: u64) -> i32 {
-    if unsafe { signal_slot(queue, fence, value) } < 0 {
-        return E_FAIL;
+    let signal = unsafe { signal_slot(queue, fence, value) };
+    if signal < 0 {
+        return signal;
     }
     unsafe { wait_fence(fence, event, value) }
 }
