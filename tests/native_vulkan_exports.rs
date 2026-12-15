@@ -16,6 +16,7 @@ const EXPORTS: &[&CStr] = &[
     c"rsf_vkhost_secondary_window",
     c"rsf_vkhost_configure",
     c"rsf_vkhost_settings_get",
+    c"rsf_vkhost_render_config",
     c"rsf_vkhost_status_get",
     c"rsf_vkhost_render_begin",
     c"rsf_vkhost_capture_present",

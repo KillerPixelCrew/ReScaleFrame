@@ -2,7 +2,11 @@
 
 ## Vulkan host exports and packed depth
 
-The Windows Runtime exports all 26 functions in `native_vulkan_host.h`. The loader fixture checks them in a separate process. The VS18 Debug build with Vulkan headers and the pinned FidelityFX Vulkan headers reported `rsf_vkhost_supported() == 1`.
+The Windows Runtime exports all 27 functions in `native_vulkan_host.h`. The loader fixture checks them in a separate process. The VS18 Debug build with Vulkan headers and the pinned FidelityFX Vulkan headers reported `rsf_vkhost_supported() == 1`.
+
+Call `rsf_vkhost_render_config` with the capacity in `struct_size` to read the current temporal session's render extent, resolved backend, jitter phase count and texture LOD bias. It returns zero without modifying the record before a session opens, while its settings are stale, or during shutdown. Check the returned output extent against the next frame before using the plan. This query cannot predict the first frame's extent.
+
+Frame generation accepts both GAMEPLAY and FLIGHT when enabled in settings. The host forwards the screen class to the frame policy.
 
 Direct Vulkan SR accepts a copyable, single-sample D32S8 input. Both aspects must be shader-readable outside a render pass. The runtime copies the depth plane through a device-local buffer into R32F, restores both source aspects and retains the private resources until the command buffer retires. Each evaluation currently allocates its own image and buffer. Split FSR4 still needs R32F.
 

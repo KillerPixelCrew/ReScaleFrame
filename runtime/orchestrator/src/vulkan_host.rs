@@ -25,8 +25,8 @@ use rsf_game_sys::{
     RSF_FG_BACKEND_AUTO, RSF_FG_BACKEND_DLSS, RSF_FG_BACKEND_FSR3, RSF_FG_BACKEND_FSR4,
     RSF_FG_BACKEND_XESS, RSF_FG_OFF, RSF_FRAME_FLAG_RESET, RSF_GAME_FRAME_ABI_VERSION,
     RSF_GAME_RENDER_FINAL_SCENE, RSF_GAME_RENDER_RESET, RSF_GAME_RENDER_SR, RSF_REFLEX_OFF,
-    RSF_SCREEN_FLIGHT, RSF_SR_AUTO, RSF_SR_DLSS, RSF_SR_FSR3, RSF_SR_FSR4, RSF_SR_NONE,
-    RSF_SR_SPATIAL, RSF_SR_XESS, rsf_frame_record, rsf_game_log_fn,
+    RSF_SCREEN_FLIGHT, RSF_SCREEN_GAMEPLAY, RSF_SR_AUTO, RSF_SR_DLSS, RSF_SR_FSR3, RSF_SR_FSR4,
+    RSF_SR_NONE, RSF_SR_SPATIAL, RSF_SR_XESS, rsf_frame_record, rsf_game_log_fn,
 };
 use std::ffi::{CStr, CString, c_int, c_void};
 use std::mem::size_of_val;
@@ -77,6 +77,12 @@ fn default_settings() -> Settings {
 /// The settings whose change retires the SR session.
 fn reconstruction_key(settings: &Settings) -> (u32, u32, u32) {
     (settings.sr_backend, settings.quality, settings.dlss_preset)
+}
+
+fn fg_enabled(settings: &Settings, screen: u32) -> bool {
+    settings.fg_mode != RSF_FG_OFF
+        && settings.gameplay != 0
+        && matches!(screen, RSF_SCREEN_FLIGHT | RSF_SCREEN_GAMEPLAY)
 }
 
 fn status_header() -> Status {
@@ -613,6 +619,51 @@ unsafe extern "C" fn rsf_vkhost_configure(settings: *const Settings) -> c_int {
     1
 }
 
+// A provider may still be serving an earlier configuration while a worker prepares
+// its replacement. Only publish sampling for the requested generation.
+fn sampling_plan(state: &State, render: [u32; 2]) -> Option<rsf_game_sys::rsf_game_render_config> {
+    let output = [state.status.output_width, state.status.output_height];
+    if !state.sr_ready
+        || state.shutdown_pending
+        || state.generation != state.sr_generation
+        || render.into_iter().zip(output).any(|(r, o)| r == 0 || r > o)
+    {
+        return None;
+    }
+    Some(rsf_game_sys::rsf_game_render_config::plan(
+        true,
+        state.sr_backend,
+        output,
+        render,
+    ))
+}
+
+/// # Safety
+/// `output` is null or a writable record with its capacity in struct_size.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rsf_vkhost_render_config(
+    output: *mut rsf_game_sys::rsf_game_render_config,
+) -> c_int {
+    if !unsafe { rsf_game_sys::ffi_util::has_capacity(output) } {
+        return 0;
+    }
+    let state = state();
+    if !booted() || state.sr.is_null() || !state.sr_ready || state.shutdown_pending {
+        return 0;
+    }
+    let (mut width, mut height) = (0, 0);
+    if unsafe { rsf_core_srvk_session_plan(state.sr, &mut width, &mut height) }
+        != backend_result::OK
+    {
+        return 0;
+    }
+    let Some(plan) = sampling_plan(&state, [width, height]) else {
+        return 0;
+    };
+    unsafe { output.write(plan) };
+    1
+}
+
 /// # Safety
 /// `output` is null or writable for a settings record.
 #[unsafe(no_mangle)]
@@ -977,6 +1028,7 @@ unsafe fn render(
         session_id: pass.session_id,
         frame_id: pass.source_frame_id,
         view_id: pass.view_key as u32,
+        screen: pass.screen,
         resource_generation: pass.resource_generation,
         camera,
         frame_time_ms: camera.frame_time_seconds * 1000.0,
@@ -998,9 +1050,7 @@ unsafe fn render(
 
     // The FG outcome of this pass: no presenter on this device is not ready.
     let settings = state.settings;
-    let enabled = u32::from(
-        settings.fg_mode != 0 && settings.gameplay != 0 && pass.screen == RSF_SCREEN_FLIGHT,
-    );
+    let enabled = u32::from(fg_enabled(&settings, record.screen));
     let owner = state.presenter;
     let options = if !owner.is_null() && state.graphics.device == packet.device {
         unsafe { rsf_fgvk_enable_options(owner, enabled, settings.generated_frames) }
@@ -1573,7 +1623,70 @@ mod tests {
     use super::*;
     use creation::Adapter;
 
+    #[test]
+    fn sampling_follows_the_resolved_session_and_expires_on_reconfiguration() {
+        let mut host = State {
+            sr_ready: true,
+            sr_backend: RSF_SR_FSR3,
+            status: Status {
+                output_width: 3840,
+                output_height: 2160,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let render = [2560, 1440];
+        let plan = sampling_plan(&host, render).unwrap();
+        assert_eq!(plan.sr_backend, RSF_SR_FSR3);
+        assert_eq!(plan.checked_render_extent([3840, 2160]), Some(render));
+        assert!(plan.jitters() && plan.lod_bias < 0.0);
+        assert!(sampling_plan(&host, [0, 1440]).is_none());
+        assert!(sampling_plan(&host, [2560, 2161]).is_none());
+        host.generation += 1;
+        assert!(sampling_plan(&host, render).is_none());
+        host.sr_generation = host.generation;
+        host.shutdown_pending = true;
+        assert!(sampling_plan(&host, render).is_none());
+    }
+
+    #[test]
+    fn render_config_rejects_short_output_without_writing() {
+        let mut config = rsf_game_sys::rsf_game_render_config::request();
+        config.struct_size -= 1;
+        config.render_width = 42;
+        assert_eq!(unsafe { rsf_vkhost_render_config(&mut config) }, 0);
+        assert_eq!(config.render_width, 42);
+        assert_eq!(unsafe { rsf_vkhost_render_config(ptr::null_mut()) }, 0);
+    }
+
     const NVIDIA: u32 = 0x10de;
+
+    #[test]
+    fn presenter_accepts_only_the_two_gameplay_screen_classes() {
+        let settings = Settings {
+            fg_mode: rsf_game_sys::RSF_FG_FIXED,
+            ..default_settings()
+        };
+        for screen in 0..=RSF_SCREEN_GAMEPLAY + 1 {
+            assert_eq!(
+                fg_enabled(&settings, screen),
+                matches!(screen, RSF_SCREEN_FLIGHT | RSF_SCREEN_GAMEPLAY),
+                "screen {screen}"
+            );
+        }
+    }
+
+    #[test]
+    fn both_gameplay_classes_require_fg_mode_and_gameplay_enabled() {
+        for screen in [RSF_SCREEN_FLIGHT, RSF_SCREEN_GAMEPLAY] {
+            let mut settings = default_settings();
+            assert!(!fg_enabled(&settings, screen));
+            settings.fg_mode = rsf_game_sys::RSF_FG_AUTO;
+            assert!(fg_enabled(&settings, screen));
+            settings.gameplay = 0;
+            assert!(!fg_enabled(&settings, screen));
+        }
+    }
 
     fn resolved(state: &State, fg_backend: u32) -> u32 {
         let receipt = DeviceReceipt {

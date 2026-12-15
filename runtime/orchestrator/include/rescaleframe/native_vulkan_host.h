@@ -12,8 +12,8 @@
    admission and Auto resolution, the FG presenter that replaces the engine's primary swapchain,
    the SR session with its retirement, the frame capture and the status. The integration reports
    its device, primary window, passes and Present calls, and presents what the host returns.
-   Integrations link these entries statically with the Runtime archive; one host per process.
-   Calls are serialized by the host. */
+   Integrations can link the Runtime archive or load these entries from the Runtime DLL.
+   One host per process serializes all calls. */
 #define RSF_VKHOST_ABI_VERSION 3u
 #define RSF_VKHOST_SETTINGS_ABI_VERSION 2u
 /* rsf_vkhost_capabilities: the engine can split its graph recording (rsf_fsr4vk_handoff). */
@@ -103,6 +103,11 @@ void rsf_vkhost_secondary_window(void);
 int32_t rsf_vkhost_configure(const rsf_vkhost_settings* settings);
 /* Writes the current settings; returns booted. */
 int32_t rsf_vkhost_settings_get(rsf_vkhost_settings* settings);
+/* Set output->struct_size to the buffer capacity in bytes. Returns 1 with the active temporal
+   session's render plan, including the resolved backend, jitter phases and LOD bias.
+   Returns 0 and leaves output untouched if the host has not booted, no plan is active,
+   the plan uses stale settings or the buffer is too small. */
+int32_t rsf_vkhost_render_config(rsf_game_render_config* output);
 /* Writes the status, also when not booted; returns booted. */
 int32_t rsf_vkhost_status_get(rsf_vkhost_status* status);
 /* explicit: the engine reports submission and Present itself. */
