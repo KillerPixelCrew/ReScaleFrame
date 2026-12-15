@@ -42,11 +42,19 @@ extern "C" {
 #endif
 
 /* 2: a second feature for a layer at one to one, and its counts in the status.
-   5: setup.standard_depth. */
-#define RSF_DLSS_PIPELINE_ABI_VERSION 5u
+   5: setup.standard_depth.
+   6: RSF_DLSS_PIPELINE_PENDING from select_backend, and a start on a prepared backend serving
+      FSR1 until that backend commits.
+   7: set_quality and resize_output return RSF_DLSS_PIPELINE_PENDING for an FSR or XeSS backend. */
+#define RSF_DLSS_PIPELINE_ABI_VERSION 7u
 
 typedef int32_t rsf_dlss_pipeline_result;
 #define RSF_DLSS_PIPELINE_OK ((rsf_dlss_pipeline_result)0)
+/* Accepted and not yet in effect: the backend is being prepared away from the render thread while
+   the active one keeps serving. The status follows it: `requested_backend` names it and
+   `last_switch_result` stays PENDING until it commits (`backend` becomes it, after a frame) or is
+   refused (`last_switch_result` becomes the refusal and `backend` is unchanged). */
+#define RSF_DLSS_PIPELINE_PENDING ((rsf_dlss_pipeline_result)1)
 /* A missing argument, a short structure, or a frame whose render size is outside the range DLSS
    reported for this quality level. */
 #define RSF_DLSS_PIPELINE_ERROR_INVALID_ARGUMENT ((rsf_dlss_pipeline_result)-1)
@@ -78,7 +86,8 @@ typedef int32_t rsf_dlss_pipeline_result;
    other sink in this project: this runs inside a game's render thread, where a returned code often
    never arrives, so each line is written before the step it names rather than after it.
 
-   Called only from the thread that drives the frame. `rsf_dlss_pipeline_request_dump` and
+   Called only from the thread that drives the frame. Lines from a backend being prepared on a
+   worker thread are held and written by that thread's next pipeline call. `rsf_dlss_pipeline_request_dump` and
    `rsf_dlss_pipeline_get_status` deliberately log nothing, so the sink never has to be reentrant
    or thread safe. It is also never called at frame rate: a per-frame failure is written once and
    again only when it changes, since a frame that fails usually fails the same way on the next one
@@ -146,13 +155,8 @@ typedef struct rsf_dlss_pipeline_frame {
     uint32_t struct_size;
     uint32_t abi_version;
 
-    /* Pre-tonemap scene colour at render resolution.
-
-       Which texture this is cannot be settled from a descriptor. Ace Combat 7 allocates many full
-       resolution `R16G16B16A16_FLOAT` targets and the one temporal AA reads is distinguishable
-       only by what it is bound alongside, so the game's role table marks scene colour as a
-       candidate rather than picking one. The caller resolves that, today by taking slot 0 of the
-       bound set, and that assumption is unverified until a rendered result exists. */
+    /* Pre-tonemap scene colour at render resolution. Which texture this is cannot be settled from a
+       descriptor, so the integration identifies it at its producer; the pipeline uses it as given. */
     void* scene_color;
     void* depth;
     /* The game's own velocity target, still in its own encoding. The decode runs here; handing a
@@ -263,6 +267,15 @@ RSF_RUNTIME_API void* rsf_dlss_pipeline_layer_output(void);
 RSF_RUNTIME_API rsf_dlss_pipeline_result rsf_dlss_pipeline_start(
     void* d3d11_device, const rsf_dlss_pipeline_setup* setup);
 
+/* Start on a concrete Runtime-selected SR backend. The selected provider owns
+   hardware validation and load failures. Device ownership matches legacy start.
+   DLSS and RSF_SR_SPATIAL start in the call. The others build their pipelines on first use, which
+   can take longer than an engine lets its render thread stall, so they start on FSR1
+   (RSF_SR_SPATIAL) and are prepared as `rsf_dlss_pipeline_select_backend` prepares them: the status
+   reports the pending backend, and the caller plans each frame's render size from the status. */
+RSF_RUNTIME_API rsf_dlss_pipeline_result rsf_dlss_pipeline_start_backend(
+    void* d3d11_device, const rsf_dlss_pipeline_setup* setup, uint32_t backend);
+
 /* Run one frame: decode the motion, assemble the frame, evaluate.
    A nonzero camera.motion_scale declares decoded motion scaled into canonical
    current-minus-previous UV. The pipeline converts that to each vendor's
@@ -299,6 +312,7 @@ RSF_RUNTIME_API rsf_dlss_pipeline_result rsf_dlss_pipeline_request_dump(const ch
 RSF_RUNTIME_API rsf_dlss_pipeline_result rsf_dlss_pipeline_get_status(
     rsf_dlss_pipeline_status* status);
 
+
 /* Change the quality level while running, without tearing Streamline down.
 
    Asks DLSS for the render size this level wants at the current output, and on success the next
@@ -315,21 +329,39 @@ RSF_RUNTIME_API void rsf_dlss_pipeline_set_colour_correction(uint32_t enabled);
    band in AC7's dark linear HDR, independently of which preset a driver override selects. */
 RSF_RUNTIME_API void rsf_dlss_pipeline_set_colour_transport(uint32_t enabled);
 RSF_RUNTIME_API rsf_dlss_pipeline_result rsf_dlss_pipeline_set_sharpening(const rsf_sharpening_options*);
+/* A live DLSS preset change can return PENDING until the active frame finishes. */
 RSF_RUNTIME_API rsf_dlss_pipeline_result rsf_dlss_pipeline_set_preset(uint32_t preset);
 
+/* FSR1 changes quality in the call. Vendor quality changes follow backend preparation and can
+   return RSF_DLSS_PIPELINE_PENDING. The render size written belongs to the active context. */
 RSF_RUNTIME_API rsf_dlss_pipeline_result rsf_dlss_pipeline_set_quality(rsf_dlss_quality quality,
                                                                        uint32_t* render_width,
                                                                        uint32_t* render_height);
 
 /* Change the output extent on the graphics execution owner. Prepares the replacement texture
    and active backend before committing. Refusal preserves the current configuration. Input
-   planning is returned for the next engine-owned view; history resets on the new output. */
+   planning is returned for the next engine-owned view; history resets on the new output.
+   With a vendor backend the replacement resources can be prepared off the render thread:
+   RSF_DLSS_PIPELINE_PENDING, and the output texture and the status's output change together when
+   it commits. Until then the status reports the old output, so a caller that requires it to match
+   keeps SR out of its frames. Call again with the same size to learn the result. */
 RSF_RUNTIME_API rsf_dlss_pipeline_result rsf_dlss_pipeline_resize_output(uint32_t output_width,
     uint32_t output_height, uint32_t* render_width, uint32_t* render_height);
 
 /* Compatibility selector for the existing frame pipeline. Run at the render-thread command
    boundary. RSF_SR_DLSS through RSF_SR_XESS (sr_session.h). Refusals preserve the active backend.
-   New integrations can use sr_session.h/sr_bridge.h directly with SDK frame records. */
+   New integrations can use sr_session.h/sr_bridge.h directly with SDK frame records.
+
+   FSR1 switches in the call. Vendor switches return RSF_DLSS_PIPELINE_PENDING on a
+   free-threaded device and their graphics resources are prepared on a worker while the active
+   backend keeps evaluating every frame. The switch commits after a later
+   `rsf_dlss_pipeline_on_frame`, or inside a later call to this function for the same backend,
+   with history restarted. The render size written is the active backend's: keep rendering at the
+   size the status reports, which changes when the switch commits and not before. Asking again for
+   the backend being prepared returns PENDING without starting over; asking for another one
+   supersedes it; asking for the one whose preparation was refused at this output and quality
+   returns the refusal without trying again. A quality change or a resize while one is prepared
+   starts that preparation again for the new settings. */
 RSF_RUNTIME_API rsf_dlss_pipeline_result rsf_dlss_pipeline_select_backend(uint32_t backend,
     uint32_t* render_width, uint32_t* render_height);
 

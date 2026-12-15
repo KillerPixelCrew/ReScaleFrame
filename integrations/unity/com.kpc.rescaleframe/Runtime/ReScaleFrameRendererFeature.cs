@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #if ENABLE_UPSCALER_FRAMEWORK
 using System;
+using ReScaleFrame.Engine;
 using UnityEngine;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.RenderGraphModule;
@@ -11,7 +12,7 @@ namespace ReScaleFrame
 {
     internal sealed class ReScaleFrameFrame : ContextItem
     {
-        internal Native.Packet Packet;
+        internal Packet Packet;
         public override void Reset() { Packet = default; }
     }
 
@@ -33,7 +34,7 @@ namespace ReScaleFrame
             public override void RecordRenderGraph(RenderGraph graph, ContextContainer frameData) { }
         }
         private sealed class FinalPass : ScriptableRenderPass {
-            private sealed class Data { internal TextureHandle Color, Display; internal Native.Packet Packet; }
+            private sealed class Data { internal TextureHandle Color, Display; internal Packet Packet; }
             // This also makes URP keep post-processing output in a sampleable intermediate
             // before its final backbuffer blit and overlay UI.
             internal FinalPass() { renderPassEvent = RenderPassEvent.AfterRenderingPostProcessing; }
@@ -63,7 +64,7 @@ namespace ReScaleFrame
                             new Vector4(1, 1, 0, 0), ReScaleFrameUpscaler.CopyMaterial, 2);
                         source = display;
                         context.cmd.SetRenderTarget(source.nameID);
-                        var packet = data.Packet; packet.Flags = 2 | 8;
+                        var packet = data.Packet; packet.Flags = PacketFlags.Probe | PacketFlags.Hudless;
                         ReScaleFrameRuntime.CompletedFrame(packet);
                         packet.Color = source.rt != null ? source.rt.GetNativeTexturePtr() : IntPtr.Zero;
                         packet.Depth = packet.Motion = packet.Output = IntPtr.Zero;

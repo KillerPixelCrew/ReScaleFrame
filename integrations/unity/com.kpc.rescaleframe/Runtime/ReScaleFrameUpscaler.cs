@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #if ENABLE_UPSCALER_FRAMEWORK
 using System;
+using ReScaleFrame.Engine;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
@@ -29,7 +30,7 @@ namespace ReScaleFrame
         }
         private sealed class PassData {
             internal TextureHandle Color, Depth, Motion, Output, PreparedColor, PreparedDepth, Encoded, Spatial;
-            internal Native.Packet Packet;
+            internal Packet Packet;
             internal bool Fsr1;
             internal float Sharpness;
         }
@@ -99,12 +100,12 @@ namespace ReScaleFrame
             Matrix4x4 view = camera.GetViewMatrix(), vp = projection * view;
             bool reset = io.resetHistory || history.Frame != Time.frameCount - 1 || history.Generation != config.Generation;
             Matrix4x4 previous = reset ? vp : history.PreviousVP;
-            var packet = new Native.Packet {
-                Size = Native.PacketSize, Version = 2, Session = Native.Bridge.Session,
+            var packet = new Packet {
+                Size = Native.PacketSize, Version = UnityBridgeAbi.BridgeVersion, Session = Native.Bridge.Session,
                 Frame = Native.FrameId, View = EntityId.ToULong(camera.camera.GetEntityId()), Generation = config.Generation,
-                Flags = (reset ? 1u : 0u) | (config.Enabled == 0 ? 2u : 0u),
-                Camera = new Native.CameraFrame {
-                    Size = Native.CameraSize, Version = 1, Projection = projection, InverseProjection = projection.inverse,
+                Flags = (reset ? PacketFlags.Reset : 0u) | (config.Enabled == 0 ? PacketFlags.Probe : 0u),
+                Camera = new CameraFrame {
+                    Size = Native.CameraSize, Version = UnityBridgeAbi.CameraFrameVersion, Projection = projection, InverseProjection = projection.inverse,
                     ViewToWorld = view.inverse, WorldToView = view, ClipToPrevious = previous * vp.inverse,
                     Jitter = io.subpixelJitter, PreviousJitter = reset ? io.subpixelJitter : history.PreviousJitter,
                     RenderWidth = (uint)io.preUpscaleResolution.x, RenderHeight = (uint)io.preUpscaleResolution.y,

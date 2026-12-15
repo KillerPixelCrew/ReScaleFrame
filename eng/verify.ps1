@@ -3,18 +3,14 @@
 # silently picking whichever studio is installed.
 param(
     [ValidateSet('Debug', 'Release')][string]$Configuration = 'Debug',
-    [switch]$VS2026
+    [switch]$VS2026,
+    [switch]$Device,
+    [string]$VendorRoot
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $repoRoot = Split-Path -Parent $PSScriptRoot
-
-function Invoke-Checked([string]$Program, [string[]]$Arguments) {
-    & $Program @Arguments
-    if ($LASTEXITCODE -ne 0) {
-        throw "$Program failed with exit code $LASTEXITCODE"
-    }
-}
+. (Join-Path $PSScriptRoot 'common.ps1')
 
 Push-Location -LiteralPath $repoRoot
 try {
@@ -30,7 +26,18 @@ try {
     Invoke-Checked cmake @('--build', '--preset', $preset)
     Invoke-Checked ctest @('--preset', $preset)
     Invoke-Checked cargo @('fmt', '--all', '--', '--check')
+    # The committed bindings drift silently from their headers without this. It needs bindgen-cli 0.72.1;
+    # the vendor-header generators take their SDK checkouts as arguments and are run by hand with --check.
+    if (Get-Command bindgen -ErrorAction SilentlyContinue) {
+        Invoke-Checked python @('-I', 'tools/generate-rust-bindings.py', '--check')
+    }
+    # Features are additive. The default pass lints the not(feature) code; the all-features pass lints
+    # the shipping plugin entries (native-entry, mono-plugin) and every fixture feature.
     Invoke-Checked cargo @('clippy', '--workspace', '--all-targets', '--locked', '--', '-D', 'warnings')
+    Invoke-Checked cargo @('clippy', '--workspace', '--all-targets', '--all-features', '--locked', '--', '-D', 'warnings')
+    if ($Device) {
+        & (Join-Path $PSScriptRoot 'verify-device.ps1') -Configuration $Configuration -VS2026:$VS2026 -VendorRoot $VendorRoot
+    }
 }
 finally {
     Pop-Location

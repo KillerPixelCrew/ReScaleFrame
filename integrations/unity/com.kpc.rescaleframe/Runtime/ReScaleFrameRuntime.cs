@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
+using ReScaleFrame.Engine;
 using UnityEngine;
 using UnityEngine.LowLevel;
 using UnityEngine.PlayerLoop;
@@ -23,7 +24,7 @@ namespace ReScaleFrame
         private static Native.Settings rejected;
         private static ReScaleFrameOptions active;
         private static RenderTexture editorTarget, composedCopy;
-        private static Native.Packet completedFrame;
+        private static Packet completedFrame;
         private static ulong submittedFrame;
         private static bool previewVisible;
         private static double fpsEpoch;
@@ -87,10 +88,10 @@ namespace ReScaleFrame
             if (Native.HasPreviewApi) Native.rsfu_preview_region(Mathf.RoundToInt(pixels.x), Mathf.RoundToInt(pixels.y),
                 Mathf.RoundToInt(pixels.width), Mathf.RoundToInt(pixels.height), previewVisible ? 1u : 0u);
         }
-        internal static void CompletedFrame(Native.Packet packet) { completedFrame = packet; }
+        internal static void CompletedFrame(Packet packet) { completedFrame = packet; }
         internal static void PresentCompletedFrame() {
             if (!ready || completedFrame.Frame != Native.FrameId || submittedFrame == completedFrame.Frame) return;
-            var packet = completedFrame; packet.Flags = 2 | 4;
+            var packet = completedFrame; packet.Flags = PacketFlags.Probe | PacketFlags.Window;
             packet.Color = packet.Depth = packet.Motion = packet.Output = IntPtr.Zero;
             var commands = CommandBufferPool.Get("ReScaleFrame completed frame");
             if (Application.isEditor) {
@@ -147,7 +148,10 @@ namespace ReScaleFrame
             if ((kinds & ~7u) != 0) throw new ArgumentOutOfRangeException(nameof(kinds));
             if (ready) Native.rsfu_input(Native.FrameId, kinds);
         }
-        private static void End() { if (ready && (!Application.isEditor || previewVisible)) { Native.Cpu(3, Native.FrameId); Native.Cpu(4, Native.FrameId); } }
+        // The simulation ends after PreLateUpdate; the frame ends after PostLateUpdate, once the
+        // main thread has recorded and queued its rendering.
+        private static void Simulated() { if (ready && (!Application.isEditor || previewVisible)) Native.Cpu(3, Native.FrameId); }
+        private static void Finished() { if (ready && (!Application.isEditor || previewVisible)) Native.Cpu(4, Native.FrameId); }
         private static void ReceivedLegacy() {
 #if ENABLE_LEGACY_INPUT_MANAGER && !ENABLE_INPUT_SYSTEM
             if (!ready) return;
@@ -164,7 +168,7 @@ namespace ReScaleFrame
 #endif
         }
         private static void InstallLoop() {
-            Engine.InputLoop.Install(Begin, ReceivedLegacy, End);
+            Engine.InputLoop.Install(Begin, ReceivedLegacy, Simulated, Finished);
         }
         private static void RemoveLoop() { Engine.InputLoop.Clear(); }
         public static void Stop() {

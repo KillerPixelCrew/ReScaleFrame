@@ -1,5 +1,141 @@
 # Red Dead Redemption 2 renderer research
 
+## Live SR quality and backend plans without ScriptHook, 28 November 2026
+
+Question: the render size stayed 1485x928 because the input carrier is pinned to `SRQuality` at
+start and a live change was driven only from ScriptHook's game fiber, which the user does not
+have. How does the game itself apply a graphics change at run time, and which of our hooks can
+drive it? Method: targeted Capstone disassembly of the decrypted dump
+`dumps/rdr2-20261025-dx12/RDR2.exe.dump` (RVA equal to file offset, SizeOfImage 0x7397600, imports
+resolved in its sidecar) around the known sites, plus the user's run log for thread identity.
+The REA MCP server was disconnected in this session; a Ghidra import of the whole image was not
+run because the brief excludes multi-GB jobs. Static evidence only; no game run.
+
+Observed in the game's code:
+
+- The settings manager's per-frame tick `+2c8976c` (unique pattern, now site "settings tick")
+  enters `EnterCriticalSection(manager+3b8)` (helper `+25a1658`, import slot `0x6032208`) and
+  leaves through `+25a5694` (`LeaveCriticalSection`, `0x6032210`). Inside it dispatches on the
+  stage at `manager+2c8`: stage 8 calls the reconfiguration `+2c7e8f4` when `+2c7a3f0` reports
+  idle; 7 and 9 wait; 10 is the running state; 1 to 6 are load/save/apply steps.
+- `+2c7e8f4` sets stage 9, calls manager virtual `+20` and `+60` (the renderer reset request),
+  then `+2c69c68(5)`. It returns at once when the stage is already 9.
+- The game's own apply of pending settings `+2c66508` refuses stages in bitmask `0x177`
+  (0, 1, 2, 4, 5, 6, 8), compares active (`+8`) with pending (`+b8`), and sets stage 8 when
+  `+2c7cda8` says the change needs a graphics restart. Two menu handlers (`+23201c`,
+  `+23b830`) call it with the global manager and without taking the lock.
+- The game's frame function `+160eec` calls the SIMULATION_START marker (`+16544c`, marker 0),
+  then the Reflex sleep `+2687fb4` (our latency-sleep hook), then its updates. The run log
+  records marker 0 on the game's update thread (42452), not the present thread (15668) or the
+  device thread (38420).
+- Re-verified for the previous fix: `rdr2_Present_D3D12` (`+26df760`) calls `marker(4)` at
+  `+26df937`, `IDXGISwapChain::Present` (vtable `+40`) at `+26df94c`, then `marker(5)` and
+  `marker(3)`.
+
+What ScriptHook supplied: only a periodic caller on a game thread. Its fiber called the same
+pin-pending and `+2c7e8f4` sequence the adapter still uses, without the lock. Which thread the
+manager tick and the menu run on is not established; the adapter does not need it. It takes the
+manager's own lock with `TryEnterCriticalSection` (never waiting, so a tick blocked on the
+renderer cannot deadlock our caller), skips a section the engine has not initialized (zero
+DebugInfo, which the tick also checks), and acts only outside the stages the game's apply
+refuses and stage 9.
+
+Implementation: the game plugin's latency-sleep hook calls the ASI's `rsf_rdr2_asi_frame`
+export once per game frame. The ASI owns the engine-settings hooks but shares the archive with
+separate statics, so the call crosses modules by export, as `rsf_rdr2_asi_sites` does. Every
+250 ms it reads the Runtime's saved settings (`rsf_render_settings_get`). On a quality change it
+pins the pending owner and requests the reconfiguration under the lock. The ScriptHook fiber no
+longer polls quality; it keeps only the input guard.
+
+Backend plans: before each SR evaluation the plugin reads the core's `render_config`. When the core
+has no plan for the output (first frame, or after a backend or quality change), it sends a
+RECONFIGURE pass (backoff 1 s up to 8 s) and publishes the result through
+`rsf_rdr2_asi_render_plan`. A plan published unchanged for 500 ms is accepted when the
+reconfiguration is requested. From then on the DLSS optimal-table hook (`+26f5270`) writes the
+plan into every optimal/minimum/maximum pair, which allocation and NGX feature creation read,
+as Native's 1:1 already did. The FSR2 dimension hook (`+26ecc3c`) does the same. A withdrawn plan
+(SR off) returns the engine to its table; a quality change drops the plan until the core plans
+the new quality. The settle window keeps a plan read in the frame before the core noticed a
+settings change from resizing the game. A plan-only RECONFIGURE pass no longer changes the
+host's on-change "SR host dispatch" line.
+
+Assumed, to check in a game run: that the engine's reset re-reads the optimal table (shown for
+Native, inferred for other extents), and that NGX accepts a non-table extent such as XeSS's in
+its Balanced mode. With XeSS Balanced selected a run must show `Native renderer render plan
+backend=5 quality=2 WxH -> 2560x1600` (about 1506x941 at XeSS's 1.7 ratio; the exact extent is
+XeSS's), then `RDR2 quality request=2 plan=WxH: ... native graphics
+reconfiguration requested`, then `RDR2 renderer dimensions refreshed: ... input=WxH` and
+`Native renderer SR context backend=5 quality=2 input=WxH`. An overlay quality change must
+log a `quality request` with `plan=engine table` within about a second. Without the settings tick
+site the log names that refusal once (`RDR2 SR quality and backend plans cannot change while the
+game runs: ...`).
+
+## Overlay present, neither SR nor FG active, 28 November 2026
+
+Question: the user's run showed the RSF overlay but no visible SR or FG. Evidence is the last
+session of `ReScaleFrame/rdr2.log` (from `RDR2 ASI entry started` at tick 251642406; Runtime
+26.11, ASI/plugin 25.11, ScriptHook not installed, `[RDR2] SRQuality=2`). Source review only;
+no game run was made for this note.
+
+**DLSS SR returns NOT_READY every frame (confirmed from source and log).** SR context backend 1
+evaluated at frame 1608 with result -8 and the result never changed until backend 2 replaced it
+at frame 3780. The host logs evaluation and dispatch results only on change, and
+`Normalized motion samples` lines (one per diagnostic evaluation) continue through frame 5043,
+so DLSS was retried every frame, not parked. FG had already selected DLSS-G, so the SR context
+borrowed that Streamline host (`Route::Shared`) and asked it for the token of the SR record's
+frame (`rsf_streamline_host_token`). Only the CPU latency owner mints those tokens, keyed by its
+source frame; a frame it never minted, or already retired or aborted, has none, and the shared
+route returned NOT_READY without saying why. The last C++ build (9f372329
+`dlss_native12.cpp:253`) had the same exact lookup, so this is not a port regression. Which
+of RDR2's frames lacked a token is not measured. Correction: DLSS SR on a shared host now
+evaluates on the source frame's own token, else on the newest live token of the host (SR's
+constants and tags live on its own viewport), and names both cases once in the log.
+
+**Non-DLSS SR replaced the game's output; the input size followed the saved quality
+(confirmed from source).** `sr12.rs` copies the accepted output into the game's DLSS output
+resource and the adapter returns NGX success without the native call. Dispatch result 0 was
+logged once at frame 3780 and never changed, so every later dispatch was accepted. The input
+carrier is pinned from `[RDR2] SRQuality` at start (`DLSS=4->3 quality=1->1` is selector index 3,
+RAGE Balanced mode 1, for RSF quality 2), and 1485x928 is Balanced at 2560x1600. Live quality
+changes need ScriptHook's game fiber (`script_input.rs`), which was absent; the adapter said only
+that the input guard was unavailable. The same Balanced input upscaled by another vendor looks
+close to the game's own DLSS, which matches the report. Correction: that log line now states that
+quality changes apply at the next start and the quality in use. Superseded the same day: quality
+and backend plans now apply live without ScriptHook (section above).
+
+**No window pass ever reached FG (confirmed from log; the marker order is inferred).** Every
+`Native renderer FG` row has source 0 and view 0, so the presented buffer's window slot was
+never filled; reason 2 is `RSF_NATIVE_FG_REASON_NOT_PREPARED`. The render host logs its first
+eight window passes (`Native renderer scene/Present frame=`) unconditionally, and the session
+has none. The Rust port (abe09446) captured a receipt in the DXGI Present observer after
+Present returned and consumed it at RAGE marker 4, which it named PRESENT_END. The wrapper at
+`+26d4674` forwards the NV marker numbering: the present path emits 4, 5, 3 (PRESENT_START,
+PRESENT_END, RENDERSUBMIT_END; seen in this log and in the static review above). Marker 4
+therefore precedes Present and always consumed the previous frame's receipt, whose buffer never
+equals the current scene's. The C++ adapter (9f372329 `scene_boundary.cpp` `marker`) published
+the window at marker 4 against `GetCurrentBackBufferIndex`, before Present, which is when the
+presentation owner pairs a window with its Present. Correction: the adapter publishes at
+PRESENT_START again and names each withheld window once (no accepted SR for the frame, scene
+blit unmatched, older swapchain generation, different buffer).
+
+The `render-owner` failure (`result=-8 detail=0x1`) is `native_fg_cpu.rs` `start_render_marker`
+finding its ledger frame already failed when render began; detail 1 is that fixed case, and the
+stage is logged once per process. What failed frame 3780 earlier is not in the log. The FG row's
+`cpu`/`simulation` columns described CPU slot 0, not a real frame, because source was 0. The
+row now carries `missing=`, the first absent admission fact (window, inputs, submission,
+slot-busy, present-buffer, or the CPU gap: begin, generation, unpaced, failed, latency, facts,
+simulation, substitute-input), logged whenever it changes.
+
+Audit follow-ups: F9/D4 (every sourced frame reported as gameplay) and F10 (masks) are
+correctness work but do not keep FG off; F14 is the D3D11 native-present path and does not
+apply to this D3D12 bridge session. None of them is this gap.
+
+A run with these builds must show: `DLSS SR frame ... evaluating on the newest live frame token`
+at most once, then `Native renderer RSF SR evaluation result=0` with backend 1 and no
+`RDR2 native DLSS fallback`; `Native renderer scene/Present frame=... submitted=1
+surface_match=1`; FG rows with `source` non-zero and `missing=none` once generation runs, or the
+named missing fact and any `RDR2 window pass withheld` line if it does not.
+
 ## Runtime quality presets and shared overlay, 26 October 2026
 
 **Implemented and game-tested:** DLAA/Native, Quality, Balanced, Performance and Ultra Performance
@@ -35,7 +171,7 @@ The host chooses its backend quality from actual consumed dimensions, so it does
 a new vendor mode against old inputs while a change is pending. Brief native fallback while
 old submitted slots retire was observed, followed by accepted resized RSF output.
 
-New guarded entries (all exact1491.50; complete guard arrays remain in engine_settings.cpp):
+New guarded entries (all exact1491.50; complete guard arrays are in `games/rdr2/src/layout.rs`, module `asi`):
 
 | RVA | Purpose | Expected entry bytes |
 | --- | --- | --- |
@@ -1194,3 +1330,123 @@ advancing source frames. The dispatch detour now routes every caller and names t
 because a forwarding hook on the import slot would not return into `RDR2.exe`; that case was not
 observed. A menu-only run shows context creation without dispatch, which explains a session
 with an FSR2 carrier but no SR line. Image quality on Intel is not assessed.
+
+## Site discovery instead of build 13773296, 24 November 2026
+
+Question: can the ASI and the game plugin find every RDR2.exe site without accepting only Steam
+build 13773296, so an update that moves code keeps working and a real change still refuses?
+
+Approach: `games/rdr2/src/discovery.rs` holds one byte pattern per site, unique in the
+executable sections, with rel32 branches and RIP displacements as `??`. The ASI (ForceD3D12 at
+attach) copies the decrypted code sections of the loaded image once (unreadable pages stay zero)
+and resolves every pattern in one pass with the `rsf_game_sys::signature` scanner; the plugin takes
+that table (see the 25 November correction below). Each site's pattern is matched again in live
+memory before it is hooked, patched or called. The PE timestamp, SizeOfImage and file SHA-256 are
+logged and gate nothing; detection matches `RDR2.exe` by name. A missing, ambiguous or changed
+site refuses with its name ("RDR2 native sites refused: site 'scene blit' was not found."), and
+ForceD3D12, the settings hooks, the SR hooks and the scene producer refuse as they did for a
+foreign build.
+
+How the patterns were found: the code is encrypted on disk, so `tools/derive-site-patterns.py
+--mapped` ran on `dumps/rdr2-20261025/RDR2.exe.dump` (RVA equals offset, same PE timestamp as the
+installed executable). It grew the shortest unique pattern from each recorded RVA, or for a global
+from an instruction that addresses it. Three functions whose entries would need long,
+function-crossing patterns (latency mode, settings manager accessor, settings owner) are found
+through a distinctive call and their entries are checked separately.
+
+| Kind | Sites | How found |
+| --- | --- | --- |
+| Hooked or called entries | DLSS evaluate, queue pop, scene blit, frame marker, postfx output, latency sleep, Social Club dispatcher, seven settings hooks, settings find | pattern at the entry |
+| Through a call | latency mode, settings manager, settings owner | rel32 target of the call, entry pattern checked |
+| Return addresses | three postfx output calls, scene blit call, queue submit call, FSR2 wrapper call | pattern at the call; site = call + 5 |
+| API parameter | 4 reads, 1 global | each read matched at the site; all four must address the same global |
+| Globals | swapchain, TLS index, frame counter and pointer, frame time, render input/output sizes, renderer table | RIP-relative operand of a using instruction |
+| FSR2 import | 1 | `ffx_fsr2_api_x64.dll!ffxFsr2ContextDispatch` IAT slot from the import directory |
+| Native-texture accessor | 1 | renderer table + 0x318 (slot 99, documented offset), checked as `mov rax,[rdx+48]; ret` |
+| Research probes | camera FSR/DLSS upscale, settings bind/read, D3D12 result check | pattern at the entry, only with the `research` feature |
+
+The texture accessor's table: the earlier note named it "vtable+248". The pointer to `+26b4250`
+sits at `+362b4e8`, 0xf8 past `+362b3f0`, but no instruction addresses `+362b3f0`. The contiguous
+table of code pointers starts at `+362b1d0`, which one instruction loads (`lea rax,[rip+...]` at
+`+269a8b4`, followed by the store of the table into the object), so discovery uses that table and
+slot offset 0x318.
+
+Other modules: `ffx_fsr2_api_x64.dll` is now used through its two exports and their entry bytes
+only; its PE timestamp, image size and export RVAs no longer gate. `SocialClubD3D12Renderer.dll`'s
+frame entry and external-command-list gate are discovered in that module when the dispatcher
+first sees it. The gate pattern fixes `cmp byte [rcx+40C],0`, which the relay repeats, and the
+relay resumes at gate + 7.
+
+Evidence: `discovery::tests::every_site_resolves_in_the_decrypted_executable` (dump from
+`RSF_RDR2_DUMP` or the repository's `dumps/`, skipped without one) resolves all sites, with and
+without the `research` feature, to the RVAs recorded for 1.0.1491.50. It checks every entry
+pattern at its site, that the three postfx calls target the discovered output, and that the
+installed RDR2.exe is the dump's build. `social_club_sites_resolve_in_the_installed_renderer`
+finds `+4b70` and `+4b89` in the installed 2.4.0.240 renderer.
+
+Correction, 25 November 2026: the first game run refused at prepare ("site 'Social Club
+dispatcher' was not found", result -5) although the ASI had resolved every site. The plugin
+DLL has its own copy of the discovery table and scanned live code, but the ASI had by then
+replaced the first bytes of the seven settings entries and the Social Club dispatcher with
+MinHook's `jmp`, so their patterns no longer matched. The plugin now takes the ASI's table
+through the ASI's `rsf_rdr2_asi_sites` export (module definition `src/asi.def`) when its length
+equals the plugin's site list, and scans only without an ASI. `discovery::tests::
+the_plugin_takes_the_asi_table_over_hooked_entries` overwrites the eight hooked entries of the
+dump with a `jmp rel32`, shows the scan refusing by name, and checks the exported table and the
+plugin's verification of the sites it hooks itself.
+
+Social Club 2.4.0.302 (25 November 2026): the installed `SocialClubD3D12Renderer.dll` (PE size
+205,944 bytes, installed 4 November) has no `+4b70`/`+4b89` shape, so the backbuffer fix refuses
+by name ("site 'Social Club frame entry' was not found"). Read from disk with
+`tools/derive-site-patterns.py`'s image loader and capstone: the renderer interface vtable
+(`.rdata` +1f8b8: slot 0x20 initialize at `+4d50`, slot 0x48 at `+56a0`) now holds a frame
+function that reads the mode at `[rcx+1a0]`, takes the external command list in r8 (`mov rbp,r8`),
+returns early for mode 2 without a non-null rdx, then **unconditionally** loads the swapchain from
+`[rcx+10]` and calls `[rax+120]` (`IDXGISwapChain3::GetCurrentBackBufferIndex`) at `+56e9`, the
+only such call in the module. There is no `cmp byte [rcx+40c],0` selector, no index argument (r9
+and the stack argument are never read) and the swapchain is no longer at `+20`. That equals the
+2.4.0.240 behaviour with `+40c` set, the case run T measured as supplied index 1 against current
+index 0; the old gate cannot repair it because the game's index no longer reaches this function.
+Only 2.4.0.302 is installed here; no 2.4.0.240 copy exists to cross-check.
+
+Static follow-up on a 2.4.0.302 replacement for the gate (no code was written; the evidence stops
+short). Established from the installed files and the decrypted RDR2 dump:
+
+- RDR2's dispatcher (`RDR2+27f09e8`) passes nothing to Social Club: it tests `[this+8]` and calls
+  `(*[this+8])->vtable[1]()` with no arguments. Any index therefore reaches Social Club through a
+  callback Social Club makes into the game, not through the dispatcher.
+- The renderer object has no index state: the only writers in its vtable are the mode setters
+  (`+59f0` exchanges `[rcx+1a0]`, `+5a30` stores a byte at `[rcx+1a4]`, both only when
+  `[rcx+1bc]` is set), `+4b10` and `+4d50` are initializers, and `+56a0` reads no index
+  argument. So the single `call [rax+120]` at `+56e9` is the only place the index is chosen, and
+  a substitute value would have to come from RDR2 itself.
+- In socialclub.dll 2.4.0.302 the call into renderer slot `+48` sits in a command interpreter
+  (`+1e4888`, switch on the command byte at `[node+10]`) that passes `rdx = [node+8] + base` and
+  `r8` = the interpreter's own third argument, or zero when a process-wide byte is not one. So
+  the list reaches the renderer as r8; no index travels with it.
+
+Not established, and needed before a substitution can be built: (1) which socialclub.dll
+function receives the game's command list for external mode and whether it still calls the game's
+index callback (the 2.4.0.240 caller at `+d9390` read the list and index through game callbacks at
+vtable `+50` and `+58`); (2) RDR2's implementation of that index callback, that is the field or
+function holding the recording index at the moment the renderer runs, which is what a hook at
+`+56e9` would return; (3) whether that value is the same one the 2.4.0.240 relay used (run T saw
+supplied 1 against current 0). Without (2) a hook at `+56e9` has nothing correct to return.
+
+Startup cost and the loader lock: ForceD3D12 at ASI attach is the first owner that needs a site,
+so discovery runs in `DllMain` (`rsf_rdr2_asi_process_attach` -> `attach` -> `force_d3d12` ->
+`discovery::admit`) while the loader lock is held. Measured on the dump in a release build, it takes
+12 ms to copy the 73.6 MB of executable sections and about 100 ms to scan them, about 0.11 s in
+total. It only reads its own process (ReadProcessMemory) and computes; it neither waits on another
+thread nor loads a module, so it cannot deadlock. It delays other threads' module loads for that
+time. The previous exact-build attach already created and enabled MinHook hooks under the same
+lock. It cannot move: the ASI loader loads ASIs from inside the CRT's `GetSystemTimeAsFileTime`
+call, before `WinMain`, and the API parameter write and the settings hooks must be in place
+before the engine's settings load reads them. A worker thread cannot start until the lock is
+released and would then race the main thread to settings load, and `DllMain` cannot wait on it.
+Running later on the main thread would need a call between the loader's return and `WinMain`, but
+the entry point is Arxan-obfuscated (it jumps into the encrypted second `.text`), so none can be
+named without a game run.
+Uncertainty: discovery has not yet run in the game. The live copy of the decrypted sections at ASI
+attach and prepare, and every hook at a discovered address, need a game run. Patterns derived from
+one build are untested across an update until one ships.
