@@ -1,5 +1,13 @@
 # Implementation tracker
 
+## Vulkan host exports and packed depth
+
+The Windows Runtime exports all 26 functions in `native_vulkan_host.h`. The loader fixture checks them in a separate process. The VS18 Debug build with Vulkan headers and the pinned FidelityFX Vulkan headers reported `rsf_vkhost_supported() == 1`.
+
+Direct Vulkan SR accepts a copyable, single-sample D32S8 input. Both aspects must be shader-readable outside a render pass. The runtime copies the depth plane through a device-local buffer into R32F, restores both source aspects and retains the private resources until the command buffer retires. Each evaluation currently allocates its own image and buffer. Split FSR4 still needs R32F.
+
+The manual `cargo test --locked -p rsf-orchestrator --lib depth_device_roundtrip -- --ignored --nocapture` check on an RTX 5080 matched all 703 float samples of a 37×19 depth clear with nonzero stencil. This checks GPU transfer and layout handling. A live engine SR evaluation and provider output check remain open.
+
 Steam recorded native access violations in the 29 November Skyrim and Fallout 4 sessions. The shared D3D11 shader snapshot now owns only counted class instances. SR can acquire its own graphics token after a pacing refusal. Both adapters trace native cleanup, and the shared runtime records native fault PCs and stacks. COM, token, rollback and exception-dispatch fixtures passed. Gameplay acceptance is pending. [Fault and refusal investigation](research/bethesda-first-world-av-20261129.md)
 
 The [November 29 Drag'n Wash investigation](research/drag-n-wash-20261129-run.md) reproduced non-finite skin motion, an asynchronous SR plan handoff and the player’s fatal Present HRESULT. Device tests covered skin motion and 15 temporal SR configurations. Fakes covered overlapping D3D12 mode changes with four FG providers. The [Streamline checklist results](research/drag-n-wash-streamline-checklists-20261129.md) distinguish those checks from player acceptance, which remains open.

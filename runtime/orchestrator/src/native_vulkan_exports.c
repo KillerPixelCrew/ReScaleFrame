@@ -4,8 +4,37 @@
    keeps the unit from being empty (C4206 under /WX). */
 #include <rescaleframe/native_latency_vulkan.h>
 #include <rescaleframe/native_streamline_vulkan.h>
+#include <rescaleframe/native_vulkan_host.h>
 #include <rescaleframe/native_xess_vulkan_requirements.h>
 #include "rust_export.h"
+
+/* vulkan_host.rs */
+RSF_EXPORT(rsf_vkhost_supported)
+RSF_EXPORT(rsf_vkhost_capabilities)
+RSF_EXPORT(rsf_vkhost_boot)
+RSF_EXPORT(rsf_vkhost_booted)
+RSF_EXPORT(rsf_vkhost_resolver)
+RSF_EXPORT(rsf_vkhost_window)
+RSF_EXPORT(rsf_vkhost_secondary_window)
+RSF_EXPORT(rsf_vkhost_configure)
+RSF_EXPORT(rsf_vkhost_settings_get)
+RSF_EXPORT(rsf_vkhost_status_get)
+RSF_EXPORT(rsf_vkhost_render_begin)
+RSF_EXPORT(rsf_vkhost_capture_present)
+RSF_EXPORT(rsf_vkhost_shutdown)
+RSF_EXPORT(rsf_vkhost_create)
+RSF_EXPORT(rsf_vkhost_capture_setup)
+RSF_EXPORT(rsf_vkhost_capture_release)
+RSF_EXPORT(rsf_vkhost_images)
+RSF_EXPORT(rsf_vkhost_image_layout)
+RSF_EXPORT(rsf_vkhost_acquire)
+RSF_EXPORT(rsf_vkhost_present)
+RSF_EXPORT(rsf_vkhost_recording_begin)
+RSF_EXPORT(rsf_vkhost_submitted)
+RSF_EXPORT(rsf_vkhost_destroy)
+RSF_EXPORT(rsf_vkhost_drain)
+RSF_EXPORT(rsf_vkhost_render)
+RSF_EXPORT(rsf_vkhost_render_handoff)
 
 /* vulkan_latency.rs */
 RSF_EXPORT(rsf_latencyvk_initialize)

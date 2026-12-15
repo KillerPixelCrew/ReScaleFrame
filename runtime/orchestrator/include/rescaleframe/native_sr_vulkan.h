@@ -26,7 +26,7 @@ typedef struct rsf_srvk_image {
     void* device;
     uint64_t image;
     uint32_t format, width, height, layout;
-    /* Nonzero promises VK_IMAGE_USAGE_TRANSFER_SRC_BIT for opt-in readback. */
+    /* Nonzero promises VK_IMAGE_USAGE_TRANSFER_SRC_BIT for readback or depth extraction. */
     uint32_t copy_source;
 } rsf_srvk_image;
 
@@ -69,8 +69,12 @@ RSF_RUNTIME_API rsf_backend_result rsf_srvk_plan(const rsf_srvk*, uint32_t* widt
 /* DLSS model request, applied on subsequent evaluations. The owner serializes
    calls and drains referencing GPU work before changing a live model. */
 RSF_RUNTIME_API rsf_backend_result rsf_srvk_dlss_preset(rsf_srvk*, uint32_t preset);
-/* Inputs: SHADER_READ_ONLY_OPTIMAL. Engine output: TRANSFER_DST_OPTIMAL. SDK
-   output is private and reaches the engine only after an accepted dispatch.
+/* Inputs: SHADER_READ_ONLY_OPTIMAL. Engine output: TRANSFER_DST_OPTIMAL.
+   The direct SR path also accepts single-sample D32_SFLOAT_S8_UINT depth with
+   copy_source set and both aspects in the input layout, outside a render pass.
+   The runtime copies only depth to a private R32_SFLOAT image and restores
+   the source layout. The split FSR4 handoff still requires R32_SFLOAT.
+   SDK output is private and reaches the engine only after an accepted dispatch.
    The owner serializes calls, leases images until GPU completion, and submits
    command buffers in recording order, including this buffer on failure, or
    retires the context instead of reuse.

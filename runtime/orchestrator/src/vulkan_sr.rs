@@ -30,6 +30,7 @@ pub(super) const RG16_FLOAT: u32 = vk::Format::R16G16_SFLOAT.as_raw() as u32;
 pub(super) const RGBA16_FLOAT: u32 = vk::Format::R16G16B16A16_SFLOAT.as_raw() as u32;
 pub(super) const R32_FLOAT: u32 = vk::Format::R32_SFLOAT.as_raw() as u32;
 const D32_FLOAT: u32 = vk::Format::D32_SFLOAT.as_raw() as u32;
+const D32_S8: u32 = vk::Format::D32_SFLOAT_S8_UINT.as_raw() as u32;
 pub(super) const SHADER_READ: u32 = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL.as_raw() as u32;
 pub(super) const TRANSFER_DST: u32 = vk::ImageLayout::TRANSFER_DST_OPTIMAL.as_raw() as u32;
 pub(super) const GENERAL: u32 = vk::ImageLayout::GENERAL.as_raw() as u32;
@@ -222,8 +223,9 @@ unsafe fn frame_admit(setup: &Setup, frame: &Frame, planned: [u32; 2]) -> i32 {
             device,
             render,
             SHADER_READ,
-            &[D32_FLOAT, R32_FLOAT],
+            &[D32_FLOAT, R32_FLOAT, D32_S8],
         )
+        || (frame.depth.format == D32_S8 && frame.depth.copy_source == 0)
         || !valid_image(&frame.motion, device, render, SHADER_READ, &[RG16_FLOAT])
         || !valid_image(&frame.output, device, output, TRANSFER_DST, &[RGBA16_FLOAT])
         || [
@@ -859,6 +861,7 @@ struct Owner {
     platform: &'static Platform,
     backend: Backend,
     render: [u32; 2],
+    depth_copies: HashMap<usize, Vec<depth_storage::Storage>>,
 }
 
 impl Owner {
@@ -897,6 +900,7 @@ impl Owner {
             platform,
             backend,
             render,
+            depth_copies: HashMap::new(),
         };
         result
             .map(|(backend, render)| wrap(backend, render))
@@ -938,6 +942,7 @@ pub(super) fn finish_dlss(
         platform,
         render,
         backend: Backend::Dlss(owner),
+        depth_copies: HashMap::new(),
     }))
     .cast())
 }
@@ -1006,7 +1011,7 @@ unsafe extern "C" fn rsf_srvk_evaluate(
     if owner.is_null() || commands.is_null() {
         return INVALID_ARGUMENT;
     }
-    let frame = match unsafe { normalize_frame(frame) } {
+    let mut frame = match unsafe { normalize_frame(frame) } {
         Ok(frame) => frame,
         Err(error) => return error,
     };
@@ -1020,6 +1025,37 @@ unsafe extern "C" fn rsf_srvk_evaluate(
     let admission = unsafe { frame_admit(&owner.setup, &frame, owner.render) };
     if admission != 0 {
         return admission;
+    }
+    if frame.depth.format == D32_S8 {
+        // A combined format cannot be relabelled as a float image. Extract
+        // its depth plane without exposing a stencil view to the backend.
+        let depth = &mut frame.depth;
+        let storage =
+            match unsafe { depth_storage::Storage::new(&owner.setup, depth.width, depth.height) } {
+                Ok(storage) => storage,
+                Err(error) => return error,
+            };
+        let copies = owner.depth_copies.entry(commands as usize).or_default();
+        if copies.try_reserve(1).is_err() {
+            return INIT_FAILED;
+        }
+        if let Err(error) = unsafe {
+            depth_copy::record(
+                &owner.setup,
+                commands,
+                depth,
+                storage.image(),
+                storage.buffer(),
+            )
+        } {
+            return error;
+        }
+        depth.image = storage.image();
+        depth.format = R32_FLOAT;
+        depth.copy_source = 1;
+        // Even a refused backend may leave recorded work. Keep every
+        // evaluation of this command buffer until its completion receipt.
+        copies.push(storage);
     }
     let record = unsafe { &*frame.record };
     unsafe { (owner.platform.dump_begin)(record, owner.setup.backend) };
@@ -1046,6 +1082,7 @@ unsafe extern "C" fn rsf_srvk_retire_commands(owner: *mut Owner, commands: Handl
             Backend::Ffx(ffx) => ffx.retire_commands(commands),
             Backend::Xess(xess) => xess.retire_commands(commands),
         }
+        owner.depth_copies.remove(&(commands as usize));
     }
 }
 
@@ -1139,6 +1176,12 @@ mod tests {
         };
         unsafe {
             assert_eq!(frame_admit(&setup, &frame, [80, 45]), 0);
+            frame.depth.format = D32_S8;
+            frame.depth.copy_source = 0;
+            assert_eq!(frame_admit(&setup, &frame, [80, 45]), INVALID_ARGUMENT);
+            frame.depth.copy_source = 1;
+            assert_eq!(frame_admit(&setup, &frame, [80, 45]), 0);
+            frame.depth.format = D32_FLOAT;
             setup.backend = RSF_SR_FSR3;
             assert_eq!(frame_admit(&setup, &frame, [80, 45]), INVALID_ARGUMENT);
             setup.backend = RSF_SR_XESS;
@@ -1209,6 +1252,10 @@ macro_rules! leaf {
 #[cfg(test)]
 mod owner_tests;
 
+mod depth_copy;
+#[cfg(test)]
+mod depth_device;
+mod depth_storage;
 mod fallback;
 #[cfg(windows)]
 mod ffx_descriptors;
