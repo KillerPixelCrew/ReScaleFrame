@@ -195,6 +195,8 @@ mod frame_capture_vk;
 #[cfg(windows)]
 mod frame_limit;
 mod frame_sequencer;
+#[cfg(windows)]
+mod frame_warp12;
 mod fsr1;
 #[cfg(windows)]
 mod fsr4_fg_bridge;

@@ -659,6 +659,32 @@ pub(crate) unsafe fn handoff_inputs(
     unsafe { rsf_core_fg12_capture(list, record, depth, motion) };
 }
 
+// The frame warp hands a presented frame over as it is shown: picture, depth, motion and camera of
+// one view.
+pub(crate) unsafe fn handoff_presented(
+    list: *mut c_void,
+    record: &rsf_frame_record,
+    [depth, motion]: [*mut c_void; 2],
+    [scale_x, scale_y]: [f32; 2],
+    picture: *mut c_void,
+    state: u32,
+    format: u32,
+) {
+    let pass = rsf_game_render_pass {
+        struct_size: size_of::<rsf_game_render_pass>() as u32,
+        session_id: record.session_id,
+        source_frame_id: record.frame_id,
+        view_key: u64::from(record.view_id),
+        screen: record.screen,
+        color_input: picture,
+        ..unsafe { std::mem::zeroed() }
+    };
+    unsafe {
+        rsf_core_fg12_capture_scaled(list, record, depth, motion, scale_x, scale_y);
+        rsf_core_fg12_hudless_from(list, &pass, state, format);
+    }
+}
+
 #[unsafe(export_name = "rsf_fg12_hudless")]
 pub(super) unsafe extern "C" fn rsf_core_fg12_hudless(
     list: *mut c_void,
