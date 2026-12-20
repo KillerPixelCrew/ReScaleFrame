@@ -503,9 +503,13 @@ pub(super) unsafe extern "C" fn resolve_graphics(facade: Raw) -> i32 {
     S_OK
 }
 
-pub(super) unsafe extern "C" fn tearing_supported(facade: Raw) -> u32 {
+pub(super) unsafe extern "C" fn tearing_supported(facade: Raw, wanted: u32) -> u32 {
     let s = unsafe { state_mut(facade) };
-    s.tearing = unsafe { rsf_d3d11p_device_tearing(raw(&s.parent)) };
+    s.tearing = if wanted != 0 {
+        unsafe { rsf_d3d11p_device_tearing(raw(&s.parent)) }
+    } else {
+        0
+    };
     s.tearing
 }
 

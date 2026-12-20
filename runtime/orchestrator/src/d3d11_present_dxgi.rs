@@ -7,6 +7,7 @@ use crate::d3d11_present_abi::{Chain, Raw};
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_TYPE;
 use windows::Win32::Graphics::Dxgi::{
     DXGI_PRESENT, DXGI_PRESENT_PARAMETERS, DXGI_SWAP_CHAIN_DESC, IDXGIDeviceSubObject, IDXGIObject,
     IDXGISwapChain, IDXGISwapChain1, IDXGISwapChain2, IDXGISwapChain3, IDXGISwapChain4,
@@ -117,6 +118,12 @@ pub(super) unsafe extern "C" fn chain_presentation(
 pub(super) unsafe extern "C" fn physical_present(receiver: Raw, sync: u32, flags: u32) -> i32 {
     let chain = unsafe { IDXGISwapChain::from_raw_borrowed(&receiver) }.unwrap();
     unsafe { (chain.vtable().Present)(receiver, sync, DXGI_PRESENT(flags)) }.0
+}
+
+pub(super) unsafe extern "C" fn set_color_space(receiver: Raw, space: u32) -> i32 {
+    let chain = unsafe { IDXGISwapChain4::from_raw_borrowed(&receiver) }.unwrap();
+    unsafe { (chain.vtable().base__.SetColorSpace1)(receiver, DXGI_COLOR_SPACE_TYPE(space as i32)) }
+        .0
 }
 
 pub(super) unsafe extern "C" fn get_physical_buffer(

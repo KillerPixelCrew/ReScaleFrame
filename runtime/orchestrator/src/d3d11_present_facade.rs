@@ -11,8 +11,8 @@ use super::{
     rsf_core_d3d11p_duplicate_application_ready, rsf_core_d3d11p_get_buffer,
     rsf_core_d3d11p_max_latency, rsf_core_d3d11p_physical_pending, rsf_core_d3d11p_present,
     rsf_core_d3d11p_release_physical, rsf_core_d3d11p_render_index, rsf_core_d3d11p_resize,
-    rsf_core_d3d11p_resize_borderless_target, rsf_core_d3d11p_set_fullscreen,
-    rsf_core_d3d11p_set_max_latency, settings,
+    rsf_core_d3d11p_resize_borderless_target, rsf_core_d3d11p_set_color_space,
+    rsf_core_d3d11p_set_fullscreen, rsf_core_d3d11p_set_max_latency, settings,
 };
 // The facade state's leaves; the unit test below fakes them.
 #[cfg(not(test))]
@@ -521,13 +521,8 @@ unsafe extern "system" fn get_backbuffer_index(this: Raw) -> u32 {
 
 #[inline(never)]
 pub(super) unsafe extern "C" fn rsf_d3d11p_facade_color_space(this: Raw, value: u32) -> i32 {
-    let facade = unsafe { Facade::borrow(this) };
-    let value = DXGI_COLOR_SPACE_TYPE(value as i32);
-    facade
-        .forward(|physical| unsafe {
-            physical_method!(IDXGISwapChain3, SetColorSpace1(physical, value))
-        })
-        .0
+    let chain = unsafe { Facade::borrow(this) }.chain;
+    unsafe { rsf_core_d3d11p_set_color_space(chain, value) }
 }
 
 #[inline(never)]

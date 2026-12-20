@@ -530,8 +530,13 @@ pub(super) unsafe extern "C" fn create_host(_: Raw) -> i32 {
 pub(super) unsafe extern "C" fn host(_: Raw) -> Raw {
     raw(with(|fake| fake.host))
 }
-pub(super) unsafe extern "C" fn tearing_supported(_: Raw) -> u32 {
-    u32::from(with(|fake| fake.tearing))
+pub(super) unsafe extern "C" fn tearing_supported(_: Raw, wanted: u32) -> u32 {
+    u32::from(wanted != 0 && with(|fake| fake.tearing))
+}
+pub(super) unsafe extern "C" fn set_color_space(chain: Raw, space: u32) -> i32 {
+    assert_chain(chain);
+    call(format!("color_space {space}"));
+    S_OK
 }
 pub(super) unsafe extern "C" fn fsr4_supported(_: Raw, _: *const c_char) -> u32 {
     u32::from(with(|fake| fake.fsr4))

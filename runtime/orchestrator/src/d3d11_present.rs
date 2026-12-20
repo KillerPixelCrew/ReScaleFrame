@@ -167,6 +167,11 @@ pub(crate) const FSR4: u32 = 4;
 pub(crate) const XESS: u32 = 5;
 const AUTO: u32 = RSF_FG_BACKEND_AUTO;
 const NO_REQUEST: u32 = u32::MAX;
+// DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 and RGB_FULL_G10_NONE_P709, and no choice made.
+const COLOR_SPACE_HDR10: u32 = 12;
+const COLOR_SPACE_LINEAR: u32 = 1;
+const NO_COLOR_SPACE: u32 = u32::MAX;
+const FORMAT_FLOAT: u32 = 10;
 const PACING_LAST: u32 = 3; // RSF_PACING_ANTILAG2
 const LATENCY_INPUT_SAMPLE: u32 = 6;
 const UI_MODE_NONE: u32 = 1;
@@ -196,6 +201,15 @@ pub(super) const FG_OFF: rsf_fg_options = rsf_fg_options {
     reflex_mode: RSF_REFLEX_OFF,
     frame_limit_us: 0,
 };
+
+/// Whether a colour space and format hold colours above SDR white.
+fn high_range(space: u32, format: u32) -> bool {
+    match space {
+        COLOR_SPACE_HDR10 | COLOR_SPACE_LINEAR => true,
+        NO_COLOR_SPACE => format == FORMAT_FLOAT,
+        _ => false,
+    }
+}
 
 fn failed(result: i32) -> bool {
     result < 0
@@ -969,6 +983,11 @@ pub(crate) struct Owner {
     provider_retirement: Mutex<ProviderRetirement>,
     // A provider switch released the old chain but could not finish its teardown.
     switch_incomplete: AtomicBool,
+    // The application's colour space, which every physical chain gets, and whether the current
+    // provider was made for the other dynamic range.
+    color_space: AtomicU32,
+    range_changed: AtomicBool,
+    provider_range: AtomicBool,
     // The application's fullscreen, shown as a borderless window: the frame it replaced.
     borderless: Mutex<WindowTransition>,
     unpublished_provider: Mutex<Option<(u32, usize)>>,
@@ -1013,6 +1032,9 @@ impl Owner {
             application_presents: AtomicU32::new(0),
             provider_retirement: Mutex::default(),
             switch_incomplete: AtomicBool::new(false),
+            color_space: AtomicU32::new(NO_COLOR_SPACE),
+            range_changed: AtomicBool::new(false),
+            provider_range: AtomicBool::new(false),
             borderless: Mutex::default(),
             unpublished_provider: Mutex::default(),
             failed_buffer_reports: AtomicU32::new(0),
@@ -1346,6 +1368,11 @@ impl Owner {
                 facts.graphics.native_queue
             };
         }
+        value.hdr = u32::from(high_range(
+            self.color_space.load(Ordering::Relaxed),
+            facts.format,
+        ));
+        let chain = &mut value.chain;
         chain.hwnd = facts.window;
         chain.width = facts.width;
         chain.height = facts.height;
@@ -1386,6 +1413,13 @@ impl Owner {
                     result,
                 );
                 return INIT_FAILED;
+            }
+        }
+        let space = self.color_space.load(Ordering::Relaxed);
+        if space != NO_COLOR_SPACE {
+            let result = unsafe { leaf::set_color_space(chain.as_raw(), space) };
+            if failed(result) {
+                transition_failure("set the application's colour space", result);
             }
         }
         let physical = Arc::new(Physical::new(chain, unsafe { com_ref::retain(queue) }));
@@ -1493,6 +1527,8 @@ impl Owner {
             result = self.publish_physical(chain4, setup.chain.d3d12_queue);
         }
         if result == OK {
+            self.provider_range.store(setup.hdr != 0, Ordering::Relaxed);
+            self.range_changed.store(false, Ordering::Release);
             self.provider_backend.store(backend, Ordering::Relaxed);
             self.provider.store(provider, Ordering::Release);
         } else {
@@ -1918,8 +1954,11 @@ impl Owner {
         if failed(result) {
             return refused_initialization("resolve graphics", result, result);
         }
+        // A native D3D12 application names tearing at its chain's creation, as DXGI asks for; a
+        // D3D11 one may have a chain model that has no such flag.
+        let wanted = !native12 || request.flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING != 0;
         self.tearing.store(
-            unsafe { leaf::tearing_supported(b) } != 0,
+            unsafe { leaf::tearing_supported(b, u32::from(wanted)) } != 0,
             Ordering::Relaxed,
         );
         let mut choices = RSF_FG_BACKEND_ALL | 1;
@@ -2024,6 +2063,30 @@ impl Owner {
         }
     }
 
+    // FidelityFX is told at creation whether its input is HDR. A change of that makes the provider
+    // again at the next drained Present; the others take the colour space from their chain.
+    fn set_color_space(&self, space: u32) -> i32 {
+        let before = self.color_space.swap(space, Ordering::Relaxed);
+        let physical = match self.ensure_physical() {
+            Ok(physical) => physical,
+            Err(error) => return error,
+        };
+        let result = unsafe { leaf::set_color_space(physical.chain.as_raw(), space) };
+        let format = self.facts().format;
+        let backend = ACTIVE_BACKEND.load(Ordering::SeqCst);
+        if !failed(result)
+            && matches!(backend, FSR3 | FSR4)
+            && self.provider_range.load(Ordering::Relaxed) != high_range(space, format)
+        {
+            log(&format!(
+                "presentation bridge: colour space {before} to {space}; FSR frame generation is made again"
+            ));
+            self.range_changed.store(true, Ordering::Release);
+            Self::defer_switch(backend);
+        }
+        result
+    }
+
     fn defer_switch(backend: u32) {
         // Retry at another completed Present without displacing a newer request.
         let _ = REQUESTED_BACKEND.compare_exchange(
@@ -2048,6 +2111,7 @@ impl Owner {
         }
         if backend == ACTIVE_BACKEND.load(Ordering::SeqCst)
             && !self.switch_incomplete.load(Ordering::Acquire)
+            && !self.range_changed.load(Ordering::Acquire)
         {
             SWITCH_RESULT.store(0, Ordering::SeqCst);
             return;
@@ -3461,6 +3525,8 @@ facade!(rsf_core_d3d11p_resize_window_target(width: u32, height: u32) -> i32, E_
     |o| o.resize_window_target(width, height));
 facade!(rsf_core_d3d11p_resize_borderless_target() -> u32, 0,
     |o| u32::from(o.resize_borderless_target()));
+facade!(rsf_core_d3d11p_set_color_space(space: u32) -> i32, E_FAIL,
+    |o| o.set_color_space(space));
 facade!(rsf_core_d3d11p_physical_pending() -> u32, 0,
     |o| u32::from(o.creation_pending()));
 facade!(rsf_core_d3d11p_render_index() -> u32, 0, |o| o.render_index.load(Ordering::Relaxed));
