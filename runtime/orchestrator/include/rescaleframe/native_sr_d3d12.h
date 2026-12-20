@@ -35,7 +35,16 @@ typedef struct rsf_sr12_setup {
     /* ABI 2: borrowed rsf_dlss_native12_registration, retained by its per-feature context.
        Keeps the game's native NGX handles alive while SR backends/presets/resolution change. */
     void* dlss_registration;
+    /* ABI 2, appended: an older ABI 2 caller may end its structure before this field. Nonzero:
+       pass.color_output is in UNORDERED_ACCESS and the provider writes it itself, in the
+       texture's own format, instead of a private RGBA16F texture that is copied there. Saves
+       the copy and the texture. The engine's texture is then undefined after an evaluation
+       that failed. Refused for backends zero and spatial, which have no provider. */
+    uint32_t output_unordered;
 } rsf_sr12_setup;
+
+/* How many recorded evaluations of one context may be unfinished on the GPU at once. */
+#define RSF_SR12_COMMAND_SLOTS 8u
 
 #define RSF_SR12_PLAN_ABI_VERSION 1u
 typedef struct rsf_sr12_plan_result {
@@ -57,9 +66,10 @@ RSF_RUNTIME_API uint32_t rsf_sr12_quality_supported(uint32_t backend, uint32_t q
 RSF_RUNTIME_API rsf_backend_result rsf_sr12_create_planned(const rsf_sr12_setup*,
     rsf_sr12_plan_result*, rsf_sr12**);
 RSF_RUNTIME_API rsf_backend_result rsf_sr12_plan(const rsf_sr12*, uint32_t* width, uint32_t* height);
-// Input states NON_PIXEL_SHADER_RESOURCE, game output COPY_DEST. The private staging output
-// reaches the engine only on accepted evaluation. Caller drains the slot before reusing its
-// descriptors, and all submitted work before resize/destroy. Command slot is 0..2.
+// Input states NON_PIXEL_SHADER_RESOURCE, game output COPY_DEST (UNORDERED_ACCESS with
+// output_unordered). The private staging output reaches the engine only on accepted evaluation.
+// Caller drains the slot before reusing its descriptors, and all submitted work before
+// resize/destroy. Command slot is below RSF_SR12_COMMAND_SLOTS.
 RSF_RUNTIME_API rsf_backend_result rsf_sr12_evaluate(rsf_sr12*, void* command_list,
     const rsf_game_render_pass*, uint32_t command_slot);
 /* Thread safe; snapshots apply without recreating the vendor context. */

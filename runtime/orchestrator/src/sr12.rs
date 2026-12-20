@@ -46,6 +46,8 @@ const PLAN_ABI_VERSION: u32 = 1;
 const RG32_FLOAT: u32 = 16;
 const R32_FLOAT_X8X24_TYPELESS: u32 = 21;
 const R11G11B10_FLOAT: u32 = 26;
+const R10G10B10A2_UNORM: u32 = 24;
+const RGBA8_UNORM: u32 = 28;
 const RG16_FLOAT: u32 = 34;
 const R32_FLOAT: u32 = 41;
 const R16_FLOAT: u32 = 54;
@@ -63,7 +65,7 @@ const NO_DISPATCH_RESET: u32 = u32::MAX;
 const NO_PREVIEW: u32 = u32::MAX;
 const ALL_SLOTS: u32 = u32::MAX;
 
-const SLOTS: usize = 3;
+const SLOTS: usize = RSF_SR12_COMMAND_SLOTS as usize;
 const COLOR: usize = 0;
 const DEPTH: usize = 1;
 const MOTION: usize = 2;
@@ -157,6 +159,14 @@ fn accepted_format(index: usize, desc: &TextureDesc) -> Option<u32> {
         MOTION => (readable == RG16_FLOAT).then_some(readable),
         _ => (readable == RGBA16_FLOAT).then_some(readable),
     }
+}
+
+// An engine output the provider writes itself: the formats every provider takes as its output.
+fn writable_output(desc: &TextureDesc) -> bool {
+    matches!(
+        desc.srv_format,
+        RGBA32_FLOAT | RGBA16_FLOAT | R11G11B10_FLOAT | R10G10B10A2_UNORM | RGBA8_UNORM
+    )
 }
 
 fn single_texture(desc: &TextureDesc) -> bool {
@@ -444,15 +454,18 @@ impl Drop for Native {
 struct Gpu {
     root: IUnknown,
     pipeline: IUnknown,
-    heaps: [IUnknown; SLOTS],
+    heaps: Heaps,
     normalized: [IUnknown; 3],
     rejection: Option<IUnknown>,
     output: Option<IUnknown>,
     exposure: Option<IUnknown>,
     exposure_upload: Option<IUnknown>,
     // The spatial pipeline on the normalization root signature, with its own per-slot heaps.
-    spatial: Option<(IUnknown, [IUnknown; SLOTS])>,
+    spatial: Option<(IUnknown, Heaps)>,
 }
+
+// One descriptor heap for each command slot.
+type Heaps = [IUnknown; SLOTS];
 
 struct Captured {
     record: rsf_frame_record,
@@ -499,6 +512,8 @@ pub(crate) struct Sr12 {
     input_sdr: bool,
     external_exposure: bool,
     normalize_color: bool,
+    // The provider writes the engine's output; there is no private one.
+    output_unordered: bool,
     width: u32,
     height: u32,
     output_width: u32,
@@ -513,6 +528,9 @@ impl Drop for Sr12 {
         unsafe { native::capture_flush(self.native.capture, ALL_SLOTS) };
     }
 }
+
+// The ABI 2 setup before its first appended field: what every ABI 2 caller has to declare.
+const ABI2_SETUP_SIZE: usize = offset_of!(Setup, output_unordered);
 
 // Copies the setup prefix the caller declared; later fields stay zero.
 unsafe fn read_setup(setup: *const Setup) -> Option<(Setup, u32)> {
@@ -634,8 +652,13 @@ unsafe fn create_gpu(
     let (root, pipeline) = unsafe { native::create_pipeline(device, setup.log, setup.user) }?;
     let root = unsafe { com_ref::owned(root) }?;
     let pipeline = unsafe { com_ref::owned(pipeline) }?;
-    let heap = || unsafe { com_ref::owned(native::create_heap(device)) };
-    let heaps = [heap()?, heap()?, heap()?];
+    let heaps = || -> Option<Heaps> {
+        let made: Option<Vec<IUnknown>> = (0..SLOTS)
+            .map(|_| unsafe { com_ref::owned(native::create_heap(device)) })
+            .collect();
+        made?.try_into().ok()
+    };
+    let slot_heaps = heaps()?;
     let texture =
         |w, h, format| unsafe { com_ref::owned(native::create_texture(device, w, h, format)) };
     let (color_width, color_height) = if normalize_color {
@@ -648,7 +671,7 @@ unsafe fn create_gpu(
         texture(width, height, R32_FLOAT)?,
         texture(width, height, RG16_FLOAT)?,
     ];
-    let output = if setup.backend != RSF_SR_NONE {
+    let output = if setup.backend != RSF_SR_NONE && setup.output_unordered == 0 {
         Some(texture(
             setup.output_width,
             setup.output_height,
@@ -661,10 +684,7 @@ unsafe fn create_gpu(
         let pipeline = unsafe {
             native::create_spatial_pipeline(device, root.as_raw(), setup.log, setup.user)
         };
-        Some((
-            unsafe { com_ref::owned(pipeline) }?,
-            [heap()?, heap()?, heap()?],
-        ))
+        Some((unsafe { com_ref::owned(pipeline) }?, heaps()?))
     } else {
         None
     };
@@ -694,7 +714,7 @@ unsafe fn create_gpu(
     Some(Gpu {
         root,
         pipeline,
-        heaps,
+        heaps: slot_heaps,
         normalized,
         rejection: setup.log.and_then(|_| texture(TILE, TILE, R32_UINT)),
         output,
@@ -823,7 +843,11 @@ unsafe fn create_parts(setup: *const Setup, planned_dlss: Option<(u32, u32)>) ->
         return Err(ABI_MISMATCH);
     }
     let abi2 = s.abi_version == 2;
-    if abi2 && (size as usize) < size_of::<Setup>() {
+    if abi2 && (size as usize) < ABI2_SETUP_SIZE {
+        return Err(INVALID_ARGUMENT);
+    }
+    let output_unordered = abi2 && s.output_unordered != 0;
+    if output_unordered && [RSF_SR_NONE, RSF_SR_SPATIAL].contains(&s.backend) {
         return Err(INVALID_ARGUMENT);
     }
     let engine_extents = abi2 && s.engine_input_extents != 0;
@@ -879,6 +903,7 @@ unsafe fn create_parts(setup: *const Setup, planned_dlss: Option<(u32, u32)>) ->
         input_sdr: s.input_sdr != 0,
         external_exposure,
         normalize_color,
+        output_unordered,
         width,
         height,
         output_width: s.output_width,
@@ -1029,7 +1054,12 @@ impl Sr12 {
             {
                 return false;
             }
-            let Some(view) = accepted_format(index, &desc) else {
+            let view = if index == OUTPUT && self.output_unordered {
+                writable_output(&desc).then_some(desc.srv_format)
+            } else {
+                accepted_format(index, &desc)
+            };
+            let Some(view) = view else {
                 return false;
             };
             if index != OUTPUT {
@@ -1505,7 +1535,7 @@ impl Sr12 {
                 unsafe { self.resource(exposure.as_raw(), false, record.resource_generation) };
             (frame.exposure.width, frame.exposure.height) = (1, 1);
         }
-        let output = raw(self.gpu.output.as_ref());
+        let output = self.written_output(pass);
         unsafe {
             frame.color = self.resource(normalized[COLOR], false, record.resource_generation);
             frame.depth = self.resource(normalized[DEPTH], false, record.resource_generation);
@@ -1617,7 +1647,7 @@ impl Sr12 {
             native::sharpen_run(
                 self.native.sharpen.as_ptr(),
                 list,
-                raw(self.gpu.output.as_ref()),
+                self.written_output(pass),
                 self.gpu.normalized[MOTION].as_raw(),
                 self.gpu.normalized[DEPTH].as_raw(),
                 frame.exposure.resource,
@@ -1636,6 +1666,15 @@ impl Sr12 {
         }
     }
 
+    // The texture the provider writes, in UNORDERED_ACCESS.
+    fn written_output(&self, pass: &Pass) -> Handle {
+        if self.output_unordered {
+            pass.color_output
+        } else {
+            raw(self.gpu.output.as_ref())
+        }
+    }
+
     // The private staging output reaches the engine only on accepted evaluation.
     unsafe fn reinsert(
         &self,
@@ -1645,7 +1684,7 @@ impl Sr12 {
         reset: bool,
         slot: usize,
     ) {
-        let output = raw(self.gpu.output.as_ref());
+        let output = self.written_output(pass);
         let view = preview(self.input_sdr);
         let reset = u32::from(reset);
         unsafe {
@@ -1659,6 +1698,9 @@ impl Sr12 {
                 reset,
                 view,
             );
+            if self.output_unordered {
+                return;
+            }
             native::transition(list, output, UNORDERED_ACCESS, COPY_SOURCE);
             native::copy_region(
                 list,
@@ -1816,7 +1858,7 @@ unsafe extern "C" fn rsf_core_sr12_create_planned(
         plan.requested_result = ABI_MISMATCH;
         return ABI_MISMATCH;
     }
-    if setup.abi_version == 2 && (size as usize) < size_of::<Setup>() {
+    if setup.abi_version == 2 && (size as usize) < ABI2_SETUP_SIZE {
         return INVALID_ARGUMENT;
     }
     if setup.backend == RSF_SR_AUTO {

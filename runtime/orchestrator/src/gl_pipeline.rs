@@ -351,6 +351,7 @@ impl Pipeline {
             engine_input_extents: 0,
             external_exposure: 0,
             dlss_registration: ptr::null_mut(),
+            output_unordered: 0,
         };
         let mut sr = ptr::null_mut();
         let result = unsafe { native::sr_create(&setup, &mut sr) };

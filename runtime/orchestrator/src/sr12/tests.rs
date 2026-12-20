@@ -730,6 +730,76 @@ fn half_conversion_and_motion_statistics() {
 }
 
 #[test]
+fn a_provider_writes_the_engines_own_output_when_the_setup_says_so() {
+    let scene = Scene::new(RENDER, OUTPUT);
+    // Another format than the private output's: the copy could not have taken it.
+    let packed = fake(
+        "packed",
+        texture(
+            u64::from(OUTPUT.0),
+            OUTPUT.1,
+            R11G11B10_FLOAT,
+            R11G11B10_FLOAT,
+        ),
+        scene.device,
+    );
+    for backend in [RSF_SR_NONE, RSF_SR_SPATIAL] {
+        let setup = Setup {
+            output_unordered: 1,
+            ..scene.setup(backend, 2, OUTPUT)
+        };
+        assert_eq!(create_with(&setup).0, INVALID_ARGUMENT);
+    }
+    // A structure that ends before the field is an older caller, and keeps the private output.
+    let older = Setup {
+        struct_size: ABI2_SETUP_SIZE as u32,
+        output_unordered: 1,
+        ..scene.setup(RSF_SR_DLSS, 2, OUTPUT)
+    };
+    with(|world| world.plan = RENDER);
+    take_events();
+    let (result, owner) = create_with(&older);
+    assert_eq!(result, OK);
+    position(&take_events(), "texture 1920x1080");
+    unsafe { rsf_core_sr12_destroy(owner) };
+
+    let setup = Setup {
+        output_unordered: 1,
+        ..scene.setup(RSF_SR_DLSS, 2, OUTPUT)
+    };
+    take_events();
+    let (result, owner) = create_with(&setup);
+    assert_eq!(result, OK);
+    let made = take_events();
+    assert!(
+        !made
+            .iter()
+            .any(|event| event.starts_with("texture 1920x1080")),
+        "{made:#?}"
+    );
+    let mut pass = scene.pass(1, RENDER, OUTPUT);
+    pass.color_output = packed;
+    let last = RSF_SR12_COMMAND_SLOTS - 1;
+    assert_eq!(
+        unsafe { rsf_core_sr12_evaluate(owner, scene.list, &pass, last) },
+        OK
+    );
+    let events = take_events();
+    let evaluation = &events[position(&events, "evaluate")];
+    assert!(evaluation.contains("output=packed"), "{evaluation}");
+    assert!(!events.iter().any(|event| event.starts_with("copy ")));
+    assert_eq!(
+        unsafe { rsf_core_sr12_evaluate(owner, scene.list, &pass, last + 1) },
+        INVALID_ARGUMENT
+    );
+    unsafe {
+        rsf_core_sr12_destroy(owner);
+        release(packed.cast());
+    }
+    scene.release();
+}
+
+#[test]
 fn create_refuses_before_any_platform_call() {
     let scene = Scene::new(RENDER, OUTPUT);
     let mut owner = ptr::dangling_mut::<Sr12>();
@@ -760,7 +830,7 @@ fn create_refuses_before_any_platform_call() {
         ),
         (
             Setup {
-                struct_size: size_of::<Setup>() as u32 - 8,
+                struct_size: ABI2_SETUP_SIZE as u32 - 8,
                 ..valid
             },
             INVALID_ARGUMENT,
@@ -1087,7 +1157,7 @@ fn inputs_are_validated_against_extents_formats_and_generation() {
         INVALID_ARGUMENT
     );
     assert_eq!(
-        unsafe { rsf_core_sr12_evaluate(owner, scene.list, &pass, 3) },
+        unsafe { rsf_core_sr12_evaluate(owner, scene.list, &pass, RSF_SR12_COMMAND_SLOTS) },
         INVALID_ARGUMENT
     );
     take_events();
@@ -1564,7 +1634,7 @@ fn sharpening_refusal_is_reported_once_and_options_are_checked() {
     options.mode = 1;
     assert_eq!(unsafe { rsf_core_sr12_set_sharpening(owner, &options) }, OK);
     assert_eq!(
-        unsafe { rsf_core_sr12_capture_flush(owner, 3) },
+        unsafe { rsf_core_sr12_capture_flush(owner, RSF_SR12_COMMAND_SLOTS) },
         INVALID_ARGUMENT
     );
     assert_eq!(
