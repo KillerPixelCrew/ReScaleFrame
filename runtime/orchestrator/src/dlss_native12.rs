@@ -320,6 +320,7 @@ impl DeviceRegistration {
                 return Err(INIT_FAILED);
             }
             registration.initialized = true;
+            shut_down_at_exit(entries.shutdown.expect("core entry"));
             let set_device = entries.set_d3d_device.expect("core entry");
             if unsafe { set_device(device) } != RESULT_OK {
                 return Err(INIT_FAILED);
@@ -475,10 +476,35 @@ impl DeviceRegistration {
     }
 }
 
+/// slShutdown of the owned Streamline, until somebody has called it.
+static OWNED_SHUTDOWN: std::sync::Mutex<Option<unsafe extern "C-unwind" fn() -> i32>> =
+    std::sync::Mutex::new(None);
+
+fn shut_down_owned() -> i32 {
+    let shutdown = crate::sync::lock(&OWNED_SHUTDOWN).take();
+    shutdown.map_or(RESULT_OK, |shutdown| unsafe { shutdown() })
+}
+
+/// A host that keeps its registration to the end of the process must not leave DLSS's features to
+/// it: the model's destructors give their textures back through sl.common.dll, which has been torn
+/// down before them, and the process ends in an access violation.
+fn shut_down_at_exit(shutdown: unsafe extern "C-unwind" fn() -> i32) {
+    extern "C" fn at_exit() {
+        shut_down_owned();
+    }
+    unsafe extern "C" {
+        fn atexit(callback: extern "C" fn()) -> i32;
+    }
+    static REGISTERED: std::sync::Once = std::sync::Once::new();
+    *crate::sync::lock(&OWNED_SHUTDOWN) = Some(shutdown);
+    REGISTERED.call_once(|| {
+        unsafe { atexit(at_exit) };
+    });
+}
+
 impl Drop for DeviceRegistration {
     fn drop(&mut self) {
-        if self.initialized && unsafe { self.entries.shutdown.expect("core entry")() } != RESULT_OK
-        {
+        if self.initialized && shut_down_owned() != RESULT_OK {
             // Shutdown can fail after partial teardown. With a void public
             // destroy entry, retain the SDK and its dependencies for the process.
             std::mem::forget(self.resources.take());

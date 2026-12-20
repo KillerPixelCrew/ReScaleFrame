@@ -522,7 +522,7 @@ pub(crate) fn driver_presentation() -> Option<(bool, bool)> {
 
 /// Tells the driver that one picture is shown for each frame again. DLSS-G leaves its multiplier
 /// there when it goes; the driver then sleeps by it for whatever presents next: a frame limit
-/// holds at half the rate, and a generator without Reflex runs slower than it could.
+/// holds at half the rate.
 pub(crate) unsafe fn rsf_reflex_forget_multiplier(device: *mut c_void) {
     let address = query_interface().map_or(null_mut(), |query| unsafe { query(SET_REFLEX_SYNC) });
     if device.is_null() || address.is_null() {
