@@ -84,6 +84,10 @@ RSF_RUNTIME_API rsf_backend_result rsf_sr12_evaluate(rsf_sr12*, void* command_li
    of an integration of the vendor's own. It has to be whole (motion_camera_included) and upright;
    a value that is not finite reaches the provider. Frame generation still gets the copy. */
 #define RSF_SR12_INPUT_MOTION_AS_IS 0x2u
+/* Frame generation gets nothing from this evaluation: the engine hands it depth and motion itself
+   (rsf_fg12_capture), under the number the frame has at its Present. For an engine that records
+   its upscaling before that number is known. */
+#define RSF_SR12_INPUT_NO_GENERATION 0x4u
 /* What a ray-tracing engine knows of the surfaces it drew, for DLSS ray reconstruction:
    ID3D12Resources covering the render extent from the origin, in NON_PIXEL_SHADER_RESOURCE.
    Albedo is linear; normals are in world space. */

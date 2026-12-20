@@ -1730,7 +1730,7 @@ impl Sr12 {
                 result,
             );
         }
-        if result == OK {
+        if result == OK && inputs.flags & RSF_SR12_INPUT_NO_GENERATION == 0 {
             // Exact copy leases of the accepted normalized inputs, recorded on this list after
             // the vendor read them and before sharpening or reinsertion. The FG owner holds
             // them until the producer's submission confirmation and queue retirement.
