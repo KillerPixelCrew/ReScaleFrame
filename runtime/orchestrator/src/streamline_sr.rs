@@ -128,8 +128,9 @@ pub(super) fn dlss_mode(quality: u32) -> u32 {
     [6, 3, 2, 1, 4].get(quality as usize).copied().unwrap_or(0)
 }
 
-pub(super) const MAX_TAGS: usize = 9;
+pub(super) const MAX_TAGS: usize = 12;
 pub(super) const ONLY_VALID_NOW: u32 = 0;
+pub(super) const VALID_UNTIL_EVALUATE: u32 = rsf_streamline_vk::sdk_api::VALID_UNTIL_EVALUATE;
 pub(super) const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
 pub(super) const UNORDERED_ACCESS: u32 = 0x08;
 
@@ -307,7 +308,10 @@ fn optional_tags_keep_order_extents_and_shared_states() {
     let shared = TagBatch::d3d11(&frame, true);
     assert_eq!((shared.count, shared.lifecycle), (9, 0));
     assert_eq!(
-        shared.entries.map(|tag| tag.kind),
+        shared.entries[..9]
+            .iter()
+            .map(|tag| tag.kind)
+            .collect::<Vec<_>>(),
         [3, 4, 0, 1, 13, 27, 29, 40, 51]
     );
     assert_eq!(shared.entries[1].state, 8);

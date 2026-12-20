@@ -634,13 +634,17 @@ unsafe fn record_feature(
         crate::streamline_sr::BIAS_CURRENT_COLOR,
         [record.render_width, record.render_height],
     );
-    tags.fill(&batch);
-    let (tags, count) = tags.tags();
-    let set_tags = entries.set_tag_for_frame.expect("core entry");
-    if unsafe { set_tags(token, &viewport, tags, count, list) } != RESULT_OK {
-        return FEATURE_FAILED;
+    if !allocate {
+        batch.lifecycle = crate::streamline_sr::VALID_UNTIL_EVALUATE;
     }
+    tags.fill(&batch);
     if allocate {
+        // The allocation entry takes no inputs: it finds its tags by frame and viewport.
+        let (tags, count) = tags.tags();
+        let set_tags = entries.set_tag_for_frame.expect("core entry");
+        if unsafe { set_tags(token, &viewport, tags, count, list) } != RESULT_OK {
+            return FEATURE_FAILED;
+        }
         let Some(preallocate) = entries.allocate_resources else {
             return MISSING_ENTRY_POINT;
         };
@@ -650,9 +654,9 @@ unsafe fn record_feature(
             FEATURE_FAILED
         };
     }
-    let inputs = [&raw const viewport.base];
+    let (inputs, count) = tags.inputs(&raw const viewport.base);
     let evaluate = entries.evaluate_feature.expect("core entry");
-    if unsafe { evaluate(FEATURE_DLSS, token, inputs.as_ptr(), 1, list) } == RESULT_OK {
+    if unsafe { evaluate(FEATURE_DLSS, token, inputs.as_ptr(), count, list) } == RESULT_OK {
         OK
     } else {
         FEATURE_FAILED

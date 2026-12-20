@@ -366,6 +366,17 @@ impl TagRecords {
     pub(crate) fn tags(&self) -> (*const ResourceTag, u32) {
         (self.tags.as_ptr(), self.count)
     }
+
+    /// The viewport and every tag as the inputs of one slEvaluateFeature call, with their count.
+    /// Tags given there are local to the call: Streamline copies none of their textures, where
+    /// a tag set before with a volatile life cycle costs a copy each frame.
+    pub(crate) fn inputs(&self, viewport: *const Header) -> ([*const Header; MAX_TAGS + 1], u32) {
+        let mut inputs = [viewport; MAX_TAGS + 1];
+        for (input, tag) in inputs[1..].iter_mut().zip(&self.tags) {
+            *input = &raw const tag.base;
+        }
+        (inputs, self.count + 1)
+    }
 }
 
 /// `sl::matrixFullInvert` from sl_matrix_helpers.h, with its row-major element order and its
@@ -559,6 +570,17 @@ mod tests {
         );
         assert_eq!((tags[1].width, tags[1].height), (0, 0));
         assert_eq!(tags[1].lifecycle, 0);
+        let viewport = viewport(7);
+        let (inputs, count) = records.inputs(&raw const viewport.base);
+        assert_eq!(count, 3);
+        assert_eq!(
+            inputs[..3],
+            [
+                &raw const viewport.base,
+                &raw const tags[0].base,
+                &raw const tags[1].base
+            ]
+        );
     }
 
     #[test]
