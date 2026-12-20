@@ -1921,12 +1921,14 @@ pub(super) fn provider_options(
     // one 25 ms frame at every activation. The cost of deciding early is a looser limit on eligible
     // frames the SDK is not yet generating for.
     let generated = options.generated_frames.min(status.max_generated_frames);
-    let presents_per_frame =
-        if status.pacing_owner == RSF_PACING_REFLEX && valid && options.mode == RSF_FG_FIXED {
-            generated.saturating_add(1)
-        } else {
-            1
-        };
+    let presents_per_frame = if matches!(status.pacing_owner, RSF_PACING_REFLEX | RSF_PACING_XELL)
+        && valid
+        && options.mode == RSF_FG_FIXED
+    {
+        generated.saturating_add(1)
+    } else {
+        1
+    };
     let paced = status.pacing_owner != RSF_PACING_NONE;
     let mut effective = *status;
     if !valid {
@@ -1944,7 +1946,8 @@ pub(super) fn provider_options(
             RSF_REFLEX_OFF
         },
         frame_limit_us: match status.pacing_owner {
-            RSF_PACING_REFLEX => {
+            // XeLL caps what is shown as well (measured: 20000 us at 2x, frames 40 ms apart).
+            RSF_PACING_REFLEX | RSF_PACING_XELL => {
                 crate::frame_limit::reflex_interval(options.frame_limit_us, presents_per_frame)
             }
             RSF_PACING_NONE => 0,

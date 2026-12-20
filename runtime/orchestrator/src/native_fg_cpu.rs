@@ -19,8 +19,7 @@ use crate::sync::lock;
 use crate::sys::rsf_native_latency_frame as LatencyFrame;
 use crate::sys::*;
 use crate::sys::{
-    RSF_FG_FIXED, RSF_PACING_NONE, RSF_PACING_REFLEX, RSF_PACING_XELL, RSF_REFLEX_OFF,
-    rsf_fg_status as Status,
+    RSF_PACING_NONE, RSF_PACING_REFLEX, RSF_PACING_XELL, RSF_REFLEX_OFF, rsf_fg_status as Status,
 };
 use crate::sys::{
     RSF_REFLEX_ON, rsf_native_input_routes as Routes, rsf_native_latency_status as LatencyStatus,
@@ -648,15 +647,12 @@ fn select_pacer(id: u64, mode: u32, limit: u32) -> Selection {
     let mut configured = lock(&REFLEX_CONFIGURATION);
     if reflex_available && backend != RSF_FG_BACKEND_DLSS {
         let wanted = if owner == RSF_PACING_REFLEX {
-            let presents = if state.effective_mode == RSF_FG_FIXED {
-                state.effective_generated_frames.saturating_add(1)
-            } else {
-                1
-            };
+            // The driver counts the pictures of its own generation only: with FSR's, 20 ms asked
+            // for at 2x and divided by two paced the frames 10 ms apart.
             (
                 host as usize,
                 mode,
-                crate::frame_limit::reflex_interval(limit, presents),
+                crate::frame_limit::reflex_interval(limit, 1),
                 call!(generation),
             )
         } else {
