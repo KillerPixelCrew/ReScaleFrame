@@ -111,6 +111,8 @@ typedef struct rsf_sr12_inputs {
        frame by ray reconstruction where the registration has it, and by super resolution
        otherwise; each change between the two resets the history. */
     const rsf_sr12_rr_guides* rr_guides;
+    /* The engine's unit of length in metres, for FSR. Zero, negative or not finite: 1. */
+    float view_space_to_meters;
 } rsf_sr12_inputs;
 /* rsf_sr12_evaluate with more inputs; null inputs are the same call. */
 RSF_RUNTIME_API rsf_backend_result rsf_sr12_evaluate_inputs(rsf_sr12*, void* command_list,

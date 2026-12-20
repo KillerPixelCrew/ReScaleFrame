@@ -468,6 +468,14 @@ struct Gpu {
     spatial: Option<(IUnknown, Heaps)>,
 }
 
+fn positive_or_one(value: f32) -> f32 {
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        1.0
+    }
+}
+
 // The textures of rsf_sr12_rr_guides.
 const GUIDES: usize = 6;
 
@@ -1645,12 +1653,8 @@ impl Sr12 {
         // The producer measures pixel jitter from the actual GPU projection, including its Y
         // conversion.
         (frame.motion_scale_x, frame.motion_scale_y) = (1.0, 1.0);
-        frame.view_space_to_meters = 1.0;
-        frame.pre_exposure = if inputs.pre_exposure.is_finite() && inputs.pre_exposure > 0.0 {
-            inputs.pre_exposure
-        } else {
-            1.0
-        };
+        frame.view_space_to_meters = positive_or_one(inputs.view_space_to_meters);
+        frame.pre_exposure = positive_or_one(inputs.pre_exposure);
         let guides = if let Vendor::Dlss(_) = self.native.vendor {
             unsafe { self.guides(inputs) }
         } else {

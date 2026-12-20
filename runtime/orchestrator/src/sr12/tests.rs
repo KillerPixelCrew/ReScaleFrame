@@ -78,6 +78,7 @@ struct World {
     // The guides of the last DLSS evaluation, empty without any.
     guides: Vec<String>,
     reconstruction_preset: u32,
+    meters: f32,
 }
 
 thread_local! {
@@ -170,6 +171,7 @@ pub(super) unsafe fn dlss_evaluate(
     extras: &Extras,
 ) -> i32 {
     with(|world| {
+        world.meters = unsafe { (*frame).view_space_to_meters };
         world.extras = (unsafe { (*frame).pre_exposure }, name(extras.bias));
         world.guides = extras.guides.map_or_else(Vec::new, |guides| {
             [
@@ -859,6 +861,7 @@ fn further_inputs_reach_dlss_and_leave_the_engines_textures_without_barriers() {
         pre_exposure: 4.0,
         bias_current_color: bias,
         rr_guides: ptr::null(),
+        view_space_to_meters: 0.01,
     };
     let run = |pass: &Pass, inputs: &Inputs| unsafe {
         rsf_core_sr12_evaluate_inputs(owner, scene.list, pass, 0, inputs)
@@ -866,6 +869,7 @@ fn further_inputs_reach_dlss_and_leave_the_engines_textures_without_barriers() {
     take_events();
     assert_eq!(run(&pass, &inputs), OK);
     assert_eq!(with(|world| world.extras.clone()), (4.0, "bias".to_owned()));
+    assert_eq!(with(|world| world.meters), 0.01);
     let events = take_events();
     for engine in ["color", "depth", "motion", "output", "bias"] {
         assert!(
