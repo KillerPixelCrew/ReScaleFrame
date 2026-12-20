@@ -13,12 +13,13 @@ use rsf_game_sys::xm;
 use crate::com_ref;
 use crate::sdk_module::{SdkModule, wide_path};
 use crate::streamline_sdk::{
-    self as sdk, DlssOptimal, DlssOptions, Entries, FEATURE_COMMON, FEATURE_DLSS,
-    LOG_LEVEL_DEFAULT, PREFERENCE_FRAME_TAGGING, PREFERENCE_MANUAL_HOOKING, PREFERENCES,
-    Preferences, RENDER_API_D3D12, RESULT_OK, SDK_VERSION, TagRecords, viewport,
+    self as sdk, DlssOptimal, DlssOptions, DlssdOptions, Entries, FEATURE_COMMON, FEATURE_DLSS,
+    FEATURE_DLSS_RR, LOG_LEVEL_DEFAULT, PREFERENCE_FRAME_TAGGING, PREFERENCE_MANUAL_HOOKING,
+    PREFERENCES, Preferences, RENDER_API_D3D12, RESULT_OK, SDK_VERSION, TagRecords, viewport,
 };
-use crate::streamline_sr::{Constants, Options, TagBatch, dimensions, dlss_mode};
+use crate::streamline_sr::{self as tag, Constants, Options, TagBatch, dimensions, dlss_mode};
 use crate::sys::rsf_dlss_setup as Setup;
+use crate::sys::rsf_sr12_rr_guides as Guides;
 use crate::sys::{RSF_DLSS_ABI_VERSION, rsf_sr_frame as Frame};
 use rsf_streamline_vk::sdk_api::{self, GetOptimalSettings, SetOptions};
 use std::ffi::{CStr, c_void};
@@ -141,8 +142,18 @@ impl Route {
 struct InitStrings {
     application: sdk::ApplicationStrings,
     plugin_paths: Vec<*const u16>,
-    feature: u32,
+    features: Vec<u32>,
     _directories: Vec<Vec<u16>>,
+}
+
+fn has_plugin(directories: &[Vec<u16>], name: &str) -> bool {
+    use std::os::windows::ffi::OsStringExt;
+    directories.iter().any(|directory| {
+        let text = directory.split(|&unit| unit == 0).next().unwrap_or(&[]);
+        std::path::PathBuf::from(std::ffi::OsString::from_wide(text))
+            .join(name)
+            .is_file()
+    })
 }
 
 /// The plugin directories of a setup, in search order.
@@ -192,6 +203,8 @@ struct DeviceRegistration {
     entries: Entries,
     optimal: Option<GetOptimalSettings<DlssOptions, DlssOptimal>>,
     options: Option<SetOptions<DlssOptions>>,
+    // Ray reconstruction, where its plugin is loaded and the adapter takes it.
+    reconstruction: Option<SetOptions<DlssdOptions>>,
     // slHookPresent and slHookAfterPresent, resolved only on the owned route.
     present: Option<[Handle; 2]>,
     route: Route,
@@ -240,21 +253,29 @@ impl DeviceRegistration {
         if !has_core(&entries) {
             return Err(MISSING_ENTRY_POINT);
         }
+        // A plugin that is not there would fail the whole start of a Streamline of ours.
+        let features = if has_plugin(&directories, "sl.dlss_d.dll") {
+            vec![FEATURE_DLSS, FEATURE_DLSS_RR]
+        } else {
+            vec![FEATURE_DLSS]
+        };
         let mut strings = Box::new(InitStrings {
             application: unsafe { sdk::ApplicationStrings::copy(setup) },
             plugin_paths: directories.iter().map(|path| path.as_ptr()).collect(),
-            feature: FEATURE_DLSS,
+            features,
             _directories: directories,
         });
         let num_plugin_paths = strings.plugin_paths.len() as u32;
         let plugin_paths = strings.plugin_paths.as_mut_ptr();
-        let feature = &raw const strings.feature;
+        let features = strings.features.as_ptr();
+        let num_features = strings.features.len() as u32;
         let [engine_version, project] = strings.application.pointers();
         let owned = matches!(route, Route::Owned);
         let mut registration = Self {
             entries,
             optimal: None,
             options: None,
+            reconstruction: None,
             present: None,
             route,
             initialized: false,
@@ -274,8 +295,8 @@ impl DeviceRegistration {
                 plugin_paths,
                 num_plugin_paths,
                 flags: PREFERENCE_MANUAL_HOOKING | PREFERENCE_FRAME_TAGGING,
-                features: feature,
-                num_features: 1,
+                features,
+                num_features,
                 application_id: setup.application_id,
                 engine: crate::streamline_policy::engine_type(setup.engine),
                 engine_version,
@@ -307,6 +328,17 @@ impl DeviceRegistration {
             }?;
             registration.optimal = unsafe { sdk_api::function(optimal) };
             registration.options = unsafe { sdk_api::function(options) };
+            if unsafe { supported(FEATURE_DLSS_RR, &adapter) } == RESULT_OK {
+                registration.reconstruction = unsafe {
+                    feature_pair(
+                        &entries,
+                        FEATURE_DLSS_RR,
+                        [c"slDLSSDSetOptions", c"slDLSSDGetState"],
+                    )
+                }
+                .ok()
+                .and_then(|[options, _]| unsafe { sdk_api::function(options) });
+            }
             if owned {
                 registration.present = Some(unsafe {
                     feature_pair(
@@ -325,6 +357,11 @@ impl DeviceRegistration {
             return Err(NOT_SUPPORTED);
         }
         log.say("DLSS SR registered on the caller's native D3D12 device.");
+        log.say(if registration.reconstruction.is_some() {
+            "DLSS ray reconstruction is available."
+        } else {
+            "DLSS ray reconstruction is not available: its plugin is not loaded, or the adapter or driver does not take it."
+        });
         Ok(Arc::new(registration))
     }
 
@@ -414,25 +451,78 @@ fn independent_viewports_do_not_alias_or_wrap_to_reserved_ids() {
     assert_eq!(reserve_viewport(&next), None);
 }
 
+/// Ray reconstruction refused this many frames in a row is left alone for the context's life.
+const RECONSTRUCTION_REFUSALS: u32 = 30;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u32)]
+enum Technique {
+    SuperResolution = 1,
+    RayReconstruction = 2,
+}
+
 pub(crate) struct Context {
     registration: Arc<DeviceRegistration>,
     quality: AtomicU32,
     preset: u32,
+    reconstruction_preset: AtomicU32,
     sdr: AtomicBool,
     viewport: u32,
     used_viewport: AtomicBool,
+    // A viewport of its own: one frame may try both, and constants are given once for each.
+    reconstruction_viewport: u32,
+    used_reconstruction: AtomicBool,
+    refusals: AtomicU32,
+    // The technique of the last accepted evaluation, zero before the first.
+    last: AtomicU32,
 }
 
 impl Context {
-    fn new(registration: Arc<DeviceRegistration>, preset: u32, viewport: u32) -> Self {
+    fn new(
+        registration: Arc<DeviceRegistration>,
+        preset: u32,
+        [viewport, reconstruction_viewport]: [u32; 2],
+    ) -> Self {
         Self {
             registration,
             quality: AtomicU32::new(QUALITY),
             preset,
+            reconstruction_preset: AtomicU32::new(0),
             sdr: AtomicBool::new(false),
             viewport,
             used_viewport: AtomicBool::new(false),
+            reconstruction_viewport,
+            used_reconstruction: AtomicBool::new(false),
+            refusals: AtomicU32::new(0),
+            last: AtomicU32::new(0),
         }
+    }
+
+    /// Whether the history `technique` would go on with is another one's.
+    fn switched(&self, technique: Technique) -> bool {
+        switched(self.last.load(Ordering::Relaxed), technique)
+    }
+
+    pub(crate) fn reconstructed(&self) -> bool {
+        self.last.load(Ordering::Relaxed) == Technique::RayReconstruction as u32
+    }
+}
+
+fn switched(last: u32, technique: Technique) -> bool {
+    last != 0 && last != technique as u32
+}
+
+#[test]
+fn only_a_change_of_technique_ends_the_history() {
+    use Technique::*;
+    assert!(!switched(0, SuperResolution) && !switched(0, RayReconstruction));
+    for (last, now, ends) in [
+        (SuperResolution, SuperResolution, false),
+        (SuperResolution, RayReconstruction, true),
+        (RayReconstruction, RayReconstruction, false),
+        (RayReconstruction, SuperResolution, true),
+    ] {
+        assert_eq!(switched(last as u32, now), ends, "{last:?} to {now:?}");
     }
 }
 
@@ -447,6 +537,14 @@ impl Drop for Context {
             // Teardown has no way to report a failed release.
             let _ = unsafe { free(FEATURE_DLSS, &viewport(self.viewport)) };
         }
+        if *self.used_reconstruction.get_mut() {
+            let free = self
+                .registration
+                .entries
+                .free_resources
+                .expect("core entry");
+            let _ = unsafe { free(FEATURE_DLSS_RR, &viewport(self.reconstruction_viewport)) };
+        }
     }
 }
 
@@ -455,10 +553,15 @@ fn publish_context(
     preset: u32,
     out: &mut *mut Context,
 ) -> i32 {
-    let Some(viewport) = reserve_viewport(&NEXT_VIEWPORT) else {
+    let viewports = [(); 2].map(|()| reserve_viewport(&NEXT_VIEWPORT));
+    let [Some(viewport), Some(reconstruction)] = viewports else {
         return INIT_FAILED;
     };
-    *out = crate::allocate_handle(Context::new(registration, preset, viewport));
+    *out = crate::allocate_handle(Context::new(
+        registration,
+        preset,
+        [viewport, reconstruction],
+    ));
     if (*out).is_null() { INIT_FAILED } else { OK }
 }
 
@@ -510,11 +613,16 @@ unsafe fn rsf_core_dlss_native12_plan(
 pub(crate) struct Extras {
     /// Where the current colour is preferred to the history, over the render extent.
     pub(crate) bias: Handle,
+    /// What ray reconstruction reads of the drawn surfaces, already checked.
+    pub(crate) guides: Option<Guides>,
 }
 
 impl Default for Extras {
     fn default() -> Self {
-        Self { bias: null_mut() }
+        Self {
+            bias: null_mut(),
+            guides: None,
+        }
     }
 }
 
@@ -525,7 +633,35 @@ unsafe fn rsf_core_dlss_native12_evaluate(
     engine_token: Handle,
     extras: &Extras,
 ) -> i32 {
-    unsafe { record_feature(context, list, frame, engine_token, extras, false) }
+    let record = |technique| unsafe {
+        record_feature(context, list, frame, engine_token, extras, technique, false)
+    };
+    let accepted = |technique| {
+        context.last.store(technique as u32, Ordering::Relaxed);
+        OK
+    };
+    if extras.guides.is_some()
+        && context.registration.reconstruction.is_some()
+        && !context.sdr.load(Ordering::Relaxed)
+        && context.refusals.load(Ordering::Relaxed) < RECONSTRUCTION_REFUSALS
+    {
+        let result = record(Technique::RayReconstruction);
+        if result == OK {
+            context.refusals.store(0, Ordering::Relaxed);
+            return accepted(Technique::RayReconstruction);
+        }
+        let refusals = context.refusals.fetch_add(1, Ordering::Relaxed) + 1;
+        if refusals == 1 || refusals == RECONSTRUCTION_REFUSALS {
+            context.registration.log.say(&format!(
+                "DLSS ray reconstruction refused ({result}), {refusals} in a row; super resolution takes the frame{}.",
+                if refusals == 1 { "" } else { " and every later one of this context" }
+            ));
+        }
+    }
+    match record(Technique::SuperResolution) {
+        OK => accepted(Technique::SuperResolution),
+        result => result,
+    }
 }
 
 pub(super) unsafe fn allocate_private(
@@ -537,7 +673,17 @@ pub(super) unsafe fn allocate_private(
     if !matches!(context.registration.route, Route::Owned) {
         return INVALID_ARGUMENT;
     }
-    unsafe { record_feature(context, list, frame, null_mut(), &Extras::default(), true) }
+    unsafe {
+        record_feature(
+            context,
+            list,
+            frame,
+            null_mut(),
+            &Extras::default(),
+            Technique::SuperResolution,
+            true,
+        )
+    }
 }
 
 unsafe fn record_feature(
@@ -546,6 +692,7 @@ unsafe fn record_feature(
     frame: *const Frame,
     engine_token: Handle,
     extras: &Extras,
+    technique: Technique,
     allocate: bool,
 ) -> i32 {
     let registration = &context.registration;
@@ -566,7 +713,18 @@ unsafe fn record_feature(
         Err(result) => return result,
     };
     let entries = &registration.entries;
-    let viewport = viewport(context.viewport);
+    let reconstruction = (technique == Technique::RayReconstruction)
+        .then_some(extras.guides.as_ref())
+        .flatten();
+    let (feature, id, used) = match reconstruction {
+        Some(_) => (
+            FEATURE_DLSS_RR,
+            context.reconstruction_viewport,
+            &context.used_reconstruction,
+        ),
+        None => (FEATURE_DLSS, context.viewport, &context.used_viewport),
+    };
+    let viewport = viewport(id);
     let camera = &record.camera;
     // The determinant and inverse follow DirectXMath so the SR singularity gate keeps its numerics.
     let (inverted, determinant) = xm::inverse(&xm::load(&camera.clip_to_previous_clip));
@@ -600,7 +758,7 @@ unsafe fn record_feature(
         depth_inverted: u8::from(camera.depth_inverted != 0),
         camera_motion: 1,
         motion_3d: 0,
-        reset: u8::from(frame.reset != 0),
+        reset: u8::from(frame.reset != 0 || context.switched(technique)),
     };
     // The record's motionVectorsJittered stays eFalse: the evaluation path supplies unjittered vectors.
     let constants = sdk::constants(&constants);
@@ -609,7 +767,7 @@ unsafe fn record_feature(
         return FEATURE_FAILED;
     }
     // From the first feature options call onward, this context can have SDK viewport state.
-    context.used_viewport.store(true, Ordering::Relaxed);
+    used.store(true, Ordering::Relaxed);
     let sdr = context.sdr.load(Ordering::Relaxed);
     let options = Options {
         mode: dlss_mode(context.quality.load(Ordering::Relaxed)),
@@ -621,21 +779,46 @@ unsafe fn record_feature(
         preset: context.preset,
         pre_exposure: frame.pre_exposure,
     };
-    let Some(set_options) = registration.options else {
-        return FEATURE_FAILED;
+    let options = options.payload();
+    let set = if let Some(guides) = reconstruction {
+        registration.reconstruction.map(|set| {
+            let preset = context.reconstruction_preset.load(Ordering::Relaxed);
+            let views = [camera.world_to_view, camera.view_to_world];
+            let options =
+                sdk::reconstruction_options(&options, preset, guides.roughness.is_null(), views);
+            unsafe { set(&viewport, &options) }
+        })
+    } else {
+        registration
+            .options
+            .map(|set| unsafe { set(&viewport, &sdk::options(&options)) })
     };
-    if unsafe { set_options(&viewport, &sdk::options(&options.payload())) } != RESULT_OK {
+    if set != Some(RESULT_OK) {
         return FEATURE_FAILED;
     }
     let mut tags = TagRecords::new();
     let mut batch = TagBatch::d3d12(frame, record);
-    batch.push(
-        extras.bias,
-        crate::streamline_sr::BIAS_CURRENT_COLOR,
-        [record.render_width, record.render_height],
-    );
+    let render = [record.render_width, record.render_height];
+    batch.push(extras.bias, tag::BIAS_CURRENT_COLOR, render);
+    if let Some(guides) = reconstruction {
+        let normals = if guides.roughness.is_null() {
+            tag::NORMAL_ROUGHNESS
+        } else {
+            tag::NORMALS
+        };
+        for (texture, kind) in [
+            (guides.diffuse_albedo, tag::ALBEDO),
+            (guides.specular_albedo, tag::SPECULAR_ALBEDO),
+            (guides.normals, normals),
+            (guides.roughness, tag::ROUGHNESS),
+            (guides.specular_hit_distance, tag::SPECULAR_HIT_DISTANCE),
+            (guides.specular_motion, tag::SPECULAR_MOTION),
+        ] {
+            batch.push(texture, kind, render);
+        }
+    }
     if !allocate {
-        batch.lifecycle = crate::streamline_sr::VALID_UNTIL_EVALUATE;
+        batch.lifecycle = tag::VALID_UNTIL_EVALUATE;
     }
     tags.fill(&batch);
     if allocate {
@@ -656,7 +839,7 @@ unsafe fn record_feature(
     }
     let (inputs, count) = tags.inputs(&raw const viewport.base);
     let evaluate = entries.evaluate_feature.expect("core entry");
-    if unsafe { evaluate(FEATURE_DLSS, token, inputs.as_ptr(), count, list) } == RESULT_OK {
+    if unsafe { evaluate(feature, token, inputs.as_ptr(), count, list) } == RESULT_OK {
         OK
     } else {
         FEATURE_FAILED

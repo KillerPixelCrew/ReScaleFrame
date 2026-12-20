@@ -41,6 +41,9 @@ typedef struct rsf_sr12_setup {
        the copy and the texture. The engine's texture is then undefined after an evaluation
        that failed. Refused for backends zero and spatial, which have no provider. */
     uint32_t output_unordered;
+    /* Appended with output_unordered. The model of DLSS ray reconstruction (4 to 6 are D, E and
+       F); zero lets the SDK choose. */
+    uint32_t dlss_rr_preset;
 } rsf_sr12_setup;
 
 /* How many recorded evaluations of one context may be unfinished on the GPU at once. */
@@ -76,6 +79,24 @@ RSF_RUNTIME_API rsf_backend_result rsf_sr12_evaluate(rsf_sr12*, void* command_li
    barrier on them. Frame captures then leave out the engine's own textures, and the motion
    check its raw motion. */
 #define RSF_SR12_INPUT_ENHANCED_LAYOUTS 0x1u
+/* What a ray-tracing engine knows of the surfaces it drew, for DLSS ray reconstruction:
+   ID3D12Resources covering the render extent from the origin, in NON_PIXEL_SHADER_RESOURCE.
+   Albedo is linear; normals are in world space. */
+typedef struct rsf_sr12_rr_guides {
+    uint32_t struct_size;
+    void* diffuse_albedo;
+    /* The specular albedo integrated over the view and the roughness, not F0. */
+    void* specular_albedo;
+    void* normals;
+    /* Linear roughness. Null: it is the fourth channel of the normals. */
+    void* roughness;
+    /* Optional: the length of the specular ray in world units. It is read with
+       world_to_view and view_to_clip of the pass's camera, which then have to be real. */
+    void* specular_hit_distance;
+    /* Optional, in place of the hit distance: the motion of what is seen in the reflection,
+       previous minus current, in pixels of the render extent. */
+    void* specular_motion;
+} rsf_sr12_rr_guides;
 /* What one evaluation can be given beyond the pass. Zeroed fields are absent. */
 typedef struct rsf_sr12_inputs {
     uint32_t struct_size;
@@ -86,6 +107,10 @@ typedef struct rsf_sr12_inputs {
        NON_PIXEL_SHADER_RESOURCE: how far the current colour is preferred to the history.
        Other providers have reactive_mask of the pass. */
     void* bias_current_color;
+    /* Null where the engine has none this frame. With them a DLSS context reconstructs the
+       frame by ray reconstruction where the registration has it, and by super resolution
+       otherwise; each change between the two resets the history. */
+    const rsf_sr12_rr_guides* rr_guides;
 } rsf_sr12_inputs;
 /* rsf_sr12_evaluate with more inputs; null inputs are the same call. */
 RSF_RUNTIME_API rsf_backend_result rsf_sr12_evaluate_inputs(rsf_sr12*, void* command_list,
@@ -97,6 +122,10 @@ RSF_RUNTIME_API rsf_backend_result rsf_sr12_evaluate_inputs(rsf_sr12*, void* com
 RSF_RUNTIME_API rsf_backend_result rsf_sr12_dlss_register(void* device, const rsf_dlss_setup*,
     void* engine_module, void** registration);
 RSF_RUNTIME_API void rsf_sr12_dlss_release(void* registration);
+/* Whether ray reconstruction can run: its plugin is loaded and the card and driver take it. */
+RSF_RUNTIME_API uint32_t rsf_sr12_dlss_rr_supported(const void* registration);
+/* Whether the last accepted evaluation was ray reconstruction. */
+RSF_RUNTIME_API uint32_t rsf_sr12_ray_reconstructed(const rsf_sr12*);
 /* Thread safe; snapshots apply without recreating the vendor context. */
 RSF_RUNTIME_API rsf_backend_result rsf_sr12_set_sharpening(rsf_sr12*, const rsf_sharpening_options*);
 RSF_RUNTIME_API void rsf_sr12_destroy(rsf_sr12*);

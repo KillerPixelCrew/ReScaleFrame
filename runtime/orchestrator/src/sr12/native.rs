@@ -59,6 +59,8 @@ pub(super) use crate::dlss_native12::exports::{
     rsf_dlss_native12_destroy as dlss_destroy, rsf_dlss_native12_evaluate as dlss_evaluate,
     rsf_dlss_native12_evaluate_borrowed as dlss_evaluate_borrowed,
     rsf_dlss_native12_plan as dlss_plan, rsf_dlss_native12_present as dlss_present,
+    rsf_dlss_native12_reconstructed as dlss_reconstructed,
+    rsf_dlss_native12_set_reconstruction_preset as dlss_set_reconstruction_preset,
     rsf_dlss_native12_set_sdr as dlss_set_sdr,
 };
 pub(super) use crate::fg12::handoff_inputs as fg_handoff;

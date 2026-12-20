@@ -84,6 +84,27 @@ unsafe extern "C" fn rsf_core_sr12_dlss_release(registration: *mut Registration)
     }
 }
 
+#[cfg_attr(not(test), unsafe(export_name = "rsf_sr12_dlss_rr_supported"))]
+unsafe extern "C" fn rsf_core_sr12_dlss_rr_supported(registration: *const Registration) -> u32 {
+    let registration = unsafe { registration.as_ref() };
+    u32::from(registration.is_some_and(|owner| owner.0.reconstruction.is_some()))
+}
+
+pub(crate) unsafe fn rsf_dlss_native12_set_reconstruction_preset(
+    context: *mut Context,
+    preset: u32,
+) {
+    if let Some(context) = unsafe { context.as_ref() } {
+        context
+            .reconstruction_preset
+            .store(preset, Ordering::Relaxed);
+    }
+}
+
+pub(crate) unsafe fn rsf_dlss_native12_reconstructed(context: *const Context) -> bool {
+    unsafe { context.as_ref() }.is_some_and(Context::reconstructed)
+}
+
 pub(crate) unsafe fn rsf_dlss_native12_create_registered(
     device: Handle,
     setup: *const Setup,

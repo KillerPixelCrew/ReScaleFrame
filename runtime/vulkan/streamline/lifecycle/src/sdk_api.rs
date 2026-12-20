@@ -31,6 +31,7 @@ pub const FEATURE_DLSS: u32 = 0;
 pub const FEATURE_REFLEX: u32 = 3;
 pub const FEATURE_PCL: u32 = 4;
 pub const FEATURE_DLSS_G: u32 = 1000;
+pub const FEATURE_DLSS_RR: u32 = 1001;
 pub const FEATURE_COMMON: u32 = u32::MAX;
 /// `sl::ResourceLifecycle::eValidUntilEvaluate`.
 pub const VALID_UNTIL_EVALUATE: u32 = 2;
@@ -197,6 +198,14 @@ pub const DLSS_OPTIONS: rsf_slvk_sdk_header = header(
     0x4c61,
     0x4101,
     [0xa9, 0x2d, 0x63, 0x8d, 0x42, 0x10, 0x57, 0xb8],
+    3,
+);
+/// `sl::DLSSDOptions` v3 header.
+pub const DLSSD_OPTIONS: rsf_slvk_sdk_header = header(
+    0x0ad8_7504,
+    0x774e,
+    0x4bf3,
+    [0x96, 0x33, 0xa4, 0x4d, 0x1f, 0x7f, 0x9c, 0xb8],
     3,
 );
 pub const DLSS_OPTIMAL: rsf_slvk_sdk_header = header(

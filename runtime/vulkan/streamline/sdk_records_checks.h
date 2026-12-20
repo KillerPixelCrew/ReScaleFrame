@@ -4,6 +4,7 @@
 #include "sdk_sr_options.h"
 #include <sl.h>
 #include <sl_dlss.h>
+#include <sl_dlss_d.h>
 #include <sl_reflex.h>
 #include <sl_pcl.h>
 #include <type_traits>
@@ -96,6 +97,10 @@ static_assert(sl::DLSSOptions::s_structType.data1 == 0x6ac826e4);
 static_assert(sizeof(sl::DLSSOptimalSettings) == sizeof(rsf_vkdlss_optimal) &&
     alignof(sl::DLSSOptimalSettings) == alignof(rsf_vkdlss_optimal));
 static_assert(sl::DLSSOptimalSettings::s_structType.data1 == 0xef1d0957);
+static_assert(sizeof(sl::DLSSDOptions) == sizeof(rsf_sldlssd_options) &&
+    alignof(sl::DLSSDOptions) == alignof(rsf_sldlssd_options));
+static_assert(sl::DLSSDOptions::s_structType.data1 == 0x0ad87504 && sl::kFeatureDLSS_RR == 1001);
+static_assert(uint32_t(sl::DLSSDNormalRoughnessMode::ePacked) == 1);
 static_assert(uint32_t(sl::DLSSMode::eDLAA) == 6 && uint32_t(sl::DLSSMode::eMaxQuality) == 3 &&
     uint32_t(sl::DLSSMode::eBalanced) == 2 && uint32_t(sl::DLSSMode::eMaxPerformance) == 1 &&
     uint32_t(sl::DLSSMode::eUltraPerformance) == 4);
@@ -246,6 +251,17 @@ static_assert(RSF_SL_FIELD_OFFSET(sl::DLSSOptions, ultraQualityPreset) ==
 RSF_SL_SR(useAutoExposure, auto_exposure);
 RSF_SL_SR(alphaUpscalingEnabled, alpha_upscaling);
 #undef RSF_SL_SR
+#define RSF_SL_RR(vendor, wire) \
+    static_assert(RSF_SL_FIELD_OFFSET(sl::DLSSDOptions, vendor) == RSF_SL_FIELD_OFFSET(rsf_sldlssd_options, wire))
+RSF_SL_RR(mode, mode);
+RSF_SL_RR(preExposure, pre_exposure);
+RSF_SL_RR(colorBuffersHDR, hdr);
+RSF_SL_RR(normalRoughnessMode, roughness_mode);
+RSF_SL_RR(worldToCameraView, world_to_view);
+RSF_SL_RR(cameraViewToWorld, view_to_world);
+RSF_SL_RR(alphaUpscalingEnabled, alpha_upscaling);
+RSF_SL_RR(dlaaPreset, presets);
+#undef RSF_SL_RR
 static_assert(RSF_SL_FIELD_OFFSET(sl::DLSSOptimalSettings, optimalRenderWidth) ==
     RSF_SL_FIELD_OFFSET(rsf_vkdlss_optimal, width) &&
     RSF_SL_FIELD_OFFSET(sl::DLSSOptimalSettings, optimalRenderHeight) ==

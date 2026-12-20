@@ -16,7 +16,9 @@ use crate::sr_session::checked;
 use crate::sync::lock;
 use crate::sys::*;
 use crate::sys::{RSF_SR_AUTO, RSF_SR_DLSS, RSF_SR_NONE};
-use crate::sys::{rsf_sr12_inputs as Inputs, rsf_sr12_setup as Setup};
+use crate::sys::{
+    rsf_sr12_inputs as Inputs, rsf_sr12_rr_guides as Guides, rsf_sr12_setup as Setup,
+};
 use rsf_game_sys::backend_result::{
     ABI_MISMATCH, FEATURE_FAILED, INIT_FAILED, INVALID_ARGUMENT, NOT_READY, OK, STALE_RESOURCES,
 };
@@ -466,6 +468,9 @@ struct Gpu {
     spatial: Option<(IUnknown, Heaps)>,
 }
 
+// The textures of rsf_sr12_rr_guides.
+const GUIDES: usize = 6;
+
 // One descriptor heap for each command slot.
 type Heaps = [IUnknown; SLOTS];
 
@@ -492,6 +497,7 @@ struct State {
     // used again, which the caller does only after that recording completed.
     masks: [[Option<IUnknown>; 2]; SLOTS],
     bias: [Option<IUnknown>; SLOTS],
+    guides: [[Option<IUnknown>; GUIDES]; SLOTS],
     history: History,
     captured: [Captured; SLOTS],
     motion_readback: [Option<IUnknown>; SLOTS],
@@ -604,7 +610,10 @@ unsafe fn open_vendor(
             };
         }
         if result == OK {
-            unsafe { native::dlss_set_sdr(context.cast(), setup.input_sdr) };
+            unsafe {
+                native::dlss_set_sdr(context.cast(), setup.input_sdr);
+                native::dlss_set_reconstruction_preset(context.cast(), setup.dlss_rr_preset);
+            };
         }
         return (vendor, result, width, height);
     }
@@ -922,6 +931,7 @@ unsafe fn create_parts(setup: *const Setup, planned_dlss: Option<(u32, u32)>) ->
             exposure_initialized: external_exposure,
             masks: [const { [None, None] }; SLOTS],
             bias: [const { None }; SLOTS],
+            guides: [const { [const { None }; GUIDES] }; SLOTS],
             history: History::default(),
             captured: std::array::from_fn(|_| Captured {
                 record: unsafe { std::mem::zeroed() },
@@ -1468,6 +1478,37 @@ impl Sr12 {
             .then(|| unsafe { retain_object(mask) })
     }
 
+    // The guides of ray reconstruction with their textures retained, or neither: a frame without
+    // usable ones is upscaled by super resolution.
+    unsafe fn guides(&self, inputs: &Inputs) -> Option<(Guides, [Option<IUnknown>; GUIDES])> {
+        let guides = unsafe { checked(inputs.rr_guides) }?;
+        let textures = [
+            guides.diffuse_albedo,
+            guides.specular_albedo,
+            guides.normals,
+            guides.roughness,
+            guides.specular_hit_distance,
+            guides.specular_motion,
+        ];
+        if textures[..3].iter().any(|texture| texture.is_null()) {
+            return None;
+        }
+        let covers = |texture: Handle| {
+            let desc = unsafe { native::describe(texture) };
+            single_texture(&desc)
+                && unsafe { self.owned(texture) }
+                && desc.width >= u64::from(self.width)
+                && desc.height >= self.height
+        };
+        textures
+            .iter()
+            .all(|&texture| texture.is_null() || covers(texture))
+            .then(|| {
+                let held = textures.map(|texture| unsafe { retain_object(texture) });
+                (*guides, held)
+            })
+    }
+
     unsafe fn evaluate(&self, list: Handle, pass: &Pass, slot: usize, inputs: &Inputs) -> i32 {
         // Frame captures and the motion check move what they read to COPY_SOURCE and back.
         let leased_barriers = inputs.flags & RSF_SR12_INPUT_ENHANCED_LAYOUTS == 0;
@@ -1610,10 +1651,17 @@ impl Sr12 {
         } else {
             1.0
         };
+        let guides = if let Vendor::Dlss(_) = self.native.vendor {
+            unsafe { self.guides(inputs) }
+        } else {
+            None
+        };
         let extras = Extras {
             bias: raw(bias.as_ref()),
+            guides: guides.as_ref().map(|(guides, _)| *guides),
         };
         state.bias[slot] = bias;
+        state.guides[slot] = guides.map(|(_, held)| held).unwrap_or_default();
         frame.reset = u32::from(
             reset || unsafe { native::capture_force_reset(self.capture(), record.frame_id) } != 0,
         );
@@ -2007,6 +2055,16 @@ pub(super) unsafe extern "C" fn rsf_core_sr12_evaluate_inputs(
         return INVALID_ARGUMENT;
     };
     unsafe { owner.evaluate(list, pass, slot as usize, inputs) }
+}
+
+#[unsafe(export_name = "rsf_sr12_ray_reconstructed")]
+extern "C" fn rsf_core_sr12_ray_reconstructed(owner: *const Sr12) -> u32 {
+    match unsafe { owner.as_ref() }.map(|owner| &owner.native.vendor) {
+        Some(Vendor::Dlss(context)) => {
+            u32::from(unsafe { native::dlss_reconstructed(context.as_ptr().cast()) })
+        }
+        _ => 0,
+    }
 }
 
 #[unsafe(export_name = "rsf_sr12_set_sharpening")]

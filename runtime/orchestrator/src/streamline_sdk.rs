@@ -34,20 +34,20 @@ use std::ptr::null_mut;
 use windows::core::PCWSTR;
 
 pub(crate) use crate::sys::{
-    rsf_slvk_sdk_adapter as AdapterInfo, rsf_slvk_sdk_constants as Constants,
-    rsf_slvk_sdk_feature_version as FeatureVersion, rsf_slvk_sdk_fg_options as FgOptions,
-    rsf_slvk_sdk_fg_state as DlssgState, rsf_slvk_sdk_header as Header,
-    rsf_slvk_sdk_pcl_options as PclOptions, rsf_slvk_sdk_pcl_state as PclState,
-    rsf_slvk_sdk_preferences as Preferences, rsf_slvk_sdk_reflex_options as ReflexOptions,
-    rsf_slvk_sdk_reflex_state as ReflexState, rsf_slvk_sdk_requirements as Requirements,
-    rsf_slvk_sdk_resource as Resource, rsf_slvk_sdk_tag as ResourceTag,
-    rsf_slvk_sdk_version as Version, rsf_vkdlss_optimal as DlssOptimal,
-    rsf_vkdlss_options as DlssOptions,
+    rsf_sldlssd_options as DlssdOptions, rsf_slvk_sdk_adapter as AdapterInfo,
+    rsf_slvk_sdk_constants as Constants, rsf_slvk_sdk_feature_version as FeatureVersion,
+    rsf_slvk_sdk_fg_options as FgOptions, rsf_slvk_sdk_fg_state as DlssgState,
+    rsf_slvk_sdk_header as Header, rsf_slvk_sdk_pcl_options as PclOptions,
+    rsf_slvk_sdk_pcl_state as PclState, rsf_slvk_sdk_preferences as Preferences,
+    rsf_slvk_sdk_reflex_options as ReflexOptions, rsf_slvk_sdk_reflex_state as ReflexState,
+    rsf_slvk_sdk_requirements as Requirements, rsf_slvk_sdk_resource as Resource,
+    rsf_slvk_sdk_tag as ResourceTag, rsf_slvk_sdk_version as Version,
+    rsf_vkdlss_optimal as DlssOptimal, rsf_vkdlss_options as DlssOptions,
 };
 pub(crate) use rsf_streamline_vk::sdk_api::{
-    DLSS_OPTIMAL, DLSS_OPTIONS, Entries, FEATURE_COMMON, FEATURE_DLSS, FEATURE_DLSS_G, FEATURE_PCL,
-    FEATURE_REFLEX, HookAfterPresent, HookPresent, OK, PCL_STATE, PREFERENCES, REFLEX_STATE,
-    RESOURCE, SDK_VERSION, TAG, header, viewport,
+    DLSS_OPTIMAL, DLSS_OPTIONS, DLSSD_OPTIONS, Entries, FEATURE_COMMON, FEATURE_DLSS,
+    FEATURE_DLSS_G, FEATURE_DLSS_RR, FEATURE_PCL, FEATURE_REFLEX, HookAfterPresent, HookPresent,
+    OK, PCL_STATE, PREFERENCES, REFLEX_STATE, RESOURCE, SDK_VERSION, TAG, header, viewport,
 };
 pub(crate) use rsf_streamline_vk::sdk_camera_defaults::constants as default_constants;
 pub(crate) use rsf_streamline_vk::sdk_fg_options::{pack as fg_options, state as dlssg_state};
@@ -267,6 +267,31 @@ pub(crate) fn options(input: &OptionPayload) -> DlssOptions {
         alpha_upscaling: u8::from(input.alpha != 0),
         pre_exposure: input.pre_exposure,
         ..plan_options(&input.dimensions)
+    }
+}
+
+/// `sl::DLSSDOptions` for the size, mode and pre-exposure of `sr`. Ray reconstruction finds the
+/// exposure itself and takes HDR colour only.
+pub(crate) fn reconstruction_options(
+    sr: &OptionPayload,
+    preset: u32,
+    packed_roughness: bool,
+    [world_to_view, view_to_world]: [[f32; 16]; 2],
+) -> DlssdOptions {
+    DlssdOptions {
+        base: DLSSD_OPTIONS,
+        mode: sr.dimensions.mode,
+        width: sr.dimensions.width,
+        height: sr.dimensions.height,
+        sharpness: 0.0,
+        pre_exposure: sr.pre_exposure,
+        exposure_scale: 1.0,
+        hdr: 1,
+        roughness_mode: u32::from(packed_roughness),
+        world_to_view,
+        view_to_world,
+        presets: [preset; 6],
+        ..Default::default()
     }
 }
 

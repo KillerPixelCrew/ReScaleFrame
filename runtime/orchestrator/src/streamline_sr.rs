@@ -142,6 +142,13 @@ pub(super) const MOTION: u32 = 1;
 pub(super) const EXPOSURE: u32 = 13;
 pub(super) const TRANSPARENCY_HINT: u32 = 27;
 pub(super) const BIAS_CURRENT_COLOR: u32 = 29;
+pub(super) const NORMALS: u32 = 5;
+pub(super) const ROUGHNESS: u32 = 6;
+pub(super) const ALBEDO: u32 = 7;
+pub(super) const SPECULAR_ALBEDO: u32 = 8;
+pub(super) const SPECULAR_MOTION: u32 = 10;
+pub(super) const NORMAL_ROUGHNESS: u32 = 14;
+pub(super) const SPECULAR_HIT_DISTANCE: u32 = 42;
 pub(super) const COLOR_BEFORE_TRANSPARENCY: u32 = 40;
 pub(super) const TRANSPARENCY_LAYER: u32 = 51;
 

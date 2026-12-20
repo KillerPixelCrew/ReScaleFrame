@@ -75,6 +75,9 @@ struct World {
     masks: Vec<String>,
     // The pre-exposure and the bias mask of the last DLSS evaluation.
     extras: (f32, String),
+    // The guides of the last DLSS evaluation, empty without any.
+    guides: Vec<String>,
+    reconstruction_preset: u32,
 }
 
 thread_local! {
@@ -154,6 +157,12 @@ pub(super) unsafe extern "C" fn dlss_plan(
 pub(super) unsafe extern "C" fn dlss_set_sdr(_: Handle, sdr: u32) {
     event(format!("dlss-sdr {sdr}"));
 }
+pub(super) unsafe fn dlss_set_reconstruction_preset(_: Handle, preset: u32) {
+    with(|world| world.reconstruction_preset = preset);
+}
+pub(super) unsafe fn dlss_reconstructed(_: Handle) -> bool {
+    with(|world| !world.guides.is_empty())
+}
 pub(super) unsafe fn dlss_evaluate(
     _: Handle,
     list: Handle,
@@ -162,6 +171,18 @@ pub(super) unsafe fn dlss_evaluate(
 ) -> i32 {
     with(|world| {
         world.extras = (unsafe { (*frame).pre_exposure }, name(extras.bias));
+        world.guides = extras.guides.map_or_else(Vec::new, |guides| {
+            [
+                guides.diffuse_albedo,
+                guides.specular_albedo,
+                guides.normals,
+                guides.roughness,
+                guides.specular_hit_distance,
+                guides.specular_motion,
+            ]
+            .map(name)
+            .to_vec()
+        });
     });
     unsafe { evaluated(list, frame) }
 }
@@ -521,11 +542,11 @@ pub(super) mod native {
         create_pipeline, create_readback, create_spatial_pipeline, create_texture, depth_domains,
         describe_stub as describe, dispatch, dlss_create, dlss_create_registered,
         dlss_create_shared, dlss_destroy, dlss_evaluate, dlss_evaluate_borrowed, dlss_plan,
-        dlss_present, dlss_set_sdr, dump_begin_record, dump_pass_metadata, dump_result,
-        dump_sr_frame, fg_handoff, map, owned_by, session_create, session_destroy,
-        session_evaluate, session_get_status, session_select, sharpen_create, sharpen_destroy,
-        sharpen_run, transition, unmap, warm_up_session, write_exposure_upload, write_srv,
-        write_uav,
+        dlss_present, dlss_reconstructed, dlss_set_reconstruction_preset, dlss_set_sdr,
+        dump_begin_record, dump_pass_metadata, dump_result, dump_sr_frame, fg_handoff, map,
+        owned_by, session_create, session_destroy, session_evaluate, session_get_status,
+        session_select, sharpen_create, sharpen_destroy, sharpen_run, transition, unmap,
+        warm_up_session, write_exposure_upload, write_srv, write_uav,
     };
 }
 unsafe extern "C" fn log(user: *mut c_void, message: *const c_char) {
@@ -837,6 +858,7 @@ fn further_inputs_reach_dlss_and_leave_the_engines_textures_without_barriers() {
         flags: RSF_SR12_INPUT_ENHANCED_LAYOUTS,
         pre_exposure: 4.0,
         bias_current_color: bias,
+        rr_guides: ptr::null(),
     };
     let run = |pass: &Pass, inputs: &Inputs| unsafe {
         rsf_core_sr12_evaluate_inputs(owner, scene.list, pass, 0, inputs)
@@ -873,6 +895,72 @@ fn further_inputs_reach_dlss_and_leave_the_engines_textures_without_barriers() {
         rsf_core_sr12_destroy(owner);
         release(bias.cast());
         release(small.cast());
+    }
+    scene.release();
+}
+
+#[test]
+fn guides_reach_dlss_whole_or_not_at_all() {
+    let scene = Scene::new(RENDER, OUTPUT);
+    with(|world| world.plan = RENDER);
+    let setup = Setup {
+        dlss_rr_preset: 5,
+        ..scene.setup(RSF_SR_DLSS, 2, OUTPUT)
+    };
+    let (result, owner) = create_with(&setup);
+    assert_eq!(result, OK);
+    assert_eq!(with(|world| world.reconstruction_preset), 5);
+    let guide = |label: &str, width| {
+        fake(
+            label,
+            texture(width, RENDER.1, RGBA16_FLOAT, RGBA16_FLOAT),
+            scene.device,
+        )
+    };
+    let wide = u64::from(RENDER.0);
+    let textures = [
+        guide("albedo", wide),
+        guide("specular", wide),
+        guide("normals", wide),
+        guide("small", 8),
+    ];
+    let mut guides = Guides {
+        struct_size: size_of::<Guides>() as u32,
+        diffuse_albedo: textures[0],
+        specular_albedo: textures[1],
+        normals: textures[2],
+        ..Guides::default()
+    };
+    let run = |frame: u64, guides: &Guides| {
+        let inputs = Inputs {
+            struct_size: size_of::<Inputs>() as u32,
+            rr_guides: guides,
+            ..Inputs::default()
+        };
+        let pass = scene.pass(frame, RENDER, OUTPUT);
+        let result = unsafe { rsf_core_sr12_evaluate_inputs(owner, scene.list, &pass, 0, &inputs) };
+        assert_eq!(result, OK);
+        assert_eq!(
+            rsf_core_sr12_ray_reconstructed(owner) != 0,
+            with(|world| !world.guides.is_empty())
+        );
+        with(|world| world.guides.clone())
+    };
+    assert_eq!(
+        run(1, &guides),
+        ["albedo", "specular", "normals", "null", "null", "null"]
+    );
+    // One that does not cover the picture leaves the frame to super resolution.
+    guides.specular_hit_distance = textures[3];
+    assert!(run(2, &guides).is_empty());
+    guides.specular_hit_distance = ptr::null_mut();
+    guides.normals = ptr::null_mut();
+    assert!(run(3, &guides).is_empty());
+    unsafe {
+        rsf_core_sr12_destroy(owner);
+        for texture in textures {
+            release(texture.cast());
+        }
     }
     scene.release();
 }
