@@ -634,7 +634,13 @@ unsafe fn open_vendor(
     alternate.open.device = device;
     alternate.open.output_width = setup.output_width;
     alternate.open.output_height = setup.output_height;
-    alternate.open.dynamic_resolution = 1;
+    // An engine's own extent is the context's for its life; a planned one is the provider's.
+    let fixed = abi2 && setup.engine_input_extents != 0;
+    alternate.open.dynamic_resolution = u32::from(!fixed);
+    if fixed {
+        alternate.open.max_render_width = setup.render_width;
+        alternate.open.max_render_height = setup.render_height;
+    }
     alternate.open.hdr = u32::from(setup.input_sdr == 0);
     alternate.open.auto_exposure = u32::from(setup.input_sdr == 0 && !external_exposure);
     alternate.open.inverted_depth = setup.inverted_depth;

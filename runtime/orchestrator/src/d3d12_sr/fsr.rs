@@ -155,7 +155,17 @@ impl Owner {
             width: desc.output_width,
             height: desc.output_height,
         };
-        data.upscale.maxRenderSize = output;
+        let or_output = |asked: u32, output: u32| {
+            if asked == 0 {
+                output
+            } else {
+                asked.min(output)
+            }
+        };
+        data.upscale.maxRenderSize = FfxApiDimensions2D {
+            width: or_output(desc.max_render_width, output.width),
+            height: or_output(desc.max_render_height, output.height),
+        };
         data.upscale.maxUpscaleSize = output;
         for (condition, flag) in [
             (desc.hdr, FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE),

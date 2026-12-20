@@ -6,7 +6,8 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-#define RSF_SR_SESSION_ABI_VERSION 1u
+/* 2: rsf_sr_open_desc grew inside the setup. */
+#define RSF_SR_SESSION_ABI_VERSION 2u
 typedef uint32_t rsf_sr_backend;
 #define RSF_SR_NONE 0u
 #define RSF_SR_DLSS 1u

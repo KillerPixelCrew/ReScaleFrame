@@ -29,7 +29,7 @@
 extern "C" {
 #endif
 
-#define RSF_BACKEND_ABI_VERSION 4u
+#define RSF_BACKEND_ABI_VERSION 5u
 
 /* Ordered as the Rust capability model orders them, so the two can be compared field by field
    rather than through a mapping nobody maintains. */
@@ -231,6 +231,10 @@ typedef struct rsf_sr_open_desc {
     /* Zero selects the newest installed version of that family; otherwise require this ID. */
     uint64_t version_id;
     uint32_t depth_infinite;
+    /* ABI 5: the largest render extent this context will be given; zero: the output extent.
+       FSR sizes its internal textures by it, and its picture depends on them. */
+    uint32_t max_render_width;
+    uint32_t max_render_height;
 } rsf_sr_open_desc;
 
 /* What a reconstruction is given for one frame. Always ONLY_NOW: it consumes them during the call,

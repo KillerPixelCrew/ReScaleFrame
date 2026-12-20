@@ -79,6 +79,8 @@ struct World {
     guides: Vec<String>,
     reconstruction_preset: u32,
     meters: f32,
+    // Dynamic resolution and the largest render extent the last session was made with.
+    session_extent: (u32, u32, u32),
 }
 
 thread_local! {
@@ -245,6 +247,13 @@ pub(super) unsafe extern "C" fn session_create(
         "session-create hdr={} auto={}",
         open.hdr, open.auto_exposure
     ));
+    with(|world| {
+        world.session_extent = (
+            open.dynamic_resolution,
+            open.max_render_width,
+            open.max_render_height,
+        );
+    });
     unsafe { out.write(SESSION as Handle) };
     OK
 }
@@ -965,6 +974,22 @@ fn guides_reach_dlss_whole_or_not_at_all() {
         for texture in textures {
             release(texture.cast());
         }
+    }
+    scene.release();
+}
+
+#[test]
+fn an_engines_own_extent_is_the_largest_its_provider_is_made_for() {
+    let scene = Scene::new(RENDER, OUTPUT);
+    with(|world| world.plan = RENDER);
+    let mut setup = scene.setup(RSF_SR_FSR3, 2, OUTPUT);
+    for (engine, expected) in [(0, (1, 0, 0)), (1, (0, RENDER.0, RENDER.1))] {
+        setup.engine_input_extents = engine;
+        (setup.render_width, setup.render_height) = RENDER;
+        let (result, owner) = create_with(&setup);
+        assert_eq!(result, OK);
+        assert_eq!(with(|world| world.session_extent), expected);
+        unsafe { rsf_core_sr12_destroy(owner) };
     }
     scene.release();
 }
