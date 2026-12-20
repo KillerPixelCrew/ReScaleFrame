@@ -60,7 +60,8 @@ typedef struct rsf_dlss_setup {
     const char* interposer_path_utf8;
     /* Absolute path to the directory holding `sl.common.dll`, `sl.dlss.dll` and `nvngx_dlss.dll`.
        Streamline looks next to the host executable otherwise, and the host executable here is the
-       game, which must not be written to. */
+       game, which must not be written to. The native D3D12 path takes several, separated by
+       semicolons, searched in order: plugins and models may lie apart. */
     const char* plugin_directory_utf8;
     /* Optional. Where Streamline writes its own log. Null disables that. */
     const char* log_directory_utf8;

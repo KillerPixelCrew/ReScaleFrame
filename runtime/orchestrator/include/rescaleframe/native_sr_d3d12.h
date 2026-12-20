@@ -72,6 +72,31 @@ RSF_RUNTIME_API rsf_backend_result rsf_sr12_plan(const rsf_sr12*, uint32_t* widt
 // resize/destroy. Command slot is below RSF_SR12_COMMAND_SLOTS.
 RSF_RUNTIME_API rsf_backend_result rsf_sr12_evaluate(rsf_sr12*, void* command_list,
     const rsf_game_render_pass*, uint32_t command_slot);
+/* The engine drives the leased textures with enhanced barriers: the Runtime records no legacy
+   barrier on them. Frame captures then leave out the engine's own textures, and the motion
+   check its raw motion. */
+#define RSF_SR12_INPUT_ENHANCED_LAYOUTS 0x1u
+/* What one evaluation can be given beyond the pass. Zeroed fields are absent. */
+typedef struct rsf_sr12_inputs {
+    uint32_t struct_size;
+    uint32_t flags;
+    /* What the engine already multiplied the colour with. Zero, negative or not finite: 1. */
+    float pre_exposure;
+    /* DLSS only: an ID3D12Resource with one channel in [0, 1] over the render extent, in
+       NON_PIXEL_SHADER_RESOURCE: how far the current colour is preferred to the history.
+       Other providers have reactive_mask of the pass. */
+    void* bias_current_color;
+} rsf_sr12_inputs;
+/* rsf_sr12_evaluate with more inputs; null inputs are the same call. */
+RSF_RUNTIME_API rsf_backend_result rsf_sr12_evaluate_inputs(rsf_sr12*, void* command_list,
+    const rsf_game_render_pass*, uint32_t command_slot, const rsf_sr12_inputs*);
+/* A DLSS registration for rsf_sr12_setup.dlss_registration that outlives single contexts.
+   engine_module is the interposer the engine itself initialised with DLSS among its features;
+   every pass then carries the engine's frame token in native_frame_context. Null: the Runtime
+   loads and owns Streamline. Release it after the last context is destroyed. */
+RSF_RUNTIME_API rsf_backend_result rsf_sr12_dlss_register(void* device, const rsf_dlss_setup*,
+    void* engine_module, void** registration);
+RSF_RUNTIME_API void rsf_sr12_dlss_release(void* registration);
 /* Thread safe; snapshots apply without recreating the vendor context. */
 RSF_RUNTIME_API rsf_backend_result rsf_sr12_set_sharpening(rsf_sr12*, const rsf_sharpening_options*);
 RSF_RUNTIME_API void rsf_sr12_destroy(rsf_sr12*);

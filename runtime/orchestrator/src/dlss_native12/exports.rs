@@ -66,6 +66,24 @@ pub(crate) unsafe fn rsf_dlss_native12_registration_borrow(
     unsafe { register(device, setup, module, out) }
 }
 
+/// `engine_module` null: the Runtime loads and owns Streamline.
+#[cfg_attr(not(test), unsafe(export_name = "rsf_sr12_dlss_register"))]
+unsafe extern "C" fn rsf_core_sr12_dlss_register(
+    device: Handle,
+    setup: *const Setup,
+    engine_module: Handle,
+    out: *mut *mut Registration,
+) -> i32 {
+    unsafe { register(device, setup, engine_module, out) }
+}
+
+#[cfg_attr(not(test), unsafe(export_name = "rsf_sr12_dlss_release"))]
+unsafe extern "C" fn rsf_core_sr12_dlss_release(registration: *mut Registration) {
+    if !registration.is_null() {
+        drop(unsafe { Box::from_raw(registration) });
+    }
+}
+
 pub(crate) unsafe fn rsf_dlss_native12_create_registered(
     device: Handle,
     setup: *const Setup,
@@ -160,11 +178,12 @@ pub(crate) unsafe fn rsf_dlss_native12_evaluate(
     context: *mut Context,
     list: Handle,
     frame: *const Frame,
+    extras: &Extras,
 ) -> i32 {
     if context.is_null() || list.is_null() {
         return INVALID_ARGUMENT;
     }
-    unsafe { rsf_core_dlss_native12_evaluate(&*context, list, frame, null_mut()) }
+    unsafe { rsf_core_dlss_native12_evaluate(&*context, list, frame, null_mut(), extras) }
 }
 
 pub(crate) unsafe fn rsf_dlss_native12_evaluate_borrowed(
@@ -172,11 +191,12 @@ pub(crate) unsafe fn rsf_dlss_native12_evaluate_borrowed(
     list: Handle,
     frame: *const Frame,
     token: Handle,
+    extras: &Extras,
 ) -> i32 {
     if context.is_null() || list.is_null() || token.is_null() {
         return INVALID_ARGUMENT;
     }
-    unsafe { rsf_core_dlss_native12_evaluate(&*context, list, frame, token) }
+    unsafe { rsf_core_dlss_native12_evaluate(&*context, list, frame, token, extras) }
 }
 
 pub(crate) unsafe fn rsf_dlss_native12_destroy(context: *mut Context) {

@@ -140,9 +140,46 @@ impl Route {
 /// What slInit borrows from the registration through SDK shutdown.
 struct InitStrings {
     application: sdk::ApplicationStrings,
-    plugin_paths: [*const u16; 1],
+    plugin_paths: Vec<*const u16>,
     feature: u32,
-    _directory: Vec<u16>,
+    _directories: Vec<Vec<u16>>,
+}
+
+/// The plugin directories of a setup, in search order.
+unsafe fn plugin_directories(setup: &Setup) -> Option<Vec<Vec<u16>>> {
+    if setup.plugin_directory_utf8.is_null() {
+        return None;
+    }
+    let directories = unsafe { CStr::from_ptr(setup.plugin_directory_utf8) }
+        .to_str()
+        .ok()?
+        .split(';')
+        .filter(|directory| !directory.is_empty())
+        .map(|directory| {
+            let directory = std::ffi::CString::new(directory).ok()?;
+            unsafe { wide_path(directory.as_ptr()) }
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (!directories.is_empty()).then_some(directories)
+}
+
+#[test]
+fn plugin_directories_are_searched_in_the_order_given() {
+    let list = |text: &CStr| {
+        let setup = Setup {
+            plugin_directory_utf8: text.as_ptr(),
+            ..Default::default()
+        };
+        unsafe { plugin_directories(&setup) }.map(|directories| {
+            directories
+                .iter()
+                .map(|path| String::from_utf16_lossy(path).replace('\0', ""))
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(list(c"C:\\one").unwrap(), ["C:\\one"]);
+    assert_eq!(list(c"C:\\b;;C:\\a;").unwrap(), ["C:\\b", "C:\\a"]);
+    assert!(list(c";").is_none());
 }
 
 struct RegistrationResources {
@@ -198,18 +235,18 @@ impl DeviceRegistration {
         }
         let interposer =
             unsafe { wide_path(setup.interposer_path_utf8) }.ok_or(INVALID_ARGUMENT)?;
-        let directory =
-            unsafe { wide_path(setup.plugin_directory_utf8) }.ok_or(INVALID_ARGUMENT)?;
+        let directories = unsafe { plugin_directories(setup) }.ok_or(INVALID_ARGUMENT)?;
         let (entries, lease) = route.module(device, setup, &interposer, module)?;
         if !has_core(&entries) {
             return Err(MISSING_ENTRY_POINT);
         }
         let mut strings = Box::new(InitStrings {
             application: unsafe { sdk::ApplicationStrings::copy(setup) },
-            plugin_paths: [directory.as_ptr()],
+            plugin_paths: directories.iter().map(|path| path.as_ptr()).collect(),
             feature: FEATURE_DLSS,
-            _directory: directory,
+            _directories: directories,
         });
+        let num_plugin_paths = strings.plugin_paths.len() as u32;
         let plugin_paths = strings.plugin_paths.as_mut_ptr();
         let feature = &raw const strings.feature;
         let [engine_version, project] = strings.application.pointers();
@@ -235,7 +272,7 @@ impl DeviceRegistration {
                 base: PREFERENCES,
                 log_level: LOG_LEVEL_DEFAULT,
                 plugin_paths,
-                num_plugin_paths: 1,
+                num_plugin_paths,
                 flags: PREFERENCE_MANUAL_HOOKING | PREFERENCE_FRAME_TAGGING,
                 features: feature,
                 num_features: 1,
@@ -468,13 +505,27 @@ unsafe fn rsf_core_dlss_native12_plan(
     OK
 }
 
+/// Inputs of one evaluation that only DLSS takes.
+#[derive(Clone, Copy)]
+pub(crate) struct Extras {
+    /// Where the current colour is preferred to the history, over the render extent.
+    pub(crate) bias: Handle,
+}
+
+impl Default for Extras {
+    fn default() -> Self {
+        Self { bias: null_mut() }
+    }
+}
+
 unsafe fn rsf_core_dlss_native12_evaluate(
     context: &Context,
     list: Handle,
     frame: *const Frame,
     engine_token: Handle,
+    extras: &Extras,
 ) -> i32 {
-    unsafe { record_feature(context, list, frame, engine_token, false) }
+    unsafe { record_feature(context, list, frame, engine_token, extras, false) }
 }
 
 pub(super) unsafe fn allocate_private(
@@ -486,7 +537,7 @@ pub(super) unsafe fn allocate_private(
     if !matches!(context.registration.route, Route::Owned) {
         return INVALID_ARGUMENT;
     }
-    unsafe { record_feature(context, list, frame, null_mut(), true) }
+    unsafe { record_feature(context, list, frame, null_mut(), &Extras::default(), true) }
 }
 
 unsafe fn record_feature(
@@ -494,6 +545,7 @@ unsafe fn record_feature(
     list: Handle,
     frame: *const Frame,
     engine_token: Handle,
+    extras: &Extras,
     allocate: bool,
 ) -> i32 {
     let registration = &context.registration;
@@ -567,6 +619,7 @@ unsafe fn record_feature(
         auto_exposure: (!sdr && frame.exposure.resource.is_null()).into(),
         alpha: 0,
         preset: context.preset,
+        pre_exposure: frame.pre_exposure,
     };
     let Some(set_options) = registration.options else {
         return FEATURE_FAILED;
@@ -575,7 +628,13 @@ unsafe fn record_feature(
         return FEATURE_FAILED;
     }
     let mut tags = TagRecords::new();
-    tags.fill(&TagBatch::d3d12(frame, record));
+    let mut batch = TagBatch::d3d12(frame, record);
+    batch.push(
+        extras.bias,
+        crate::streamline_sr::BIAS_CURRENT_COLOR,
+        [record.render_width, record.render_height],
+    );
+    tags.fill(&batch);
     let (tags, count) = tags.tags();
     let set_tags = entries.set_tag_for_frame.expect("core entry");
     if unsafe { set_tags(token, &viewport, tags, count, list) } != RESULT_OK {

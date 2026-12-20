@@ -856,6 +856,8 @@ unsafe fn rsf_core_dlss_streamline_evaluate(
         hdr: (frame.color_encoded == 0).into(),
         auto_exposure: (frame.exposure.is_null() && frame.color_encoded == 0).into(),
         alpha: (frame.alpha != 0).into(),
+        // The D3D11 bridge has no pre-exposure input.
+        pre_exposure: 1.0,
         preset: frame.preset,
     };
     let applied = &mut session.applied[slot as usize];

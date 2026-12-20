@@ -5,6 +5,7 @@
 // handoff of accepted normalized depth and motion to the D3D12 frame generation owner.
 // Its native calls go through `native` (sr12/native.rs; fakes under test).
 use crate::com_ref;
+use crate::dlss_native12::Extras;
 use crate::dxgi_format::{
     D24_UNORM_S8_UINT, D32_FLOAT, D32_FLOAT_S8X24_UINT, R8_UNORM, R16_UNORM, R24_UNORM_X8_TYPELESS,
     R24G8_TYPELESS, R32_TYPELESS, R32G8X24_TYPELESS, RGBA16_FLOAT, RGBA32_FLOAT, half_to_f32,
@@ -13,9 +14,9 @@ use crate::retain_object;
 use crate::sharpening_policy;
 use crate::sr_session::checked;
 use crate::sync::lock;
-use crate::sys::rsf_sr12_setup as Setup;
 use crate::sys::*;
 use crate::sys::{RSF_SR_AUTO, RSF_SR_DLSS, RSF_SR_NONE};
+use crate::sys::{rsf_sr12_inputs as Inputs, rsf_sr12_setup as Setup};
 use rsf_game_sys::backend_result::{
     ABI_MISMATCH, FEATURE_FAILED, INIT_FAILED, INVALID_ARGUMENT, NOT_READY, OK, STALE_RESOURCES,
 };
@@ -237,6 +238,8 @@ fn motion_statistics(mapped: &[u8]) -> (f32, f32, u32) {
 #[derive(Clone, Copy)]
 struct MotionSample {
     frame: u64,
+    /// The engine's motion was left out: no barrier may be recorded on it.
+    raw_missing: bool,
     raw_bottom_up: bool,
     extent: (u32, u32),
     clip_to_previous: [f32; 16],
@@ -380,15 +383,14 @@ fn motion_check_line(mapped: &[u8], sample: &MotionSample) -> String {
         let expected = tile
             .expected
             .map_or_else(|| "n/a".to_owned(), |[x, y]| format!("{x:.3},{y:.3}"));
+        let raw = if sample.raw_missing {
+            "n/a".to_owned()
+        } else {
+            format!("{:.6},{:.6}", tile.raw[0], tile.raw[1])
+        };
         line.push_str(&format!(
-            " tile={},{} found={:.3},{:.3} raw={:.6},{:.6} depth={:.6} expected={expected}",
-            tile.origin.0,
-            tile.origin.1,
-            tile.found[0],
-            tile.found[1],
-            tile.raw[0],
-            tile.raw[1],
-            tile.depth
+            " tile={},{} found={:.3},{:.3} raw={raw} depth={:.6} expected={expected}",
+            tile.origin.0, tile.origin.1, tile.found[0], tile.found[1], tile.depth
         ));
     }
     line.push_str(" verdict=");
@@ -489,6 +491,7 @@ struct State {
     // The reactive and transparency masks each slot's recording reads, held until the slot is
     // used again, which the caller does only after that recording completed.
     masks: [[Option<IUnknown>; 2]; SLOTS],
+    bias: [Option<IUnknown>; SLOTS],
     history: History,
     captured: [Captured; SLOTS],
     motion_readback: [Option<IUnknown>; SLOTS],
@@ -918,6 +921,7 @@ unsafe fn create_parts(setup: *const Setup, planned_dlss: Option<(u32, u32)>) ->
             exposure_input: None,
             exposure_initialized: external_exposure,
             masks: [const { [None, None] }; SLOTS],
+            bias: [const { None }; SLOTS],
             history: History::default(),
             captured: std::array::from_fn(|_| Captured {
                 record: unsafe { std::mem::zeroed() },
@@ -1077,7 +1081,14 @@ impl Sr12 {
     // Reads back the quarter-point tiles of the normalized motion, the engine's motion and the
     // normalized depth after normalization, and on the slot's next use logs them beside the
     // motion the pass camera predicts there (motion_check_line).
-    unsafe fn motion_diagnostic(&self, state: &mut State, list: Handle, pass: &Pass, slot: usize) {
+    unsafe fn motion_diagnostic(
+        &self,
+        state: &mut State,
+        list: Handle,
+        pass: &Pass,
+        slot: usize,
+        leased_barriers: bool,
+    ) {
         if self.log.callback.is_none() {
             return;
         }
@@ -1143,6 +1154,9 @@ impl Sr12 {
                 native::transition(list, flag.as_raw(), COPY_SOURCE, UNORDERED_ACCESS);
             }
             for (section, source, format) in sources {
+                if section == RAW_MOTION_SECTION && !leased_barriers {
+                    continue;
+                }
                 native::transition(list, source, SHADER_READ, COPY_SOURCE);
                 for tile in 0..4 {
                     let (x, y) = tile_origin(tile, self.width, self.height);
@@ -1168,6 +1182,7 @@ impl Sr12 {
         }
         state.motion_samples[slot] = Some(MotionSample {
             frame: frame_id(pass),
+            raw_missing: !leased_barriers,
             raw_bottom_up: pass.flags & rsf_game_sys::RSF_GAME_RENDER_MOTION_BOTTOM_UP != 0,
             extent: (self.width, self.height),
             clip_to_previous: pass.camera.clip_to_previous_clip,
@@ -1419,6 +1434,7 @@ impl Sr12 {
         frame: &rsf_sr_frame,
         pass: &Pass,
         slot: usize,
+        extras: &Extras,
     ) -> i32 {
         match self.native.vendor {
             Vendor::None => OK,
@@ -1429,10 +1445,11 @@ impl Sr12 {
                     list,
                     frame,
                     pass.native_frame_context,
+                    extras,
                 )
             },
             Vendor::Dlss(context) => unsafe {
-                native::dlss_evaluate(context.as_ptr().cast(), list, frame)
+                native::dlss_evaluate(context.as_ptr().cast(), list, frame, extras)
             },
             Vendor::Session(session) => unsafe {
                 native::session_evaluate(session.as_ptr().cast(), list, frame)
@@ -1440,13 +1457,29 @@ impl Sr12 {
         }
     }
 
-    unsafe fn evaluate(&self, list: Handle, pass: &Pass, slot: usize) -> i32 {
+    // The inputs' bias mask, retained; None refuses the pass, as a wrong mask of the pass does.
+    unsafe fn bias(&self, inputs: &Inputs) -> Option<Option<IUnknown>> {
+        let mask = inputs.bias_current_color;
+        if mask.is_null() {
+            return Some(None);
+        }
+        let desc = unsafe { native::describe(mask) };
+        (unsafe { self.owned(mask) } && mask_accepted(&desc, (self.width, self.height)))
+            .then(|| unsafe { retain_object(mask) })
+    }
+
+    unsafe fn evaluate(&self, list: Handle, pass: &Pass, slot: usize, inputs: &Inputs) -> i32 {
+        // Frame captures and the motion check move what they read to COPY_SOURCE and back.
+        let leased_barriers = inputs.flags & RSF_SR12_INPUT_ENHANCED_LAYOUTS == 0;
         let mut guard = lock(&self.state);
         let state = &mut *guard;
         if !unsafe { self.inputs_valid(state, pass) } {
             return INVALID_ARGUMENT;
         }
         let Some(masks) = (unsafe { self.masks(pass) }) else {
+            return INVALID_ARGUMENT;
+        };
+        let Some(bias) = (unsafe { self.bias(inputs) }) else {
             return INVALID_ARGUMENT;
         };
         let sharpen = *lock(&self.sharpening);
@@ -1461,7 +1494,7 @@ impl Sr12 {
             self.normalize(state, list, pass, slot);
             self.transition_inputs(list, UNORDERED_ACCESS, SHADER_READ);
             // The caller joins a slot's previous GPU completion before entering this evaluation.
-            self.motion_diagnostic(state, list, pass, slot);
+            self.motion_diagnostic(state, list, pass, slot, leased_barriers);
         }
         let reset = !state.history.continues(pass);
         let record = self.record(pass, reset);
@@ -1478,6 +1511,10 @@ impl Sr12 {
                     (normalized[DEPTH], c"sr-depth", none),
                     (normalized[MOTION], c"sr-motion-pixels", none),
                 ] {
+                    let leased = [pass.color_input, pass.depth, pass.motion].contains(&source);
+                    if leased && !leased_barriers {
+                        continue;
+                    }
                     self.capture_record(
                         list,
                         source,
@@ -1567,7 +1604,16 @@ impl Sr12 {
         // The producer measures pixel jitter from the actual GPU projection, including its Y
         // conversion.
         (frame.motion_scale_x, frame.motion_scale_y) = (1.0, 1.0);
-        (frame.pre_exposure, frame.view_space_to_meters) = (1.0, 1.0);
+        frame.view_space_to_meters = 1.0;
+        frame.pre_exposure = if inputs.pre_exposure.is_finite() && inputs.pre_exposure > 0.0 {
+            inputs.pre_exposure
+        } else {
+            1.0
+        };
+        let extras = Extras {
+            bias: raw(bias.as_ref()),
+        };
+        state.bias[slot] = bias;
         frame.reset = u32::from(
             reset || unsafe { native::capture_force_reset(self.capture(), record.frame_id) } != 0,
         );
@@ -1578,7 +1624,9 @@ impl Sr12 {
                 (frame.reactive.resource, c"sr-reactive-mask"),
                 (frame.transparency.resource, c"sr-transparency-mask"),
             ] {
-                if !source.is_null() {
+                // The exposure is the owner's copy.
+                let leased = source != frame.exposure.resource;
+                if !source.is_null() && (leased_barriers || !leased) {
                     self.capture_record(
                         list,
                         source,
@@ -1592,7 +1640,7 @@ impl Sr12 {
                 }
             }
         }
-        let result = unsafe { self.vendor_evaluate(list, &frame, pass, slot) };
+        let result = unsafe { self.vendor_evaluate(list, &frame, pass, slot, &extras) };
         unsafe {
             native::dump_result(&record, c"sr".as_ptr(), self.backend, result);
             native::capture_event(
@@ -1621,7 +1669,7 @@ impl Sr12 {
             return result;
         }
         if self.backend != RSF_SR_NONE {
-            unsafe { self.reinsert(list, pass, &record, frame.reset != 0, slot) };
+            unsafe { self.reinsert(list, pass, &record, frame.reset != 0, slot, leased_barriers) };
         }
         state.captured[slot] = Captured { record, list };
         state.history = History {
@@ -1683,7 +1731,11 @@ impl Sr12 {
         record: &rsf_frame_record,
         reset: bool,
         slot: usize,
+        leased_barriers: bool,
     ) {
+        if self.output_unordered && !leased_barriers {
+            return;
+        }
         let output = self.written_output(pass);
         let view = preview(self.input_sdr);
         let reset = u32::from(reset);
@@ -1709,16 +1761,18 @@ impl Sr12 {
                 self.output_width,
                 self.output_height,
             );
-            self.capture_record(
-                list,
-                pass.color_output,
-                COPY_DEST,
-                record,
-                c"sr-engine-output",
-                slot,
-                reset,
-                view,
-            );
+            if leased_barriers {
+                self.capture_record(
+                    list,
+                    pass.color_output,
+                    COPY_DEST,
+                    record,
+                    c"sr-engine-output",
+                    slot,
+                    reset,
+                    view,
+                );
+            }
             native::transition(list, output, COPY_SOURCE, UNORDERED_ACCESS);
         }
     }
@@ -1927,13 +1981,32 @@ pub(super) unsafe extern "C" fn rsf_core_sr12_evaluate(
     pass: *const Pass,
     slot: u32,
 ) -> i32 {
+    unsafe { rsf_core_sr12_evaluate_inputs(owner, list, pass, slot, ptr::null()) }
+}
+
+#[unsafe(export_name = "rsf_sr12_evaluate_inputs")]
+pub(super) unsafe extern "C" fn rsf_core_sr12_evaluate_inputs(
+    owner: *mut Sr12,
+    list: Handle,
+    pass: *const Pass,
+    slot: u32,
+    inputs: *const Inputs,
+) -> i32 {
     let (Some(owner), Some(pass)) = (unsafe { owner.as_ref() }, unsafe { checked(pass) }) else {
         return INVALID_ARGUMENT;
     };
     if list.is_null() || slot as usize >= SLOTS {
         return INVALID_ARGUMENT;
     }
-    unsafe { owner.evaluate(list, pass, slot as usize) }
+    let none = Inputs::default();
+    let inputs = if inputs.is_null() {
+        &none
+    } else if let Some(inputs) = unsafe { checked(inputs) } {
+        inputs
+    } else {
+        return INVALID_ARGUMENT;
+    };
+    unsafe { owner.evaluate(list, pass, slot as usize, inputs) }
 }
 
 #[unsafe(export_name = "rsf_sr12_set_sharpening")]

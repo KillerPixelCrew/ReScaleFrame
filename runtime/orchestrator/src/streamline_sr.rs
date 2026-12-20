@@ -20,6 +20,8 @@ pub(super) struct OptionPayload {
     pub(super) hdr: u8,
     pub(super) auto_exposure: u8,
     pub(super) alpha: u8,
+    /// What the engine multiplied the colour with.
+    pub(super) pre_exposure: f32,
 }
 
 /// Camera and motion constants before they become an SDK record.
@@ -80,7 +82,7 @@ pub(super) unsafe fn validate_d3d12(device: Handle, frame: *const Frame12) -> i3
 
 type Handle = *mut c_void;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct Options {
     pub(super) mode: u32,
     pub(super) width: u32,
@@ -89,6 +91,7 @@ pub(super) struct Options {
     pub(super) auto_exposure: u32,
     pub(super) alpha: u32,
     pub(super) preset: u32,
+    pub(super) pre_exposure: f32,
 }
 
 impl Options {
@@ -103,6 +106,7 @@ impl Options {
             hdr: u8::from(self.hdr != 0),
             auto_exposure: u8::from(self.auto_exposure != 0),
             alpha: u8::from(self.alpha != 0),
+            pre_exposure: self.pre_exposure,
         }
     }
 }
@@ -228,6 +232,15 @@ impl TagBatch {
             count: 4 + u32::from(!frame.exposure.resource.is_null()),
             lifecycle: ONLY_VALID_NOW,
             entries,
+        }
+    }
+
+    /// Adds one optional texture over `size`; a null one is left out.
+    pub(super) fn push(&mut self, texture: Handle, kind: u32, size: [u32; 2]) {
+        if !texture.is_null() {
+            self.entries[self.count as usize] =
+                Tag::new(texture, kind, NON_PIXEL_SHADER_RESOURCE, size);
+            self.count += 1;
         }
     }
 }

@@ -265,6 +265,7 @@ pub(crate) fn options(input: &OptionPayload) -> DlssOptions {
         hdr: u8::from(input.hdr != 0),
         auto_exposure: u8::from(input.auto_exposure != 0),
         alpha_upscaling: u8::from(input.alpha != 0),
+        pre_exposure: input.pre_exposure,
         ..plan_options(&input.dimensions)
     }
 }
@@ -512,6 +513,7 @@ mod tests {
             auto_exposure: 1,
             alpha: 1,
             preset: 11,
+            pre_exposure: 2.5,
         };
         let record = super::options(&options.payload());
         assert_eq!(record.base.version, 3);
@@ -521,7 +523,7 @@ mod tests {
             (record.hdr, record.auto_exposure, record.alpha_upscaling),
             (0, 1, 1)
         );
-        assert_eq!((record.pre_exposure, record.exposure_scale), (1.0, 1.0));
+        assert_eq!((record.pre_exposure, record.exposure_scale), (2.5, 1.0));
         let plan = plan_options(&Dimensions {
             mode: 6,
             width: 8,

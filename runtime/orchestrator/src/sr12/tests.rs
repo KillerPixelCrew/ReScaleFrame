@@ -73,6 +73,8 @@ struct World {
     // The reactive and transparency masks of the last vendor evaluation, by name, with their
     // states and extents.
     masks: Vec<String>,
+    // The pre-exposure and the bias mask of the last DLSS evaluation.
+    extras: (f32, String),
 }
 
 thread_local! {
@@ -152,11 +154,25 @@ pub(super) unsafe extern "C" fn dlss_plan(
 pub(super) unsafe extern "C" fn dlss_set_sdr(_: Handle, sdr: u32) {
     event(format!("dlss-sdr {sdr}"));
 }
-pub(super) unsafe extern "C" fn dlss_evaluate(
+pub(super) unsafe fn dlss_evaluate(
+    _: Handle,
+    list: Handle,
+    frame: *const rsf_sr_frame,
+    extras: &Extras,
+) -> i32 {
+    with(|world| {
+        world.extras = (unsafe { (*frame).pre_exposure }, name(extras.bias));
+    });
+    unsafe { evaluated(list, frame) }
+}
+pub(super) unsafe extern "C" fn session_evaluate(
     _: Handle,
     list: Handle,
     frame: *const rsf_sr_frame,
 ) -> i32 {
+    unsafe { evaluated(list, frame) }
+}
+unsafe fn evaluated(list: Handle, frame: *const rsf_sr_frame) -> i32 {
     let frame = unsafe { &*frame };
     event(format!(
         "evaluate {} reset={} color={} output={} exposure={}",
@@ -180,14 +196,15 @@ pub(super) unsafe extern "C" fn dlss_evaluate(
         world.vendor_result
     })
 }
-pub(super) unsafe extern "C" fn dlss_evaluate_borrowed(
+pub(super) unsafe fn dlss_evaluate_borrowed(
     context: Handle,
     list: Handle,
     frame: *const rsf_sr_frame,
     _: Handle,
+    extras: &Extras,
 ) -> i32 {
     event("borrowed".into());
-    unsafe { dlss_evaluate(context, list, frame) }
+    unsafe { dlss_evaluate(context, list, frame, extras) }
 }
 pub(super) unsafe extern "C" fn dlss_present(_: Handle, _: Handle, _: u32, _: u32, _: u32) -> i32 {
     event("dlss-present".into());
@@ -503,10 +520,10 @@ pub(super) mod native {
         copy_unit_exposure, create_exposure_texture, create_exposure_upload, create_heap,
         create_pipeline, create_readback, create_spatial_pipeline, create_texture, depth_domains,
         describe_stub as describe, dispatch, dlss_create, dlss_create_registered,
-        dlss_create_shared, dlss_destroy, dlss_evaluate, dlss_evaluate as session_evaluate,
-        dlss_evaluate_borrowed, dlss_plan, dlss_present, dlss_set_sdr, dump_begin_record,
-        dump_pass_metadata, dump_result, dump_sr_frame, fg_handoff, map, owned_by, session_create,
-        session_destroy, session_get_status, session_select, sharpen_create, sharpen_destroy,
+        dlss_create_shared, dlss_destroy, dlss_evaluate, dlss_evaluate_borrowed, dlss_plan,
+        dlss_present, dlss_set_sdr, dump_begin_record, dump_pass_metadata, dump_result,
+        dump_sr_frame, fg_handoff, map, owned_by, session_create, session_destroy,
+        session_evaluate, session_get_status, session_select, sharpen_create, sharpen_destroy,
         sharpen_run, transition, unmap, warm_up_session, write_exposure_upload, write_srv,
         write_uav,
     };
@@ -795,6 +812,67 @@ fn a_provider_writes_the_engines_own_output_when_the_setup_says_so() {
     unsafe {
         rsf_core_sr12_destroy(owner);
         release(packed.cast());
+    }
+    scene.release();
+}
+
+#[test]
+fn further_inputs_reach_dlss_and_leave_the_engines_textures_without_barriers() {
+    let scene = Scene::new(RENDER, OUTPUT);
+    with(|world| world.plan = RENDER);
+    let setup = Setup {
+        output_unordered: 1,
+        ..scene.setup(RSF_SR_DLSS, 2, OUTPUT)
+    };
+    let (result, owner) = create_with(&setup);
+    assert_eq!(result, OK);
+    let mask = |width, device| fake("bias", texture(width, RENDER.1, R8_UNORM, R8_UNORM), device);
+    let (bias, small) = (
+        mask(u64::from(RENDER.0), scene.device),
+        mask(8, scene.device),
+    );
+    let pass = scene.pass(1, RENDER, OUTPUT);
+    let mut inputs = Inputs {
+        struct_size: size_of::<Inputs>() as u32,
+        flags: RSF_SR12_INPUT_ENHANCED_LAYOUTS,
+        pre_exposure: 4.0,
+        bias_current_color: bias,
+    };
+    let run = |pass: &Pass, inputs: &Inputs| unsafe {
+        rsf_core_sr12_evaluate_inputs(owner, scene.list, pass, 0, inputs)
+    };
+    take_events();
+    assert_eq!(run(&pass, &inputs), OK);
+    assert_eq!(with(|world| world.extras.clone()), (4.0, "bias".to_owned()));
+    let events = take_events();
+    for engine in ["color", "depth", "motion", "output", "bias"] {
+        assert!(
+            !events
+                .iter()
+                .any(|event| event.starts_with(&format!("transition {engine} "))),
+            "{engine}: {events:#?}"
+        );
+    }
+    // What no colour can be divided by counts as absent.
+    for (frame, value) in [(2, 0.0), (3, f32::NAN), (4, -1.0)] {
+        inputs.pre_exposure = value;
+        assert_eq!(run(&scene.pass(frame, RENDER, OUTPUT), &inputs), OK);
+        assert_eq!(with(|world| world.extras.0), 1.0);
+    }
+    inputs.bias_current_color = small;
+    assert_eq!(
+        run(&scene.pass(5, RENDER, OUTPUT), &inputs),
+        INVALID_ARGUMENT
+    );
+    inputs.struct_size = 4;
+    assert_eq!(
+        run(&scene.pass(5, RENDER, OUTPUT), &inputs),
+        INVALID_ARGUMENT
+    );
+    unsafe {
+        rsf_core_sr12_destroy(owner);
+        release(bias.cast());
+        release(small.cast());
     }
     scene.release();
 }
@@ -1537,6 +1615,7 @@ fn a_moving_camera_without_vectors_reads_as_missing() {
     let expected = camera_motion(&clip_to_previous, (100.5, 50.5), 0.3, RENDER).unwrap();
     assert!((expected[0] - 48.0).abs() < 1e-3 && (expected[1] - 13.5).abs() < 1e-3);
     let sample = MotionSample {
+        raw_missing: false,
         raw_bottom_up: false,
         frame: 9,
         extent: RENDER,
