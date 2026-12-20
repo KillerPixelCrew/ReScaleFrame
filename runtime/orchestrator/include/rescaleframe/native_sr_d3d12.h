@@ -79,6 +79,11 @@ RSF_RUNTIME_API rsf_backend_result rsf_sr12_evaluate(rsf_sr12*, void* command_li
    barrier on them. Frame captures then leave out the engine's own textures, and the motion
    check its raw motion. */
 #define RSF_SR12_INPUT_ENHANCED_LAYOUTS 0x1u
+/* The provider reads pass.motion itself, scaled by motion_to_uv, in place of the Runtime's copy
+   in render pixels: half floats are then rounded once, by the engine, and the picture is the one
+   of an integration of the vendor's own. It has to be whole (motion_camera_included) and upright;
+   a value that is not finite reaches the provider. Frame generation still gets the copy. */
+#define RSF_SR12_INPUT_MOTION_AS_IS 0x2u
 /* What a ray-tracing engine knows of the surfaces it drew, for DLSS ray reconstruction:
    ID3D12Resources covering the render extent from the origin, in NON_PIXEL_SHADER_RESOURCE.
    Albedo is linear; normals are in world space. */
@@ -93,8 +98,9 @@ typedef struct rsf_sr12_rr_guides {
     /* Optional: the length of the specular ray in world units. It is read with
        world_to_view and view_to_clip of the pass's camera, which then have to be real. */
     void* specular_hit_distance;
-    /* Optional, in place of the hit distance: the motion of what is seen in the reflection,
-       previous minus current, in pixels of the render extent. */
+    /* Optional, in place of the hit distance: the motion of what is seen in the reflection, in
+       the unit of the motion the provider reads: previous minus current in pixels of the render
+       extent, or as pass.motion with RSF_SR12_INPUT_MOTION_AS_IS. */
     void* specular_motion;
 } rsf_sr12_rr_guides;
 /* What one evaluation can be given beyond the pass. Zeroed fields are absent. */

@@ -738,8 +738,8 @@ unsafe fn record_feature(
         previous_to_clip: xm::flatten(&inverted),
         jitter: [frame.jitter_x, frame.jitter_y],
         motion_scale: [
-            1.0 / record.render_width as f32,
-            1.0 / record.render_height as f32,
+            frame.motion_scale_x / record.render_width as f32,
+            frame.motion_scale_y / record.render_height as f32,
         ],
         pinhole: [0.0; 2],
         position: std::array::from_fn(|i| camera.view_to_world[12 + i]),

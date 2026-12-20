@@ -1346,14 +1346,23 @@ impl Sr12 {
         }
     }
 
+    // From the engine's motion to previous minus current in render pixels.
+    fn motion_to_pixels(&self, pass: &Pass) -> [f32; 2] {
+        [
+            -(self.width as f32) * pass.motion_to_uv[0],
+            -(self.height as f32) * pass.motion_to_uv[1],
+        ]
+    }
+
     // extent, pixel-motion scale, colour bypass and external exposure, in cbuffer order.
     fn constants(&self, pass: &Pass) -> [u32; 28] {
+        let to_pixels = self.motion_to_pixels(pass);
         let mut constants = [0; 28];
         constants[..7].copy_from_slice(&[
             self.width,
             self.height,
-            (-(self.width as f32) * pass.motion_to_uv[0]).to_bits(),
-            (-(self.height as f32) * pass.motion_to_uv[1]).to_bits(),
+            to_pixels[0].to_bits(),
+            to_pixels[1].to_bits(),
             u32::from(!self.normalize_color)
                 | (pass.flags
                     & (rsf_game_sys::RSF_GAME_RENDER_COLOR_BOTTOM_UP
@@ -1526,6 +1535,13 @@ impl Sr12 {
     unsafe fn evaluate(&self, list: Handle, pass: &Pass, slot: usize, inputs: &Inputs) -> i32 {
         // Frame captures and the motion check move what they read to COPY_SOURCE and back.
         let leased_barriers = inputs.flags & RSF_SR12_INPUT_ENHANCED_LAYOUTS == 0;
+        let motion_as_is = inputs.flags & RSF_SR12_INPUT_MOTION_AS_IS != 0;
+        if motion_as_is
+            && (pass.motion_camera_included == 0
+                || pass.flags & rsf_game_sys::RSF_GAME_RENDER_MOTION_BOTTOM_UP != 0)
+        {
+            return INVALID_ARGUMENT;
+        }
         let mut guard = lock(&self.state);
         let state = &mut *guard;
         if !unsafe { self.inputs_valid(state, pass) } {
@@ -1659,6 +1675,10 @@ impl Sr12 {
         // The producer measures pixel jitter from the actual GPU projection, including its Y
         // conversion.
         (frame.motion_scale_x, frame.motion_scale_y) = (1.0, 1.0);
+        if motion_as_is {
+            frame.motion = unsafe { self.resource(pass.motion, false, record.resource_generation) };
+            [frame.motion_scale_x, frame.motion_scale_y] = self.motion_to_pixels(pass);
+        }
         frame.view_space_to_meters = positive_or_one(inputs.view_space_to_meters);
         frame.pre_exposure = positive_or_one(inputs.pre_exposure);
         let guides = if let Vendor::Dlss(_) = self.native.vendor {

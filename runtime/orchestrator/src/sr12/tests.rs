@@ -79,6 +79,8 @@ struct World {
     guides: Vec<String>,
     reconstruction_preset: u32,
     meters: f32,
+    // The motion the last DLSS evaluation read, and its scale.
+    motion: (String, [f32; 2]),
     // Dynamic resolution and the largest render extent the last session was made with.
     session_extent: (u32, u32, u32),
 }
@@ -173,7 +175,12 @@ pub(super) unsafe fn dlss_evaluate(
     extras: &Extras,
 ) -> i32 {
     with(|world| {
-        world.meters = unsafe { (*frame).view_space_to_meters };
+        let frame = unsafe { &*frame };
+        world.meters = frame.view_space_to_meters;
+        world.motion = (
+            name(frame.motion.resource),
+            [frame.motion_scale_x, frame.motion_scale_y],
+        );
         world.extras = (unsafe { (*frame).pre_exposure }, name(extras.bias));
         world.guides = extras.guides.map_or_else(Vec::new, |guides| {
             [
@@ -894,6 +901,22 @@ fn further_inputs_reach_dlss_and_leave_the_engines_textures_without_barriers() {
         assert_eq!(run(&scene.pass(frame, RENDER, OUTPUT), &inputs), OK);
         assert_eq!(with(|world| world.extras.0), 1.0);
     }
+    assert!(with(|world| world.motion.0.starts_with("texture")));
+    assert_eq!(with(|world| world.motion.1), [1.0, 1.0]);
+    inputs.flags |= RSF_SR12_INPUT_MOTION_AS_IS;
+    let mut pass = scene.pass(5, RENDER, OUTPUT);
+    assert_eq!(run(&pass, &inputs), INVALID_ARGUMENT);
+    pass.motion_camera_included = 1;
+    assert_eq!(run(&pass, &inputs), OK);
+    // motion_to_uv of the scene is (0.5, -0.5).
+    assert_eq!(
+        with(|world| world.motion.clone()),
+        (
+            "motion".to_owned(),
+            [-0.5 * RENDER.0 as f32, 0.5 * RENDER.1 as f32]
+        )
+    );
+    inputs.flags &= !RSF_SR12_INPUT_MOTION_AS_IS;
     inputs.bias_current_color = small;
     assert_eq!(
         run(&scene.pass(5, RENDER, OUTPUT), &inputs),
