@@ -2,8 +2,8 @@
 // Host admission and SDK startup: interposer load, slInit, the upgraded device, factory and
 // queue, and the feature functions of the requested profile.
 use super::*;
+use crate::dlss_native12::{directory_list, has_plugin};
 use crate::reflex_audit::rsf_reflex_audit_start;
-use crate::sdk_module::wide_path;
 use crate::streamline_sdk::{
     FEATURE_DLSS as DLSS, FEATURE_DLSS_G as DLSS_G, FEATURE_PCL as PCL, FEATURE_REFLEX as REFLEX,
     LOG_LEVEL_DEFAULT as LOG_DEFAULT, PREFERENCE_FRAME_TAGGING, PREFERENCE_MANUAL_HOOKING,
@@ -43,12 +43,16 @@ pub(super) struct FeatureList {
 }
 
 impl FeatureList {
-    fn new(profile: u32, load_dlss_sr: bool) -> Self {
-        // PCL has no sleeper and requests NGX only if shared DLSS SR needs it.
+    fn new(profile: u32, load_dlss_sr: bool, dlss_plugin: bool) -> Self {
+        // PCL has no sleeper and requests NGX only if shared DLSS SR needs it. An integration
+        // that reaches DLSS by NGX itself ships no plugin for it, and Streamline starts faster.
         let mut ids = [0; 4];
         let mut len = 0;
         for (id, enabled) in [
-            (DLSS, profile != PROFILE_PCL || load_dlss_sr),
+            (
+                DLSS,
+                dlss_plugin && (profile != PROFILE_PCL || load_dlss_sr),
+            ),
             (PCL, true),
             (REFLEX, profile != PROFILE_PCL),
             (DLSS_G, profile == PROFILE_DLSS_FG),
@@ -111,12 +115,17 @@ pub(super) unsafe fn create_host(setup: &Setup, graphics: [Handle; 2]) -> Result
     {
         return Err(INVALID);
     }
-    let Some(directory) = (unsafe { wide_path(setup.runtime_directory_utf8) }).filter(|path| {
-        path.len() <= 1024 && rsf_game_sys::windows_path::absolute_path(path.iter().copied())
-    }) else {
+    let Some(directories) =
+        (unsafe { directory_list(setup.runtime_directory_utf8) }).filter(|all| {
+            all.iter().all(|path| {
+                path.len() <= 1024
+                    && rsf_game_sys::windows_path::absolute_path(path.iter().copied())
+            })
+        })
+    else {
         return Err(INVALID);
     };
-    let path: Vec<u16> = directory[..directory.len() - 1]
+    let path: Vec<u16> = directories[0][..directories[0].len() - 1]
         .iter()
         .copied()
         .chain("\\sl.interposer.dll".encode_utf16())
@@ -128,13 +137,17 @@ pub(super) unsafe fn create_host(setup: &Setup, graphics: [Handle; 2]) -> Result
         SdkModule::adopt(module, crate::sdk_module::rsf_core_vk_sdk_unload).ok_or(LOAD_FAILED)?;
     let raw = crate::allocate_handle(Host {
         module,
-        directory,
-        paths: [null()],
+        features: FeatureList::new(
+            setup.profile,
+            setup.load_dlss_sr != 0,
+            has_plugin(&directories, "sl.dlss.dll"),
+        ),
+        directories,
+        paths: Vec::new(),
         engine_version,
         project_id,
         profile: setup.profile,
         engine_type: setup.engine_type,
-        features: FeatureList::new(setup.profile, setup.load_dlss_sr != 0),
         signature_verified: setup.require_signature != 0,
         development_runtime: setup.development_runtime != 0,
         log: setup.log,
@@ -208,7 +221,11 @@ unsafe fn initialize(
         flags |= DISABLE_DEBUG_TEXT;
         LOG_DEFAULT
     };
-    host.paths[0] = host.directory.as_ptr();
+    host.paths = host
+        .directories
+        .iter()
+        .map(|directory| directory.as_ptr())
+        .collect();
     streamline_log::set(
         LOG_SLOT,
         std::ptr::from_ref(&*host) as usize,
@@ -221,7 +238,7 @@ unsafe fn initialize(
         show_console: u8::from(host.development_runtime),
         log_level,
         plugin_paths: host.paths.as_mut_ptr(),
-        num_plugin_paths: 1,
+        num_plugin_paths: host.paths.len() as u32,
         log: Some(message),
         flags,
         features: host.features.ids.as_ptr(),
@@ -395,7 +412,7 @@ pub(super) unsafe fn prime(host: &Host, device: Handle) {
             mfg_state::rsf_core_mfg_prime(
                 mfg,
                 device,
-                host.directory.as_ptr(),
+                host.directories[0].as_ptr(),
                 verify,
                 host.log,
                 host.log_user,

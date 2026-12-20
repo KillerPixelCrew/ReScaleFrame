@@ -202,8 +202,9 @@ struct Generation {
 
 pub(crate) struct Host {
     // Borrowed by the SDK from slInit until shutdown, as are the plugin path array and texts.
-    directory: Vec<u16>,
-    paths: [*const u16; 1],
+    // The first directory holds the interposer; models may lie in the others.
+    directories: Vec<Vec<u16>>,
+    paths: Vec<*const u16>,
     engine_version: [c_char; 128],
     project_id: [c_char; 256],
     profile: u32,

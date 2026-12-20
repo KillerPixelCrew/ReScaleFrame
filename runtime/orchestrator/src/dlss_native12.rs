@@ -152,7 +152,7 @@ struct InitStrings {
     _directories: Vec<Vec<u16>>,
 }
 
-fn has_plugin(directories: &[Vec<u16>], name: &str) -> bool {
+pub(crate) fn has_plugin(directories: &[Vec<u16>], name: &str) -> bool {
     use std::os::windows::ffi::OsStringExt;
     directories.iter().any(|directory| {
         let text = directory.split(|&unit| unit == 0).next().unwrap_or(&[]);
@@ -164,10 +164,15 @@ fn has_plugin(directories: &[Vec<u16>], name: &str) -> bool {
 
 /// The plugin directories of a setup, in search order.
 unsafe fn plugin_directories(setup: &Setup) -> Option<Vec<Vec<u16>>> {
-    if setup.plugin_directory_utf8.is_null() {
+    unsafe { directory_list(setup.plugin_directory_utf8) }
+}
+
+/// Directories separated by semicolons, as wide paths.
+pub(crate) unsafe fn directory_list(text: *const std::ffi::c_char) -> Option<Vec<Vec<u16>>> {
+    if text.is_null() {
         return None;
     }
-    let directories = unsafe { CStr::from_ptr(setup.plugin_directory_utf8) }
+    let directories = unsafe { CStr::from_ptr(text) }
         .to_str()
         .ok()?
         .split(';')
