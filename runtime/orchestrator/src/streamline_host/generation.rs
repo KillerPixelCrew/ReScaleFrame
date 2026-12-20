@@ -181,6 +181,7 @@ fn release(mut session: Box<Session>) {
             unsafe { set(&sdk::viewport(0), &options) };
         }
         drop(chain);
+        unsafe { crate::reflex_audit::rsf_reflex_forget_multiplier(host.native_device_raw()) };
     }
     host.borrowers.fetch_sub(1, Relaxed);
 }

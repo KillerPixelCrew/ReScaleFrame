@@ -167,6 +167,8 @@ fn describe(targets: [*mut c_void; HOOKS]) -> [Hook; HOOKS] {
     })
 }
 
+const SET_REFLEX_SYNC: u32 = 0xb9f6_faff;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Install {
     Retry,
@@ -181,7 +183,7 @@ fn install() -> Install {
         return Install::Missing;
     };
     let targets =
-        [0xac1c_a9e0, 0xd998_4c05, 0xb9f6_faff, 0x13c9_8f73].map(|id| unsafe { query(id) });
+        [0xac1c_a9e0, 0xd998_4c05, SET_REFLEX_SYNC, 0x13c9_8f73].map(|id| unsafe { query(id) });
     install_hooks(&describe(targets))
 }
 
@@ -516,6 +518,32 @@ const PRESENTATION_KNOWN: u32 = 4;
 pub(crate) fn driver_presentation() -> Option<(bool, bool)> {
     let value = PRESENTATION.load(Ordering::Relaxed);
     (value & PRESENTATION_KNOWN != 0).then_some((value & 1 != 0, value & 2 != 0))
+}
+
+/// Tells the driver that one picture is shown for each frame again. DLSS-G leaves its multiplier
+/// there when it goes; the driver then sleeps by it for whatever presents next: a frame limit
+/// holds at half the rate, and a generator without Reflex runs slower than it could.
+pub(crate) unsafe fn rsf_reflex_forget_multiplier(device: *mut c_void) {
+    let address = query_interface().map_or(null_mut(), |query| unsafe { query(SET_REFLEX_SYNC) });
+    if device.is_null() || address.is_null() {
+        return;
+    }
+    let set = unsafe {
+        std::mem::transmute::<
+            *mut c_void,
+            unsafe extern "C" fn(*mut c_void, *mut NV_SET_REFLEX_SYNC_PARAMS) -> i32,
+        >(address)
+    };
+    for enable in [1, 0] {
+        let mut params = NV_SET_REFLEX_SYNC_PARAMS {
+            version: version::<NV_SET_REFLEX_SYNC_PARAMS>(),
+            fgMultiplier: 1,
+            ..Default::default()
+        };
+        params.set_bEnable(enable);
+        params.set_bDisable(1 - enable);
+        unsafe { set(device, &mut params) };
+    }
 }
 
 pub(crate) unsafe fn rsf_reflex_driver_sleep(device: *mut c_void, log: Log, user: *mut c_void) {
