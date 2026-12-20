@@ -552,7 +552,9 @@ static PACER: Mutex<Pacer> = Mutex::new(Pacer {
     vendor: 0,
     owner: RSF_PACING_NONE,
 });
-static REFLEX_CONFIGURATION: Mutex<Option<(usize, u32, u32)>> = Mutex::new(None);
+// The host, mode, limit and provider generation it was given for: a provider switch turns
+// Reflex off at the host.
+static REFLEX_CONFIGURATION: Mutex<Option<(usize, u32, u32, u64)>> = Mutex::new(None);
 
 fn antilag() -> Option<&'static AntiLag> {
     static CONTEXT: OnceLock<Option<&'static AntiLag>> = OnceLock::new();
@@ -655,9 +657,10 @@ fn select_pacer(id: u64, mode: u32, limit: u32) -> Selection {
                 host as usize,
                 mode,
                 crate::frame_limit::reflex_interval(limit, presents),
+                call!(generation),
             )
         } else {
-            (host as usize, RSF_REFLEX_OFF, 0)
+            (host as usize, RSF_REFLEX_OFF, 0, call!(generation))
         };
         if *configured != Some(wanted) {
             *configured = (call!(host_reflex, host, wanted.1, wanted.2) == OK).then_some(wanted);
