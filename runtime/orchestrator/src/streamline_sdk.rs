@@ -57,6 +57,13 @@ type Handle = *mut c_void;
 
 /// `sl::Result::eOk`, as the SR callers compare it.
 pub(crate) const RESULT_OK: i32 = OK;
+/// `sl::Result::eWarnOutOfVRAM`: the call was carried out, on a card whose memory is nearly full.
+pub(crate) const RESULT_WARN_OUT_OF_VRAM: i32 = 39;
+
+/// Whether a DLSS-G call was carried out.
+pub(crate) fn generation_accepted(result: i32) -> bool {
+    matches!(result, OK | RESULT_WARN_OUT_OF_VRAM)
+}
 pub(crate) const TRUE: u8 = 1;
 /// `PreferenceFlags::eUseManualHooking` and `eUseFrameBasedResourceTagging`.
 pub(crate) const PREFERENCE_MANUAL_HOOKING: u64 = 1 << 2;

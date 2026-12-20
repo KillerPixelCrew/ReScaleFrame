@@ -163,7 +163,7 @@ impl Session {
         );
         let viewport = sdk::viewport(0);
         match self.host().generation().set_options {
-            Some(set) if unsafe { set(&viewport, &options) } == sdk::OK => OK,
+            Some(set) if sdk::generation_accepted(unsafe { set(&viewport, &options) }) => OK,
             _ => FEATURE_FAILED,
         }
     }
@@ -191,7 +191,8 @@ fn poll(session: &Session) -> i32 {
     let mut sdk_state = sdk::dlssg_state();
     let viewport = sdk::viewport(0);
     match host.generation().get_state {
-        Some(get) if unsafe { get(&viewport, &mut sdk_state, null()) } == sdk::OK => {}
+        Some(get)
+            if sdk::generation_accepted(unsafe { get(&viewport, &mut sdk_state, null()) }) => {}
         _ => return FEATURE_FAILED,
     }
     let (mut mfg_status, mut mfg_maximum) = (0, 0);
