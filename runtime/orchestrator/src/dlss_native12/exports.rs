@@ -77,6 +77,39 @@ unsafe extern "C" fn rsf_core_sr12_dlss_register(
     unsafe { register(device, setup, engine_module, out) }
 }
 
+/// DLSS without Streamline: NGX on the engine's device. `setup.interposer_path_utf8` is not read.
+#[cfg_attr(not(test), unsafe(export_name = "rsf_sr12_dlss_register_ngx"))]
+unsafe extern "C" fn rsf_core_sr12_dlss_register_ngx(
+    device: Handle,
+    setup: *const Setup,
+    out: *mut *mut Registration,
+) -> i32 {
+    let Some(out) = (unsafe { out.as_mut() }) else {
+        return INVALID_ARGUMENT;
+    };
+    *out = null_mut();
+    if device.is_null() || !unsafe { has_capacity(setup) } {
+        return INVALID_ARGUMENT;
+    }
+    let setup = unsafe { &*setup };
+    if setup.project_id_utf8.is_null()
+        || setup.engine_version_utf8.is_null()
+        || !preset_valid(setup.preset)
+    {
+        return INVALID_ARGUMENT;
+    }
+    if setup.abi_version != RSF_DLSS_ABI_VERSION {
+        return ABI_MISMATCH;
+    }
+    match unsafe { DeviceRegistration::open_ngx(device, setup) } {
+        Ok(registration) => {
+            *out = crate::allocate_handle(Registration(registration));
+            if (*out).is_null() { INIT_FAILED } else { OK }
+        }
+        Err(result) => result,
+    }
+}
+
 #[cfg_attr(not(test), unsafe(export_name = "rsf_sr12_dlss_release"))]
 unsafe extern "C" fn rsf_core_sr12_dlss_release(registration: *mut Registration) {
     if !registration.is_null() {
@@ -87,7 +120,7 @@ unsafe extern "C" fn rsf_core_sr12_dlss_release(registration: *mut Registration)
 #[cfg_attr(not(test), unsafe(export_name = "rsf_sr12_dlss_rr_supported"))]
 unsafe extern "C" fn rsf_core_sr12_dlss_rr_supported(registration: *const Registration) -> u32 {
     let registration = unsafe { registration.as_ref() };
-    u32::from(registration.is_some_and(|owner| owner.0.reconstruction.is_some()))
+    u32::from(registration.is_some_and(|owner| owner.0.reconstructs()))
 }
 
 pub(crate) unsafe fn rsf_dlss_native12_set_reconstruction_preset(

@@ -129,6 +129,13 @@ RSF_RUNTIME_API rsf_backend_result rsf_sr12_evaluate_inputs(rsf_sr12*, void* com
    loads and owns Streamline. Release it after the last context is destroyed. */
 RSF_RUNTIME_API rsf_backend_result rsf_sr12_dlss_register(void* device, const rsf_dlss_setup*,
     void* engine_module, void** registration);
+/* The same through NGX itself, without Streamline: plugin_directory_utf8 of the setup names the
+   folders of the models, and interposer_path_utf8 is not read. The features are made for the
+   extents of the first frame, whatever NVIDIA plans for the mode, which ray reconstruction needs
+   where an engine rounds its extent; a context is for one extent. No frame token is needed. NGX is
+   started once for the process, on one device, and stays. */
+RSF_RUNTIME_API rsf_backend_result rsf_sr12_dlss_register_ngx(void* device, const rsf_dlss_setup*,
+    void** registration);
 RSF_RUNTIME_API void rsf_sr12_dlss_release(void* registration);
 /* Whether ray reconstruction can run: its plugin is loaded and the card and driver take it. */
 RSF_RUNTIME_API uint32_t rsf_sr12_dlss_rr_supported(const void* registration);

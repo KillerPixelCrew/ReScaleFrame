@@ -72,6 +72,10 @@ enum Route {
     Owned,
     Shared(NonNull<c_void>),
     BorrowedEngine,
+    /// NGX itself, without Streamline (dlss_ngx12.rs).
+    Ngx {
+        reconstruction: bool,
+    },
 }
 
 impl Route {
@@ -110,6 +114,8 @@ impl Route {
                 }
                 Ok((shared.entries, None))
             }
+            // Never asked for an interposer.
+            Self::Ngx { .. } => Err(INVALID_ARGUMENT),
             Self::BorrowedEngine => {
                 let mut held = null_mut();
                 if unsafe {
@@ -365,6 +371,49 @@ impl DeviceRegistration {
         Ok(Arc::new(registration))
     }
 
+    /// On NGX alone: the models' folders are the setup's plugin directories.
+    unsafe fn open_ngx(device: Handle, setup: &Setup) -> Result<Arc<Self>, i32> {
+        let directories = unsafe { plugin_directories(setup) }.ok_or(INVALID_ARGUMENT)?;
+        let log = crate::input_dump::Log::new(setup.log, setup.log_user);
+        let reconstruction =
+            unsafe { crate::dlss_ngx12::open(device, setup, directories.clone(), log) }?;
+        log.say("DLSS SR registered on the caller's native D3D12 device, through NGX.");
+        log.say(if reconstruction {
+            "DLSS ray reconstruction is available."
+        } else {
+            "DLSS ray reconstruction is not available: its model is not there, or the adapter or driver does not take it."
+        });
+        Ok(Arc::new(Self {
+            entries: Entries::default(),
+            optimal: None,
+            options: None,
+            reconstruction: None,
+            present: None,
+            route: Route::Ngx { reconstruction },
+            initialized: false,
+            log,
+            borrowed_newest: AtomicBool::new(false),
+            no_frame: AtomicBool::new(false),
+            resources: Some(RegistrationResources {
+                device: unsafe { com_ref::retain(device) },
+                _module: None,
+                _strings: Box::new(InitStrings {
+                    application: unsafe { sdk::ApplicationStrings::copy(setup) },
+                    plugin_paths: Vec::new(),
+                    features: Vec::new(),
+                    _directories: directories,
+                }),
+            }),
+        }))
+    }
+
+    fn reconstructs(&self) -> bool {
+        match self.route {
+            Route::Ngx { reconstruction } => reconstruction,
+            _ => self.reconstruction.is_some(),
+        }
+    }
+
     unsafe fn present(&self, swapchain: Handle, interval: u32, flags: u32, begin: u32) -> i32 {
         match self.route {
             Route::Owned => {
@@ -377,13 +426,14 @@ impl DeviceRegistration {
                     FEATURE_FAILED
                 }
             }
-            Route::Shared(_) | Route::BorrowedEngine => OK,
+            Route::Shared(_) | Route::BorrowedEngine | Route::Ngx { .. } => OK,
         }
     }
 
     unsafe fn token(&self, frame_id: u64, engine_token: Handle) -> Result<NonNull<c_void>, i32> {
         let token = match self.route {
             Route::BorrowedEngine => engine_token,
+            Route::Ngx { .. } => null_mut(),
             Route::Shared(host) => {
                 match unsafe { crate::streamline_host::sr_token(host.as_ptr().cast(), frame_id) } {
                     Some(token) => {
@@ -475,6 +525,8 @@ pub(crate) struct Context {
     refusals: AtomicU32,
     // The technique of the last accepted evaluation, zero before the first.
     last: AtomicU32,
+    /// Used by the NGX route only.
+    ngx: crate::dlss_ngx12::Features,
 }
 
 impl Context {
@@ -495,6 +547,7 @@ impl Context {
             used_reconstruction: AtomicBool::new(false),
             refusals: AtomicU32::new(0),
             last: AtomicU32::new(0),
+            ngx: Default::default(),
         }
     }
 
@@ -588,6 +641,19 @@ unsafe fn rsf_core_dlss_native12_plan(
     render_width: *mut u32,
     render_height: *mut u32,
 ) -> i32 {
+    if matches!(context.registration.route, Route::Ngx { .. }) {
+        return match crate::dlss_ngx12::plan(width, height, quality) {
+            Ok((width, height)) => {
+                unsafe {
+                    render_width.write(width);
+                    render_height.write(height);
+                }
+                context.quality.store(quality, Ordering::Relaxed);
+                OK
+            }
+            Err(result) => result,
+        };
+    }
     let Some(optimal) = context.registration.optimal else {
         return FEATURE_FAILED;
     };
@@ -641,7 +707,7 @@ unsafe fn rsf_core_dlss_native12_evaluate(
         OK
     };
     if extras.guides.is_some()
-        && context.registration.reconstruction.is_some()
+        && context.registration.reconstructs()
         && !context.sdr.load(Ordering::Relaxed)
         && context.refusals.load(Ordering::Relaxed) < RECONSTRUCTION_REFUSALS
     {
@@ -704,6 +770,22 @@ unsafe fn record_feature(
         return validated;
     }
     let frame = unsafe { &*frame };
+    if matches!(registration.route, Route::Ngx { .. }) {
+        return context.ngx.evaluate(&crate::dlss_ngx12::Evaluation {
+            list,
+            frame,
+            reset: frame.reset != 0 || context.switched(technique),
+            quality: context.quality.load(Ordering::Relaxed),
+            preset: context.preset,
+            reconstruction_preset: context.reconstruction_preset.load(Ordering::Relaxed),
+            sdr: context.sdr.load(Ordering::Relaxed),
+            bias: extras.bias,
+            guides: (technique == Technique::RayReconstruction)
+                .then_some(extras.guides.as_ref())
+                .flatten(),
+            log: registration.log,
+        });
+    }
     let record = unsafe { &*frame.record };
     // The plugin's allocation entry reads frame zero. This registration is private and
     // has never presented. Evaluation continues to use the actual source-frame token.
