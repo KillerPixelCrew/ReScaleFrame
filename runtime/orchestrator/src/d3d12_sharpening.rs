@@ -265,7 +265,9 @@ impl Sharpen12 {
         let [target, motion_desc, depth_desc, exposure_desc] = descriptions;
         if !matches!(
             target.Format,
-            DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R32G32B32A32_FLOAT
+            DXGI_FORMAT_R16G16B16A16_FLOAT
+                | DXGI_FORMAT_R32G32B32A32_FLOAT
+                | DXGI_FORMAT_R11G11B10_FLOAT
         ) || (exposure.is_some() && (exposure_desc.Width != 1 || exposure_desc.Height != 1))
         {
             return None;
