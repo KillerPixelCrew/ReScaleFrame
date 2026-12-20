@@ -37,7 +37,18 @@ RSF_RUNTIME_API rsf_backend_result rsf_fg12_latency(const rsf_game_latency_event
 RSF_RUNTIME_API rsf_backend_result rsf_fg12_render_begin(uint64_t session_id, uint64_t source_frame_id);
 RSF_RUNTIME_API void rsf_fg12_capture(void* command_list, const rsf_frame_record*,
     void* depth, void* motion);
+/* The same for motion that is not in render pixels: what it has to be multiplied with. An engine
+   whose motion is a share of the screen then has it rounded once, by itself. Zero is refused at
+   the Present. */
+RSF_RUNTIME_API void rsf_fg12_capture_scaled(void* command_list, const rsf_frame_record*,
+    void* depth, void* motion, float motion_scale_x, float motion_scale_y);
 RSF_RUNTIME_API void rsf_fg12_hudless(void* command_list, const rsf_game_render_pass*);
+/* The same for a color_input in another D3D12_RESOURCE_STATES than RENDER_TARGET. With COPY_SOURCE
+   no barrier is recorded on it: for textures driven by enhanced barriers. color_format, unless
+   zero, is the DXGI_FORMAT the copy gets: the back buffer's, for a typeless texture of its
+   family. */
+RSF_RUNTIME_API void rsf_fg12_hudless_from(void* command_list, const rsf_game_render_pass*,
+    uint32_t color_input_state, uint32_t color_format);
 /* Confirm that the list containing capture was actually submitted to the owning queue. */
 RSF_RUNTIME_API void rsf_fg12_submitted(uint64_t session_id, uint64_t frame_id);
 /* After quiescing render/Present callbacks and draining the caller's own recordings, retire

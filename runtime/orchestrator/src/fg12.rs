@@ -140,9 +140,15 @@ struct Texture {
 }
 
 impl Texture {
-    unsafe fn allocate(list: *mut c_void, source: *mut c_void, old: Option<&Self>) -> Option<Self> {
+    /// A texture like `source`, in `format` unless that is zero.
+    unsafe fn allocate(
+        list: *mut c_void,
+        source: *mut c_void,
+        format: u32,
+        old: Option<&Self>,
+    ) -> Option<Self> {
         let reuse = old.map_or(null_mut(), |texture| texture.resource.as_raw());
-        let raw = unsafe { native::texture(list, source, reuse) };
+        let raw = unsafe { native::texture(list, source, format, reuse) };
         let resource = unsafe { com_ref::owned(raw) }?;
         Some(Self {
             resource,
@@ -169,6 +175,8 @@ impl Texture {
 
 struct Slot {
     record: rsf_frame_record,
+    // The factor that turns the captured motion into render pixels.
+    motion_scale: [f32; 2],
     depth: Texture,
     motion: Texture,
     hudless: Option<Texture>,
@@ -549,6 +557,18 @@ unsafe extern "C" fn rsf_core_fg12_capture(
     depth: *mut c_void,
     motion: *mut c_void,
 ) {
+    unsafe { rsf_core_fg12_capture_scaled(list, record, depth, motion, 1.0, 1.0) }
+}
+
+#[unsafe(export_name = "rsf_fg12_capture_scaled")]
+unsafe extern "C" fn rsf_core_fg12_capture_scaled(
+    list: *mut c_void,
+    record: *const rsf_frame_record,
+    depth: *mut c_void,
+    motion: *mut c_void,
+    scale_x: f32,
+    scale_y: f32,
+) {
     let Some(record) = (unsafe { checked(record) }) else {
         return;
     };
@@ -594,12 +614,12 @@ unsafe extern "C" fn rsf_core_fg12_capture(
         ) && slot.source_queue.as_raw() == source_queue.as_raw()
     });
     let Some(mut depth_copy) =
-        (unsafe { Texture::allocate(list, depth, reuse.map(|slot| &slot.depth)) })
+        (unsafe { Texture::allocate(list, depth, 0, reuse.map(|slot| &slot.depth)) })
     else {
         return;
     };
     let Some(mut motion_copy) =
-        (unsafe { Texture::allocate(list, motion, reuse.map(|slot| &slot.motion)) })
+        (unsafe { Texture::allocate(list, motion, 0, reuse.map(|slot| &slot.motion)) })
     else {
         return;
     };
@@ -615,6 +635,7 @@ unsafe extern "C" fn rsf_core_fg12_capture(
     }
     *slot = Some(Slot {
         record: *record,
+        motion_scale: [scale_x, scale_y],
         depth: depth_copy,
         motion: motion_copy,
         hudless,
@@ -643,6 +664,16 @@ pub(super) unsafe extern "C" fn rsf_core_fg12_hudless(
     list: *mut c_void,
     pass: *const rsf_game_render_pass,
 ) {
+    unsafe { rsf_core_fg12_hudless_from(list, pass, RENDER_TARGET, 0) }
+}
+
+#[unsafe(export_name = "rsf_fg12_hudless_from")]
+unsafe extern "C" fn rsf_core_fg12_hudless_from(
+    list: *mut c_void,
+    pass: *const rsf_game_render_pass,
+    state: u32,
+    format: u32,
+) {
     let Some(pass) = (unsafe { checked(pass) }) else {
         return;
     };
@@ -655,7 +686,7 @@ pub(super) unsafe extern "C" fn rsf_core_fg12_hudless(
             native::dump_record(
                 list,
                 pass.color_input,
-                RENDER_TARGET,
+                state,
                 &record,
                 c"hudless_color".as_ptr(),
                 0,
@@ -695,11 +726,11 @@ pub(super) unsafe extern "C" fn rsf_core_fg12_hudless(
     }
     // An old allocation can be cached, but only a copy from this frame can be tagged.
     let Some(mut hudless) =
-        (unsafe { Texture::allocate(list, pass.color_input, slot.hudless.as_ref()) })
+        (unsafe { Texture::allocate(list, pass.color_input, format, slot.hudless.as_ref()) })
     else {
         return;
     };
-    unsafe { hudless.copy_from(list, pass.color_input, RENDER_TARGET) };
+    unsafe { hudless.copy_from(list, pass.color_input, state) };
     slot.hudless = Some(hudless);
     slot.hudless_recorded = true;
     slot.pending_copy = true;
@@ -1052,8 +1083,8 @@ unsafe extern "C" fn prepare(
             SHADER_READ,
         ),
         interpolate: u32::from(options.mode != RSF_FG_OFF),
-        motion_scale_x: 1.0,
-        motion_scale_y: 1.0,
+        motion_scale_x: slot.motion_scale[0],
+        motion_scale_y: slot.motion_scale[1],
         ..unsafe { std::mem::zeroed() }
     };
     if let Some(hudless) = slot.hudless.as_mut().filter(|_| needs_hudless || want_pair) {

@@ -36,9 +36,13 @@ fn same_shape(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
 pub(crate) unsafe extern "C" fn rsf_fg12_platform_texture(
     list: Raw,
     resource: Raw,
+    format: u32,
     reuse: Raw,
 ) -> Raw {
     let mut desc = unsafe { borrow::<ID3D12Resource>(&resource).GetDesc() };
+    if format != 0 {
+        desc.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(format as i32);
+    }
     let Some(device) = device_of(unsafe { borrow::<ID3D12GraphicsCommandList>(&list) }) else {
         return null_mut();
     };
@@ -48,7 +52,8 @@ pub(crate) unsafe extern "C" fn rsf_fg12_platform_texture(
     {
         return previous.clone().into_raw();
     }
-    desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    // A typed depth format is only allowed with this flag.
+    desc.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
     committed_resource(
         &device,
         D3D12_HEAP_TYPE_DEFAULT,
