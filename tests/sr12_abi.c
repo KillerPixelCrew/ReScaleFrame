@@ -7,7 +7,7 @@
 
 #define CHECK(condition) do { if (!(condition)) { printf("SR12 ABI failed at line %d\n", __LINE__); return 1; } } while (0)
 
-_Static_assert(sizeof(rsf_sr12_setup) == 216 && offsetof(rsf_sr12_setup, engine_input_extents) == 196,
+_Static_assert(sizeof(rsf_sr12_setup) == 224 && offsetof(rsf_sr12_setup, output_unordered) == 216 && offsetof(rsf_sr12_setup, engine_input_extents) == 196,
     "SR12 setup layout");
 
 static int refused(const rsf_sr12_setup* setup, void* placeholder, rsf_backend_result expected)
@@ -33,7 +33,7 @@ int main(void)
     CHECK(refused(&changed, &placeholder, RSF_BACKEND_ERROR_INVALID_ARGUMENT));
     changed = setup; changed.abi_version = 3;
     CHECK(refused(&changed, &placeholder, RSF_BACKEND_ERROR_ABI_MISMATCH));
-    changed = setup; changed.struct_size = sizeof(setup) - sizeof(void*);
+    changed = setup; changed.struct_size = offsetof(rsf_sr12_setup, output_unordered) - sizeof(void*);
     CHECK(refused(&changed, &placeholder, RSF_BACKEND_ERROR_INVALID_ARGUMENT));
     /* Spatial (FSR1) is a served backend and is admitted past this check, so it is not used here:
        admission would reach the placeholder device. Auto and anything past it are refused. */
