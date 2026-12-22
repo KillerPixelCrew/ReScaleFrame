@@ -1,0 +1,32 @@
+[package]
+name = "rsf-rr-check"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Ray reconstruction providers held against a clean picture, on the card at hand"
+
+[[bin]]
+name = "rr-check"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[target."cfg(windows)".dependencies]
+rsf-game-sys = { path = "../../sdk/game" }
+rsf-orchestrator = { path = "../../runtime/orchestrator", features = ["ffx", "xess"] }
+# The common helpers the Runtime DLL gets from its CMake archive.
+rsf-runtime-common = { path = "../../runtime/common" }
+rsf-shader-compiler = { path = "../../runtime/shader_patch/compiler" }
+windows = { workspace = true, features = [
+  "std",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D_Fxc",
+  "Win32_Graphics_Direct3D12",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_Security",
+  "Win32_System_Threading",
+] }

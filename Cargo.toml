@@ -44,6 +44,7 @@ members = [
   "third_party/minhook",
   "tools/exposure_probe",
   "tools/bindgen",
+  "tools/rr-check",
 ]
 resolver = "3"
 
