@@ -1,5 +1,19 @@
 # Implementation tracker
 
+## STUAA, the Runtime's own upscaler and antialiasing, 22 December 2026
+
+SR backend 8 needs no vendor file and is offered on Direct3D 12, through the bridge on Direct3D 11 and
+OpenGL, and on Vulkan. It keeps the last 8 (full size) or 16 frames raw, each on its own, and walks back
+through them for each output pixel, so nothing shown feeds back. Auto takes it where no vendor package
+can serve. [The method, the measurements and where it loses](stuaa.md).
+
+Built and tested: the workspace tests, four promises checked on the software adapter, the Vulkan path
+against the Direct3D 12 one on an RTX 5080, and an [offline bench](../tests/upscaling/README.md) that
+compares every SR backend with a known true picture. The CMake Release target of the Runtime DLL was
+built in a checkout without the vendor SDKs; the whole CMake tree and its ctest suite were not run. Not
+run in any game, not on AMD or Intel cards, and not through the Direct3D 11 and OpenGL bridge. `rsf_sr_frame` grew by `ignore_history`
+(backend ABI 6).
+
 ## Vulkan host exports and packed depth
 
 The Windows Runtime exports all 27 functions in `native_vulkan_host.h`. The loader fixture checks them in a separate process. The VS18 Debug build with Vulkan headers and the pinned FidelityFX Vulkan headers reported `rsf_vkhost_supported() == 1`.

@@ -48,6 +48,9 @@ and the corresponding latency and pacing services. SR and FG can be selected ind
 The available algorithms, generated-frame counts and latency features follow the chosen
 backend, graphics path and hardware.
 
+[STUAA](docs/stuaa.md) is the project's own upscaler and antialiasing. It needs no vendor file and runs on
+any card, and has not been run in a game yet.
+
 The output returns at the project's own composition or presentation boundary. SR consumes
 scene inputs at the reconstruction point; FG consumes the completed scene and its matching
 temporal guides, with HUD-less and UI inputs where the integration supplies them.
