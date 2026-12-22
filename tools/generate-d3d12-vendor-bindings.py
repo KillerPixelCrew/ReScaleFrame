@@ -97,6 +97,16 @@ def main():
               *[f"type {name} = ::core::ffi::c_void;" for name in ("IDXGISwapChain4", "IDXGIFactory", "ID3D12CommandQueue")]],
              [f"-I{api}", f"-I{args.fidelityfx / 'framegeneration/include'}"],
              r"FFX_FRAMEGENERATION(_SWAPCHAIN_DX12)?_VERSION_(MAJOR|MINOR|PATCH)")
+    generate(root / "runtime/backends/fsr/src/ffx_denoiser_descriptor_types.h",
+             r"ffx(CreateContextDescDenoiser|Configure(DescHeader|DescGlobalDebug|DescDenoiserKeyValue)|"
+             r"DispatchDescDenoiser(IndirectDiffuse|IndirectSpecular)?|"
+             r"QueryDescDenoiser(GetDefaultKeyValue|GetGPUMemoryUsage))|PfnFfxConfigure|"
+             r"FfxApi(DenoiserSignal(Flags)?|DispatchDenoiserFlags|CreateContextDenoiserFlags|ConfigureDenoiserKey|"
+             r"Matrix4x4|Float4|FloatCoords3D|FloatBounds|EffectMemoryUsage|MsgType)|rsf_ffx_denoiser_(descriptor_type|version)",
+             root / "runtime/orchestrator/src/ray_reconstruction/fsr_abi.rs",
+             ["use crate::d3d12_sr::ffx_abi::*;", "type wchar_t = u16;"],
+             [f"-I{api}", f"-I{args.fidelityfx / 'denoisers/include'}"],
+             extra=["--override-abi", "PfnFfxConfigure=C-unwind"])
     finish()
 
 

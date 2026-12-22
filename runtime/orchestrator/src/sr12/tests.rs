@@ -181,7 +181,7 @@ pub(super) unsafe fn dlss_evaluate(
             name(frame.motion.resource),
             [frame.motion_scale_x, frame.motion_scale_y],
         );
-        world.extras = (unsafe { (*frame).pre_exposure }, name(extras.bias));
+        world.extras = (frame.pre_exposure, name(extras.bias));
         world.guides = extras.guides.map_or_else(Vec::new, |guides| {
             [
                 guides.diffuse_albedo,
@@ -878,6 +878,7 @@ fn further_inputs_reach_dlss_and_leave_the_engines_textures_without_barriers() {
         bias_current_color: bias,
         rr_guides: ptr::null(),
         view_space_to_meters: 0.01,
+        ..Default::default()
     };
     let run = |pass: &Pass, inputs: &Inputs| unsafe {
         rsf_core_sr12_evaluate_inputs(owner, scene.list, pass, 0, inputs)
@@ -922,6 +923,18 @@ fn further_inputs_reach_dlss_and_leave_the_engines_textures_without_barriers() {
         run(&scene.pass(5, RENDER, OUTPUT), &inputs),
         INVALID_ARGUMENT
     );
+    // A caller from before ray reconstruction's own fields ends its structure in front of them.
+    inputs.bias_current_color = bias;
+    inputs.struct_size = INPUTS_SIZE as u32;
+    let stray = rsf_rr12_frame::default();
+    inputs.rr_frame = &stray;
+    pass.native_frame = 6;
+    assert_eq!(run(&pass, &inputs), OK);
+    // With them, one alone is a mistake.
+    inputs.struct_size = size_of::<Inputs>() as u32;
+    pass.native_frame = 7;
+    assert_eq!(run(&pass, &inputs), INVALID_ARGUMENT);
+    inputs.rr_frame = ptr::null();
     inputs.struct_size = 4;
     assert_eq!(
         run(&scene.pass(5, RENDER, OUTPUT), &inputs),

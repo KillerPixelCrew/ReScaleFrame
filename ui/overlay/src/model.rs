@@ -131,6 +131,30 @@ pub struct GenerationStats {
     pub display_refresh_mhz: u32,
 }
 
+/// How many values of a ray reconstruction provider the panel draws.
+pub const MAX_RAY_OPTIONS: usize = 12;
+
+/// Ray reconstruction: what is chosen, what runs and what this card can run.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct RayStats<'a> {
+    /// Choices there are, as bits: off, automatic, then the providers. Zero hides the section.
+    pub choices: u32,
+    /// Choices this card and driver can run.
+    pub offered: u32,
+    /// The saved choice.
+    pub requested: u32,
+    /// The provider that took the last frame; zero is the game's own denoiser.
+    pub effective: u32,
+    /// The model of DLSS ray reconstruction.
+    pub dlss_preset: u32,
+    /// What happens to the frame, and why.
+    pub status: Option<&'a str>,
+    /// By choice: why it is not offered, or that it can run.
+    pub reasons: [Option<&'a str>; rsf_game_sys::RSF_OVERLAY_RR_LIMIT as usize],
+    /// Values of the provider that runs.
+    pub options: [Option<HostOption<'a>>; MAX_RAY_OPTIONS],
+}
+
 /// What the overlay was told about the session this frame.
 ///
 /// The string fields are borrowed for the duration of the frame call, as the header says.
@@ -177,6 +201,8 @@ pub struct Stats<'a> {
     pub fg_present_count_valid: bool,
     /// Options the host defines, in the host's order. `None` past the last one.
     pub host_options: [Option<HostOption<'a>>; MAX_HOST_OPTIONS],
+    /// Ray reconstruction, for an engine that traces rays.
+    pub rays: RayStats<'a>,
     /// Saved options offered by the owner of this panel.
     pub saved_options: [Option<SavedOption<'a>>; abi::RSF_OVERLAY_SAVED_ROW_LIMIT as usize],
     /// Host implements shared sharpening.
@@ -323,6 +349,7 @@ impl Default for Stats<'_> {
             show_performance_hud: false,
             fg_present_count_valid: false,
             host_options: [None; MAX_HOST_OPTIONS],
+            rays: RayStats::default(),
             saved_options: [None; abi::RSF_OVERLAY_SAVED_ROW_LIMIT as usize],
             sharpening_available: false,
             sharpening_depth_available: false,
@@ -447,6 +474,20 @@ pub struct Intent {
     pub host_option_index: u32,
     /// Its new value.
     pub host_option_value: i32,
+    /// The user chose a ray reconstruction provider, automatic or off.
+    pub rays_changed: bool,
+    /// Which, by the numbers of [`RayStats::choices`].
+    pub rays_choice: u32,
+    /// The user chose another model of DLSS ray reconstruction.
+    pub rays_preset_changed: bool,
+    /// Its number; zero is NVIDIA's choice.
+    pub rays_preset: u32,
+    /// The user changed a value of the provider that runs.
+    pub rays_option_changed: bool,
+    /// Which one, as an index into [`RayStats::options`].
+    pub rays_option_index: u32,
+    /// Its new value.
+    pub rays_option_value: i32,
     /// All sharpening fields are applied atomically.
     pub sharpening_changed: bool,
     /// Requested sharpening settings.

@@ -17,6 +17,10 @@ impl TemporaryIni {
         Self { path, wide }
     }
 
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
     pub(crate) fn wide(&self) -> &[u16] {
         &self.wide
     }

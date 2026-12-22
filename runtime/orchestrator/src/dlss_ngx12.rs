@@ -405,11 +405,21 @@ struct Made {
     packed_roughness: bool,
 }
 
+/// The model an evaluation asks for, of the technique its guides make it.
+fn preset(evaluation: &Evaluation<'_>) -> u32 {
+    if evaluation.guides.is_some() {
+        evaluation.reconstruction_preset
+    } else {
+        evaluation.preset
+    }
+}
+
 /// A feature of NGX's with the parameters it is evaluated by.
 struct Feature {
     raw: Handle,
     parameters: Parameters,
     made: Made,
+    preset: u32,
     release: unsafe extern "C" fn(Handle) -> Code,
 }
 
@@ -424,14 +434,23 @@ unsafe impl Send for Feature {}
 /// The features of one context, made by its first evaluations: super resolution and ray
 /// reconstruction. The caller has drained what was recorded with them before they go.
 #[derive(Default)]
-pub(super) struct Features(Mutex<[Option<Feature>; 2]>);
+pub(super) struct Features(Mutex<Held>);
+
+#[derive(Default)]
+struct Held {
+    features: [Option<Feature>; 2],
+    /// The command slots whose lists use each of them.
+    slots: [u32; 2],
+    /// Features of another model than the one now asked for, with the slots that may still use them.
+    retired: Vec<(u32, Feature)>,
+}
 
 impl Drop for Features {
     fn drop(&mut self) {
         let _one = ngx();
         let made = self.0.get_mut();
         let made = made.unwrap_or_else(std::sync::PoisonError::into_inner);
-        *made = [None, None];
+        *made = Held::default();
     }
 }
 
@@ -445,6 +464,8 @@ pub(super) struct Evaluation<'a> {
     pub(super) sdr: bool,
     pub(super) bias: Handle,
     pub(super) guides: Option<&'a Guides>,
+    /// The slot of the list, below 32: everything recorded with it before has run.
+    pub(super) slot: u32,
     pub(super) log: Log,
 }
 
@@ -523,6 +544,7 @@ fn create(entries: &Entries, evaluation: &Evaluation<'_>, made: Made) -> Result<
         raw,
         parameters,
         made,
+        preset,
         release: entries.release,
     })
 }
@@ -535,11 +557,33 @@ impl Features {
             return INIT_FAILED;
         };
         let wanted = made(evaluation);
-        let mut features = self
+        let mut held = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let slot = &mut features[usize::from(evaluation.guides.is_some())];
+        let Held {
+            features,
+            slots,
+            retired,
+        } = &mut *held;
+        let bit = 1u32 << evaluation.slot;
+        for (slots, _) in retired.iter_mut() {
+            *slots &= !bit;
+        }
+        retired.retain(|(slots, _)| *slots != 0);
+        let which = usize::from(evaluation.guides.is_some());
+        let slot = &mut features[which];
+        // Another model is another feature. Lists on their way keep the old one.
+        if slot
+            .as_ref()
+            .is_some_and(|feature| feature.made == wanted && feature.preset != preset(evaluation))
+            && let Some(feature) = slot.take()
+        {
+            let used = std::mem::take(&mut slots[which]) & !bit;
+            if used != 0 {
+                retired.push((used, feature));
+            }
+        }
         let mut reset = evaluation.reset;
         let feature = match slot {
             // Lists that use the old one may still run; the caller makes a context for a new size.
@@ -553,6 +597,7 @@ impl Features {
                 Err(result) => return result,
             },
         };
+        slots[which] |= bit;
         let frame = evaluation.frame;
         let record = unsafe { &*frame.record };
         let parameters = &feature.parameters;

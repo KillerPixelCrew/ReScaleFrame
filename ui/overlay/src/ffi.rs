@@ -281,6 +281,13 @@ fn encode_intent(produced: crate::model::Intent) -> RsfOverlayIntent {
         saved_action: produced.saved_action,
         saved_index: produced.saved_index,
         saved_value: produced.saved_value,
+        rr_changed: u32::from(produced.rays_changed),
+        rr_choice: produced.rays_choice,
+        rr_dlss_preset_changed: u32::from(produced.rays_preset_changed),
+        rr_dlss_preset: produced.rays_preset,
+        rr_option_changed: u32::from(produced.rays_option_changed),
+        rr_option_index: produced.rays_option_index,
+        rr_option_value: produced.rays_option_value,
         host_option_index: produced.host_option_index,
         host_option_value: produced.host_option_value,
         sharpening_changed: u32::from(produced.sharpening_changed),
@@ -375,7 +382,17 @@ unsafe fn borrow_stats(stats: &RsfOverlayStats) -> Stats<'_> {
         counter_clock: [stats.sample_qpc, stats.qpc_frequency],
         show_performance_hud: stats.show_performance_hud != 0,
         fg_present_count_valid: stats.fg_present_count_valid != 0,
-        host_options: unsafe { borrow_host_options(stats) },
+        host_options: unsafe { borrow_host_options(stats.host_options, stats.host_option_count) },
+        rays: crate::model::RayStats {
+            choices: stats.rr_choices,
+            offered: stats.rr_offered,
+            requested: stats.rr_requested,
+            effective: stats.rr_effective,
+            dlss_preset: stats.rr_dlss_preset,
+            status: unsafe { borrow_str(stats.rr_status) },
+            reasons: stats.rr_reasons.map(|reason| unsafe { borrow_str(reason) }),
+            options: unsafe { borrow_host_options(stats.rr_options, stats.rr_option_count) },
+        },
         saved_options: unsafe { borrow_saved_options(stats) },
         sharpening_available: stats.sharpening_available != 0,
         sharpening_depth_available: stats.have_depth != 0,
@@ -400,18 +417,19 @@ unsafe fn borrow_stats(stats: &RsfOverlayStats) -> Stats<'_> {
 }
 
 /// # Safety
-/// `stats.host_options` must be null or point at `host_option_count` entries with NUL terminated
-/// labels, all borrowed for this call.
-unsafe fn borrow_host_options(
-    stats: &RsfOverlayStats,
-) -> [Option<crate::model::HostOption<'_>>; crate::model::MAX_HOST_OPTIONS] {
-    let mut out = [None; crate::model::MAX_HOST_OPTIONS];
-    if stats.host_options.is_null() {
+/// `options` must be null or point at `count` entries with NUL terminated labels, all borrowed for
+/// this call.
+unsafe fn borrow_host_options<'a, const N: usize>(
+    options: *const crate::abi::RsfOverlayHostOption,
+    count: u32,
+) -> [Option<crate::model::HostOption<'a>>; N] {
+    let mut out = [None; N];
+    if options.is_null() {
         return out;
     }
-    let count = (stats.host_option_count as usize).min(out.len());
+    let count = (count as usize).min(out.len());
     for (index, slot) in out.iter_mut().enumerate().take(count) {
-        let option = unsafe { &*stats.host_options.add(index) };
+        let option = unsafe { &*options.add(index) };
         let Some(label) = (unsafe { borrow_str(option.label) }) else {
             continue;
         };
@@ -566,7 +584,8 @@ mod tests {
         options[24].label = c"Motion capture interval".as_ptr();
         stats.host_option_count = options.len() as u32;
         stats.host_options = options.as_ptr();
-        let imported = unsafe { borrow_host_options(&stats) };
+        let imported: [_; crate::model::MAX_HOST_OPTIONS] =
+            unsafe { borrow_host_options(stats.host_options, stats.host_option_count) };
         assert_eq!(imported.iter().flatten().count(), options.len());
         assert_eq!(
             imported.iter().flatten().last().unwrap().label,
@@ -729,7 +748,7 @@ mod tests {
         assert_eq!(RSF_OVERLAY_ERROR_INVALID_ARGUMENT, -1);
         assert_eq!(RSF_OVERLAY_ERROR_ABI_MISMATCH, -2);
         assert_eq!(RSF_OVERLAY_ERROR_PANICKED, -3);
-        assert_eq!(RSF_OVERLAY_ABI_VERSION, 21);
+        assert_eq!(RSF_OVERLAY_ABI_VERSION, 22);
         let intent = default_intent();
         assert_eq!(intent.struct_size, size_of::<RsfOverlayIntent>() as u32);
         assert_eq!((intent.backend, intent.fg_generated), (1, 1));

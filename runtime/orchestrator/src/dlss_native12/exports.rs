@@ -118,7 +118,9 @@ unsafe extern "C" fn rsf_core_sr12_dlss_release(registration: *mut Registration)
 }
 
 #[cfg_attr(not(test), unsafe(export_name = "rsf_sr12_dlss_rr_supported"))]
-unsafe extern "C" fn rsf_core_sr12_dlss_rr_supported(registration: *const Registration) -> u32 {
+pub(crate) unsafe extern "C" fn rsf_core_sr12_dlss_rr_supported(
+    registration: *const Registration,
+) -> u32 {
     let registration = unsafe { registration.as_ref() };
     u32::from(registration.is_some_and(|owner| owner.0.reconstructs()))
 }

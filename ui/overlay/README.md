@@ -2,7 +2,7 @@
 
 Rust/egui behind the C ABI in [overlay.h](include/rescaleframe/overlay.h). It produces meshes, texture updates, and settings intents. The C++ D3D11 renderer in `runtime/graphics` handles GPU work.
 
-Current overlay ABI is **16**. AC7's proxy host and Unity's shared runtime host load the matched
+Current overlay ABI is **22**. AC7's proxy host and Unity's shared runtime host load the matched
 Rust DLL; D3D11 and the D3D11-on-12 overlay route handle GPU drawing. **Insert** or a
 **three-finger tap** toggles the panel; the close button or a tap outside the sheet closes it.
 The startup hint lasts eight seconds and fades during the last second; opening the panel dismisses it.
@@ -21,6 +21,10 @@ without reading it.
 | --- | --- | --- |
 | Safe core | `model.rs`, `panel.rs`, `overlay.rs` | Status, layout, input, intents, meshes |
 | C boundary | `abi.rs`, `ffi.rs` | ABI layouts, argument checks, panic handling, five exports |
+
+ABI 22 adds [ray reconstruction](../../docs/ray-reconstruction.md) at the end of the Upscale tab, for an
+engine that hands in traced rays: the choice, greyed providers with their reason, what happens to the
+frame, the DLSS model and the values of the provider that runs. The Runtime fills it for every host.
 
 The panel exposes SR enable/backend/quality, independent FG provider and admitted multiplier,
 Reflex, frame-limit and Show FPS controls when the host supports them. RTX 40 MFG uses the

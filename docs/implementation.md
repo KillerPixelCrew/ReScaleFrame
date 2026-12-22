@@ -47,6 +47,26 @@ not here.
 | Godot | Standard and .NET engines, Vulkan SR and FG provider fixtures | Controller and export fixtures | Not a shipped game path | Generated-image comparisons against independent midpoints; some FSR2/FSR3 object-motion cases fail | [Godot developer integration](#godot-developer-integration-in-progress-25-october-2026) |
 | Minecraft (OpenGL) | Java mod with SR and FG and motion producers | Java and offscreen OpenGL checks | World geometry confirmed in the 1.1.8-dev correction; shader-pack acceptance open | None recorded | [Minecraft OpenGL SR and FG](#minecraft-opengl-sr-and-fg-17-october-2026) |
 
+## Ray reconstruction as a choice of its own, D3D12, overlay ABI 22, 22 December 2026
+
+Built, unit-tested and device-tested on an RTX 5080. In no game: no integration hands in traced rays yet.
+[The note](ray-reconstruction.md) has the interface, the numbers, the sources and what is left.
+
+- **Interface** (`ray_reconstruction_d3d12.h`): the engine asks before it traces, and is told which signals
+  must stay raw, for the whole frame. `rsf_sr12_inputs` grew by two fields at its end; a caller that
+  declares the older size runs as before.
+- **DLSS Ray Reconstruction** runs behind it with the same bits as by `rr_guides`. A change of its model
+  no longer needs a new context: the old feature goes once its command slots were used again.
+- **FSR Ray Regeneration** is written from AMD's manual and has never run. Its inputs were read back and
+  checked on the software adapter; AMD's library says no on the development card, as it should.
+- **Cards without a maker's own** keep the game's denoiser, and the overlay says why.
+- `tools/rr-check` compares every provider of a card with a clean picture; `eng/package-rr-check.ps1` packs
+  it for a card that is not here.
+
+Seen on the way: the crate's unit tests crash now and then when they run in parallel, on the commit
+before this as well (one run in 3, 12 and 25). With `--test-threads=1` they do not. The cause is open.
+`tests/sr12_abi.c` had not followed the two fields appended to `rsf_sr12_setup`; it does now.
+
 ## SR backends prepared off the render thread, D3D11 pipeline ABI 6, 28 November 2026
 
 Built and unit-tested (orchestrator and Anomaly), not game-run. The D3D12 and Vulkan hosts are not

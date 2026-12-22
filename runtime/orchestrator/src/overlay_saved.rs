@@ -356,12 +356,17 @@ pub(super) struct Frame {
     rows: Vec<rsf_overlay_saved_row>,
     text: Vec<Vec<u16>>,
     routes: Vec<(Arc<Bank>, usize)>,
+    // Every host's panel passes here, so ray reconstruction needs no wiring of its own.
+    rays: Option<crate::ray_reconstruction::Panel>,
 }
 
 impl Frame {
     pub(super) fn new(scope: *mut c_void) -> Self {
         RUNTIME_DIAGNOSTICS.call_once(register_runtime_diagnostics);
-        let mut frame = Self::default();
+        let mut frame = Self {
+            rays: Some(crate::ray_reconstruction::Panel::new()),
+            ..Self::default()
+        };
         let banks: Vec<_> = BANKS
             .lock()
             .unwrap()
@@ -404,9 +409,15 @@ impl Frame {
     pub(super) fn attach(&self, stats: &mut Stats) {
         stats.saved_row_count = self.rows.len() as u32;
         stats.saved_rows = self.rows.as_ptr();
+        if let Some(rays) = &self.rays {
+            rays.attach(stats);
+        }
     }
 
     pub(super) fn apply(&self, intent: &Intent) {
+        if let Some(rays) = &self.rays {
+            rays.apply(intent);
+        }
         if intent.saved_action != 0
             && let Some((bank, index)) = self.routes.get(intent.saved_index as usize)
         {

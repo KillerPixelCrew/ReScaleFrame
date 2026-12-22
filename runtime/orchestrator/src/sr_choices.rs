@@ -30,7 +30,7 @@ pub(crate) fn package_has<'a>(
 /// Whether an adapter name is an RTX GPU's. DLSS runs on tensor cores, which every NVIDIA RTX GPU
 /// has (GeForce RTX, TITAN RTX, Quadro RTX, RTX A and Ada) and no GeForce GTX has, Turing GTX 16
 /// included; the driver names the adapter.
-fn rtx_name(description: &[u16]) -> bool {
+pub(crate) fn rtx_name(description: &[u16]) -> bool {
     String::from_utf16_lossy(description)
         .split(|c: char| !c.is_ascii_alphanumeric())
         .any(|word| word == "RTX")

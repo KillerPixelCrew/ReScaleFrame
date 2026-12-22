@@ -263,6 +263,8 @@ mod plugin_session;
 #[cfg(windows)]
 mod present_rates;
 #[cfg(windows)]
+mod ray_reconstruction;
+#[cfg(windows)]
 mod reflex_audit;
 #[cfg(windows)]
 mod render_host;
@@ -316,6 +318,10 @@ mod streamline_sdk;
 mod streamline_sr;
 #[cfg(all(windows, test))]
 mod temporary_ini;
+#[cfg(all(windows, test))]
+use warp12_test::device as warp12_test_device;
+#[cfg(all(windows, test))]
+mod warp12_test;
 #[cfg(windows)]
 use rsf_graphics::texture_dump;
 #[cfg(windows)]

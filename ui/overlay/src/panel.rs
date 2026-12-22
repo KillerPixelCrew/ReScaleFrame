@@ -125,6 +125,17 @@ const DLSS_PRESETS: [(u32, &str); 7] = [
     (13, "M"),
 ];
 
+/// Ray reconstruction choices by number, which is their bit in the masks.
+const RAY_DLSS: u32 = 2;
+const RAY_CHOICES: [(u32, &str); 4] = [
+    (0, "Off"),
+    (1, "Auto"),
+    (RAY_DLSS, "DLSS RR"),
+    (3, "FSR RR"),
+];
+
+const RAY_MODELS: [(u32, &str); 4] = [(0, "Default"), (4, "D"), (5, "E"), (6, "F")];
+
 /// Highest multiplier the panel offers a segment for.
 const MAX_MULTIPLIER: u32 = 6;
 
@@ -349,6 +360,12 @@ pub struct Controls {
     pub sharpening_debug: Option<Rect>,
     /// Host options: the switch row of a toggle, the up button of a number.
     pub host_option: HostOptionControls,
+    /// Ray reconstruction choices, in `RAY_CHOICES` order.
+    pub rays: [Option<Rect>; RAY_CHOICES.len()],
+    /// Default, D, E and F of DLSS ray reconstruction.
+    pub rays_preset: [Option<Rect>; RAY_MODELS.len()],
+    /// Values of the provider that runs: the switch row of a toggle, the up button of a number.
+    pub rays_option: [Option<Rect>; crate::model::MAX_RAY_OPTIONS],
     /// FPS overlay switch row.
     pub hud: Option<Rect>,
     /// Compact and detailed FPS overlay.
@@ -1048,6 +1065,80 @@ fn upscale_tab(ui: &mut Ui, frame: &Frame<'_, '_>, intent: &mut Intent, controls
             },
             MUTED,
         );
+    }
+    rays_section(ui, stats, intent, controls);
+}
+
+/// Ray reconstruction: whose network takes the noise out of traced light, or the game's own.
+fn rays_section(ui: &mut Ui, stats: &Stats<'_>, intent: &mut Intent, controls: &mut Controls) {
+    let rays = &stats.rays;
+    if rays.choices == 0 {
+        return;
+    }
+    heading(ui, "Ray reconstruction");
+    let choices: Vec<_> = RAY_CHOICES
+        .iter()
+        .filter(|(id, _)| rays.choices & (1 << id) != 0)
+        .collect();
+    let items: Vec<Segment> = choices
+        .iter()
+        .map(|(id, name)| choice(name, rays.offered & (1 << id) != 0, *id == rays.requested))
+        .collect();
+    let (chosen, rects) = segments(ui, "rays", &items);
+    store(&mut controls.rays, &rects);
+    if let Some(index) = chosen {
+        // The chosen one can be chosen again: that tries one that failed.
+        intent.rays_changed = true;
+        intent.rays_choice = choices[index].0;
+    }
+    if let Some(status) = rays.status.filter(|status| !status.is_empty()) {
+        let refused = rays.effective == 0 && rays.requested != 0;
+        note(ui, status, if refused { AMBER } else { MUTED });
+    }
+    let missing: Vec<&str> = choices
+        .iter()
+        .filter(|(id, _)| rays.offered & (1 << id) == 0)
+        .filter_map(|(id, _)| rays.reasons.get(*id as usize).copied().flatten())
+        .collect();
+    if !missing.is_empty() {
+        note(ui, format!("Greyed out. {}", missing.join("\n")), MUTED);
+    }
+
+    if rays.offered & (1 << RAY_DLSS) != 0 {
+        heading(ui, "DLSS RR model");
+        let items: Vec<Segment> = RAY_MODELS
+            .iter()
+            .map(|(id, label)| choice(label, true, *id == rays.dlss_preset))
+            .collect();
+        let (chosen, rects) = segments(ui, "rays-model", &items);
+        store(&mut controls.rays_preset, &rects);
+        if let Some(index) = chosen
+            && RAY_MODELS[index].0 != rays.dlss_preset
+        {
+            intent.rays_preset_changed = true;
+            intent.rays_preset = RAY_MODELS[index].0;
+        }
+    }
+    for (index, option) in rays.options.iter().enumerate() {
+        let Some(option) = option else { continue };
+        let chosen = if option.toggle {
+            let salt = ("rays-toggle", index);
+            let (tapped, rect) = switch_row(ui, salt, option.label, None, option.value != 0, true);
+            controls.rays_option[index] = Some(rect);
+            tapped.then(|| i32::from(option.value == 0))
+        } else {
+            option_label(ui, option);
+            let (commit, rects) = option_stepper(ui, ("rays-number", index), option);
+            controls.rays_option[index] = Some(rects[1]);
+            commit
+        };
+        if let Some(value) = chosen
+            && value != option.value
+        {
+            intent.rays_option_changed = true;
+            intent.rays_option_index = index as u32;
+            intent.rays_option_value = value;
+        }
     }
 }
 
@@ -2660,6 +2751,31 @@ mod tests {
             stats.generation.requested_reflex = 1;
             assert!(!said(&stats).contains("caps frames only while it is On"));
         }
+    }
+
+    #[test]
+    fn ray_reconstruction_says_what_happens_and_why_a_provider_is_greyed() {
+        let mut stats = Stats::default();
+        let said = |stats: &Stats| words(&Selection::default(), stats, Tab::Upscale);
+        assert!(!said(&stats).contains("Ray reconstruction"));
+        stats.rays.choices = 0b1111;
+        stats.rays.offered = 0b0011;
+        stats.rays.requested = 1;
+        stats.rays.status = Some("This card has none. The game's own denoiser runs.");
+        stats.rays.reasons[2] = Some("DLSS Ray Reconstruction needs an NVIDIA RTX card.");
+        stats.rays.reasons[3] = Some("FSR Ray Regeneration needs an AMD Radeon RX 9000 or later.");
+        let text = said(&stats);
+        for line in [
+            "Ray reconstruction",
+            "The game's own denoiser runs.",
+            "needs an NVIDIA RTX card",
+            "needs an AMD Radeon RX 9000",
+        ] {
+            assert!(text.contains(line), "{line}");
+        }
+        assert!(!text.contains("DLSS RR model"));
+        stats.rays.offered |= 1 << RAY_DLSS;
+        assert!(said(&stats).contains("DLSS RR model"));
     }
 
     #[test]

@@ -5,6 +5,7 @@
 #include <rescaleframe/sr_session.h>
 #include <rescaleframe/dlss.h>
 #include <rescaleframe/game_renderer.h>
+#include <rescaleframe/ray_reconstruction_d3d12.h>
 
 typedef struct rsf_sr12 rsf_sr12;
 typedef struct rsf_sr12_setup {
@@ -123,6 +124,11 @@ typedef struct rsf_sr12_inputs {
     const rsf_sr12_rr_guides* rr_guides;
     /* The engine's unit of length in metres, for FSR. Zero, negative or not finite: 1. */
     float view_space_to_meters;
+    /* Appended: an older caller may end its structure before this field. Set both, or neither.
+       The Runtime then decides by the frame's rsf_rr12_begin_frame whether this evaluation is ray
+       reconstruction, and rr_guides has to be null. A frame that was not begun is refused. */
+    rsf_rr12* ray_reconstruction;
+    const rsf_rr12_frame* rr_frame;
 } rsf_sr12_inputs;
 /* rsf_sr12_evaluate with more inputs; null inputs are the same call. */
 RSF_RUNTIME_API rsf_backend_result rsf_sr12_evaluate_inputs(rsf_sr12*, void* command_list,

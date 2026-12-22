@@ -712,6 +712,8 @@ pub(crate) struct Extras {
     pub(crate) bias: Handle,
     /// What ray reconstruction reads of the drawn surfaces, already checked.
     pub(crate) guides: Option<Guides>,
+    /// The command slot of the list, whose earlier recordings have run.
+    pub(crate) slot: u32,
 }
 
 impl Default for Extras {
@@ -719,6 +721,7 @@ impl Default for Extras {
         Self {
             bias: null_mut(),
             guides: None,
+            slot: 0,
         }
     }
 }
@@ -814,6 +817,7 @@ unsafe fn record_feature(
             guides: (technique == Technique::RayReconstruction)
                 .then_some(extras.guides.as_ref())
                 .flatten(),
+            slot: extras.slot,
             log: registration.log,
         });
     }

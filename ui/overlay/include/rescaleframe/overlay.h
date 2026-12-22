@@ -29,7 +29,7 @@ extern "C" {
 /* 5: input gains a host-timed, noninteractive startup hint opacity. */
 /* 16: the touch panel. Stats carry an opaque layout word the host stores, and intent can ask to
    close the panel and to store a new layout word. */
-#define RSF_OVERLAY_ABI_VERSION 21u
+#define RSF_OVERLAY_ABI_VERSION 22u
 /* 17: latency pacing owner and accepted pacing count follow the layout preferences. */
 #define RSF_OVERLAY_FG_RUNTIME_SWITCH 0x80000000u
 
@@ -99,6 +99,9 @@ typedef struct rsf_overlay_saved_row {
     int32_t last_result;
 } rsf_overlay_saved_row;
 
+/* ABI 22. Ray reconstruction is a choice beside the upscaler; the numbers are those of
+   ray_reconstruction_d3d12.h: 0 off, 1 automatic, then one for each provider. */
+#define RSF_OVERLAY_RR_LIMIT 8u
 typedef struct rsf_overlay_stats {
     uint32_t struct_size;
 
@@ -223,6 +226,20 @@ typedef struct rsf_overlay_stats {
     /* ABI 21. Why frame generation is not offered on this host (for example the presentation
        bridge was refused); null when it is offered or nothing is known. Borrowed for the call. */
     const char* fg_unavailable_reason;
+    /* ABI 22. Ray reconstruction. Bit n of rr_choices: choice n exists; zero draws no section, for
+       an engine that traces no rays. Bit n of rr_offered: this card and driver can run it. */
+    uint32_t rr_choices, rr_offered;
+    /* What is chosen, and the provider that took the last frame (zero: the game's denoiser). */
+    uint32_t rr_requested, rr_effective;
+    /* The model of DLSS ray reconstruction: zero is NVIDIA's choice, 4 to 6 are D, E and F. */
+    uint32_t rr_dlss_preset;
+    /* Values of the provider that runs. */
+    uint32_t rr_option_count;
+    const rsf_overlay_host_option* rr_options;
+    /* What happens to the frame and why; then, by choice, why one is not offered. Borrowed for the
+       call, null where there is nothing to say. */
+    const char* rr_status;
+    const char* rr_reasons[RSF_OVERLAY_RR_LIMIT];
 } rsf_overlay_stats;
 
 /* What the user asked for, this frame. A `*_changed` flag rather than a comparison against the
@@ -289,6 +306,11 @@ typedef struct rsf_overlay_intent {
     uint32_t sr_change_id;
     uint32_t saved_action, saved_index;
     int32_t saved_value;
+    /* ABI 22. Ray reconstruction: another choice, another DLSS model, or a value of rr_options. */
+    uint32_t rr_changed, rr_choice;
+    uint32_t rr_dlss_preset_changed, rr_dlss_preset;
+    uint32_t rr_option_changed, rr_option_index;
+    int32_t rr_option_value;
 } rsf_overlay_intent;
 
 /* Mouse buttons, as a bit field. */

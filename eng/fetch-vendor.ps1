@@ -34,22 +34,28 @@ foreach ($taskPin in @($taskPins.PSObject.Properties.Value | Where-Object { $_.P
         throw "$($taskPin.path) is not at $($taskPin.revision). Run: git submodule update --init --depth 1"
     }
 }
-foreach ($taskCheck in @(@{dir='vendor/fidelityfx/Kits/FidelityFX/signedbin'; pin=$taskPins.fidelityfx}, @{dir='vendor/xess/bin'; pin=$taskPins.xess})) {
-    if (!(Test-PinnedHashes (Join-Path $taskRoot $taskCheck.dir) $taskCheck.pin.sha256)) { throw "A vendor DLL in $($taskCheck.dir) is missing or differs from its pinned SHA-256." }
+foreach ($taskCheck in @(@{dir='vendor/fidelityfx/Kits/FidelityFX/signedbin'; pin=$taskPins.fidelityfx.sha256},
+        @{dir='vendor/fidelityfx/Kits/FidelityFX/signedbin'; pin=$taskPins.fidelityfx.sha256_ray_reconstruction},
+        @{dir='vendor/xess/bin'; pin=$taskPins.xess.sha256})) {
+    if (!(Test-PinnedHashes (Join-Path $taskRoot $taskCheck.dir) $taskCheck.pin)) { throw "A vendor DLL in $($taskCheck.dir) is missing or differs from its pinned SHA-256." }
 }
 
 $taskSdk = Join-Path $taskRoot 'vendor/streamline-sdk'
 $taskBin = Join-Path $taskSdk 'bin/x64'
 $taskLicences = @('license.txt', '3rd-party-licenses.md', 'bin/x64/nvngx_dlss.license.txt', 'bin/x64/reflex.license.txt')
-$taskPresent = (Test-PinnedHashes $taskBin $taskPins.streamline.sha256) -and
+# Ray reconstruction's files are fetched with the others. A package carries them once its integration
+# hands in traced rays; until then the packagers' list, sha256, does not name them.
+$taskRays = $taskPins.streamline.sha256_ray_reconstruction
+$taskNames = @($taskPins.streamline.sha256.PSObject.Properties.Name) + @($taskRays.PSObject.Properties.Name)
+$taskPresent = (Test-PinnedHashes $taskBin $taskPins.streamline.sha256) -and (Test-PinnedHashes $taskBin $taskRays) -and
     !($taskLicences | Where-Object { !(Test-Path -LiteralPath (Join-Path $taskSdk $_)) })
 if (!$taskPresent) {
     if (Test-Path -LiteralPath $taskSdk) { Remove-Item -LiteralPath $taskSdk -Recurse -Force }
     $taskZip = Join-Path $taskRoot 'vendor/streamline-sdk.zip'
     try {
-        Get-PinnedArchive $taskPins.streamline.url $taskPins.streamline.sha512 $taskZip $taskSdk 'bin/x64/sl.interposer.dll' (@($taskPins.streamline.sha256.PSObject.Properties.Name | ForEach-Object { "bin/x64/$_" }) + $taskLicences)
+        Get-PinnedArchive $taskPins.streamline.url $taskPins.streamline.sha512 $taskZip $taskSdk 'bin/x64/sl.interposer.dll' (@($taskNames | ForEach-Object { "bin/x64/$_" }) + $taskLicences)
     } finally { if (Test-Path -LiteralPath $taskZip) { Remove-Item -LiteralPath $taskZip -Force } }
-    if (!(Test-PinnedHashes $taskBin $taskPins.streamline.sha256)) { throw "The pinned Streamline zip lacks a pinned runtime DLL." }
+    if (!(Test-PinnedHashes $taskBin $taskPins.streamline.sha256) -or !(Test-PinnedHashes $taskBin $taskRays)) { throw "The pinned Streamline zip lacks a pinned runtime DLL." }
 }
 
 $taskLayout = Join-Path $taskRoot 'vendor/runtimes'

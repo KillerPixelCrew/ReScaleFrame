@@ -4,9 +4,7 @@
 use super::geometry::{IDENTITY, Matrix, Projection, rigid_inverse, single, uncovered, wide};
 use super::*;
 use rsf_game_sys::camera_math::{inverse_4x4, multiply_4x4};
-use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
 const WIDTH: usize = 256;
@@ -24,16 +22,7 @@ struct Device {
 impl Device {
     fn new() -> Self {
         unsafe {
-            // Where Windows has the debug layer, its errors count.
-            let mut debug: Option<ID3D12Debug> = None;
-            if D3D12GetDebugInterface(&mut debug).is_ok() {
-                debug.unwrap().EnableDebugLayer();
-            }
-            let factory: IDXGIFactory4 = CreateDXGIFactory1().unwrap();
-            let adapter: IDXGIAdapter1 = factory.EnumWarpAdapter().unwrap();
-            let mut device: Option<ID3D12Device> = None;
-            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).unwrap();
-            let device = device.unwrap();
+            let device = crate::warp12_test_device();
             let kind = D3D12_COMMAND_LIST_TYPE_DIRECT;
             let desc = D3D12_COMMAND_QUEUE_DESC {
                 Type: kind,

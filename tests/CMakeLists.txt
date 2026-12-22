@@ -484,6 +484,10 @@ add_executable(rsf_sr12_abi_test sr12_abi.c)
 target_link_libraries(rsf_sr12_abi_test PRIVATE rsf_orchestrator rsf_build_options)
 add_test(NAME sr12_abi COMMAND rsf_sr12_abi_test)
 
+add_executable(rsf_rr12_abi_test rr12_abi.c)
+target_link_libraries(rsf_rr12_abi_test PRIVATE rsf_orchestrator rsf_build_options)
+add_test(NAME rr12_abi COMMAND rsf_rr12_abi_test)
+
 
 rsf_add_fixture_test(rsf_fg_provider_test NAME fg_provider ENTRY rsf_test_fg_provider ARGV
     LIBS rsf_generation_fixtures_rust rsf_orchestrator TIMEOUT 120 SKIP77)

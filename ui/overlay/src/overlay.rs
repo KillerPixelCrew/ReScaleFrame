@@ -967,6 +967,81 @@ mod tests {
         assert!(!press.dlss_preset_changed && !release.dlss_preset_changed);
     }
 
+    fn stats_with_rays() -> Stats<'static> {
+        let mut stats = stats_with_backend();
+        stats.rays = crate::model::RayStats {
+            choices: 0b1111,
+            offered: 0b0111,
+            requested: 1,
+            effective: 2,
+            ..Default::default()
+        };
+        stats.rays.reasons[3] = Some("needs another card");
+        stats
+    }
+
+    /// To the end of the open tab, where ray reconstruction is.
+    fn scroll_down(overlay: &mut Overlay, stats: &Stats<'_>) {
+        settle(overlay, stats);
+        let centre = overlay.controls().sheet.expect("the sheet").center();
+        for _ in 0..40 {
+            overlay.frame(
+                &FrameInput {
+                    mouse: [centre.x, centre.y],
+                    scroll_delta: -400.0,
+                    ..visible_input()
+                },
+                stats,
+            );
+        }
+        settle(overlay, stats);
+    }
+
+    #[test]
+    fn a_game_without_traced_rays_has_no_ray_reconstruction_section() {
+        let mut overlay = Overlay::new();
+        settle(&mut overlay, &stats_with_backend());
+        assert_eq!(overlay.controls().rays, [None; 4]);
+        settle(&mut overlay, &stats_with_rays());
+        assert!(overlay.controls().rays.iter().all(Option::is_some));
+    }
+
+    #[test]
+    fn a_provider_this_card_cannot_run_is_shown_with_its_reason_and_cannot_be_chosen() {
+        let mut overlay = Overlay::new();
+        let stats = stats_with_rays();
+        scroll_down(&mut overlay, &stats);
+        let target = overlay.controls().rays[3].expect("shown all the same");
+        let [press, release] = click(&mut overlay, &stats, target);
+        assert!(!press.rays_changed && !release.rays_changed);
+        let target = overlay.controls().rays[0].expect("off");
+        let [_, chosen] = click(&mut overlay, &stats, target);
+        assert!(chosen.rays_changed && chosen.rays_choice == 0);
+    }
+
+    #[test]
+    fn the_model_and_the_values_of_a_provider_are_edited_one_at_a_time() {
+        let mut overlay = Overlay::new();
+        let mut stats = stats_with_rays();
+        stats.rays.options[0] = Some(crate::model::HostOption {
+            label: "FSR: jitter",
+            toggle: true,
+            value: 0,
+            range: [0, 1, 1],
+            divisor: 1,
+            restart: false,
+        });
+        scroll_down(&mut overlay, &stats);
+        let target = overlay.controls().rays_preset[2].expect("model E");
+        let [_, chosen] = click(&mut overlay, &stats, target);
+        assert!(chosen.rays_preset_changed && chosen.rays_preset == 5);
+        assert!(!chosen.rays_changed && !chosen.rays_option_changed);
+        let target = overlay.controls().rays_option[0].expect("its value");
+        let [_, chosen] = click(&mut overlay, &stats, target);
+        assert!(chosen.rays_option_changed && chosen.rays_option_index == 0);
+        assert_eq!(chosen.rays_option_value, 1);
+    }
+
     #[test]
     fn a_click_on_a_quality_level_changes_the_intent_exactly_once() {
         let mut overlay = Overlay::new();

@@ -482,6 +482,13 @@ const GUIDES: usize = 6;
 // One descriptor heap for each command slot.
 type Heaps = [IUnknown; SLOTS];
 
+// The ray reconstruction context of one evaluation, with the guides and the model of a joint
+// provider when that takes the frame.
+struct Rays<'a> {
+    owner: &'a crate::ray_reconstruction::Shared,
+    guides: Option<(Guides, u32)>,
+}
+
 struct Captured {
     record: rsf_frame_record,
     list: Handle,
@@ -548,6 +555,29 @@ impl Drop for Sr12 {
 
 // The ABI 2 setup before its first appended field: what every ABI 2 caller has to declare.
 const ABI2_SETUP_SIZE: usize = offset_of!(Setup, output_unordered);
+
+// The inputs before their first appended field: what every caller has to declare.
+const INPUTS_SIZE: usize = offset_of!(Inputs, ray_reconstruction);
+
+// Copies the inputs prefix the caller declared; later fields stay zero.
+unsafe fn read_inputs(inputs: *const Inputs) -> Option<Inputs> {
+    let mut copy = Inputs::default();
+    if inputs.is_null() {
+        return Some(copy);
+    }
+    let size = unsafe { inputs.cast::<u32>().read_unaligned() } as usize;
+    if size < INPUTS_SIZE {
+        return None;
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(
+            inputs.cast::<u8>(),
+            ptr::from_mut(&mut copy).cast::<u8>(),
+            size.min(size_of::<Inputs>()),
+        );
+    }
+    Some(copy)
+}
 
 // Copies the setup prefix the caller declared; later fields stay zero.
 unsafe fn read_setup(setup: *const Setup) -> Option<(Setup, u32)> {
@@ -1532,6 +1562,29 @@ impl Sr12 {
             })
     }
 
+    // What the frame's ray reconstruction context decided for it, or none without one.
+    unsafe fn rays<'a>(
+        &self,
+        pass: &Pass,
+        slot: usize,
+        inputs: &Inputs,
+    ) -> Result<Option<Rays<'a>>, i32> {
+        let owner = unsafe { crate::ray_reconstruction::shared(inputs.ray_reconstruction) };
+        let (Some(owner), Some(frame)) = (owner, unsafe { checked(inputs.rr_frame) }) else {
+            return if inputs.ray_reconstruction.is_null() && inputs.rr_frame.is_null() {
+                Ok(None)
+            } else {
+                Err(INVALID_ARGUMENT)
+            };
+        };
+        if !inputs.rr_guides.is_null() {
+            return Err(INVALID_ARGUMENT);
+        }
+        let dlss = matches!(self.native.vendor, Vendor::Dlss(_));
+        let guides = owner.upscale(frame, pass.native_frame, slot as u32, dlss)?;
+        Ok(Some(Rays { owner, guides }))
+    }
+
     unsafe fn evaluate(&self, list: Handle, pass: &Pass, slot: usize, inputs: &Inputs) -> i32 {
         // Frame captures and the motion check move what they read to COPY_SOURCE and back.
         let leased_barriers = inputs.flags & RSF_SR12_INPUT_ENHANCED_LAYOUTS == 0;
@@ -1542,6 +1595,22 @@ impl Sr12 {
         {
             return INVALID_ARGUMENT;
         }
+        // Ray reconstruction was decided before the frame was traced; here it is carried out.
+        let mut inputs = *inputs;
+        let rays = match unsafe { self.rays(pass, slot, &inputs) } {
+            Ok(rays) => rays,
+            Err(result) => return result,
+        };
+        let decided = rays.as_ref().and_then(|rays| rays.guides.as_ref());
+        if let Some((guides, preset)) = decided {
+            inputs.rr_guides = guides;
+            if let Vendor::Dlss(context) = self.native.vendor {
+                unsafe {
+                    native::dlss_set_reconstruction_preset(context.as_ptr().cast(), *preset);
+                }
+            }
+        }
+        let inputs = &inputs;
         let mut guard = lock(&self.state);
         let state = &mut *guard;
         if !unsafe { self.inputs_valid(state, pass) } {
@@ -1689,6 +1758,7 @@ impl Sr12 {
         let extras = Extras {
             bias: raw(bias.as_ref()),
             guides: guides.as_ref().map(|(guides, _)| *guides),
+            slot: slot as u32,
         };
         state.bias[slot] = bias;
         state.guides[slot] = guides.map(|(_, held)| held).unwrap_or_default();
@@ -1719,6 +1789,14 @@ impl Sr12 {
             }
         }
         let result = unsafe { self.vendor_evaluate(list, &frame, pass, slot, &extras) };
+        if let Some(rays) = &rays
+            && rays.guides.is_some()
+            && let Vendor::Dlss(context) = self.native.vendor
+        {
+            let reconstructed =
+                result == OK && unsafe { native::dlss_reconstructed(context.as_ptr().cast()) };
+            rays.owner.upscaled(reconstructed);
+        }
         unsafe {
             native::dump_result(&record, c"sr".as_ptr(), self.backend, result);
             native::capture_event(
@@ -2076,15 +2154,10 @@ pub(super) unsafe extern "C" fn rsf_core_sr12_evaluate_inputs(
     if list.is_null() || slot as usize >= SLOTS {
         return INVALID_ARGUMENT;
     }
-    let none = Inputs::default();
-    let inputs = if inputs.is_null() {
-        &none
-    } else if let Some(inputs) = unsafe { checked(inputs) } {
-        inputs
-    } else {
+    let Some(inputs) = (unsafe { read_inputs(inputs) }) else {
         return INVALID_ARGUMENT;
     };
-    unsafe { owner.evaluate(list, pass, slot as usize, inputs) }
+    unsafe { owner.evaluate(list, pass, slot as usize, &inputs) }
 }
 
 #[unsafe(export_name = "rsf_sr12_ray_reconstructed")]
