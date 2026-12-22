@@ -4,7 +4,7 @@
 //! of backends. A value this GPU or package cannot serve is still shown by the panel, greyed.
 use crate::sys::{
     RSF_OVERLAY_SR_QUALITY_EXTENDED_MASK, RSF_OVERLAY_SR_QUALITY_STANDARD_MASK, RSF_SR_DLSS,
-    RSF_SR_FSR2, RSF_SR_FSR3, RSF_SR_FSR4, RSF_SR_SPATIAL, RSF_SR_XESS,
+    RSF_SR_FSR2, RSF_SR_FSR3, RSF_SR_FSR4, RSF_SR_SPATIAL, RSF_SR_STUAA, RSF_SR_XESS,
 };
 use rsf_game_sys::RSF_SR_AUTO;
 use std::ffi::CStr;
@@ -63,13 +63,14 @@ fn rtx_present() -> bool {
 /// The SR backends this machine can serve. `vendor` is the owning adapter's, or `None` before a
 /// device exists. FSR2, FSR3 and FSR4 share one FidelityFX upscaler package. DLSS needs an NVIDIA
 /// adapter on a machine with an RTX GPU. `engine_spatial` is a spatial scaler the host serves: its
-/// engine's own, or the Runtime's (sr12 on D3D12). Auto is offered once any provider is.
+/// engine's own, or the Runtime's (sr12 on D3D12). STUAA is the Runtime's and needs no package, so it
+/// and Auto are always offered.
 pub(crate) fn sr_backends(
     vendor: Option<u32>,
     has: impl Fn(usize, &str) -> bool,
     engine_spatial: bool,
 ) -> u32 {
-    let mut offered = 0;
+    let mut offered = (1 << RSF_SR_STUAA) | (1 << RSF_SR_AUTO);
     if has(0, "sl.interposer.dll")
         && has(0, "nvngx_dlss.dll")
         && vendor.is_none_or(|v| v == NVIDIA)
@@ -83,16 +84,14 @@ pub(crate) fn sr_backends(
     if has(2, "libxess.dll") {
         offered |= 1 << RSF_SR_XESS;
     }
-    offered
-        | (u32::from(offered != 0) << RSF_SR_AUTO)
-        | (u32::from(engine_spatial) << RSF_SR_SPATIAL)
+    offered | (u32::from(engine_spatial) << RSF_SR_SPATIAL)
 }
 
-/// The quality levels a backend serves: FSR2, FSR3, FSR4 and DLSS stop at Ultra performance, XeSS
-/// and a spatial scaler add Ultra Quality. Auto offers what every provider it can pick accepts.
+/// The quality levels a backend serves: FSR2, FSR3, FSR4 and DLSS stop at Ultra performance, XeSS,
+/// STUAA and a spatial scaler add Ultra Quality. Auto offers what every provider it can pick accepts.
 pub(crate) fn sr_quality(backend: u32) -> u32 {
     match backend {
-        RSF_SR_XESS | RSF_SR_SPATIAL | 0 => RSF_OVERLAY_SR_QUALITY_EXTENDED_MASK,
+        RSF_SR_XESS | RSF_SR_SPATIAL | RSF_SR_STUAA | 0 => RSF_OVERLAY_SR_QUALITY_EXTENDED_MASK,
         RSF_SR_DLSS | RSF_SR_FSR2 | RSF_SR_FSR3 | RSF_SR_FSR4 | RSF_SR_AUTO => {
             RSF_OVERLAY_SR_QUALITY_STANDARD_MASK
         }
@@ -108,6 +107,7 @@ pub(crate) const COMMON: u32 = (1 << RSF_SR_DLSS)
     | (1 << RSF_SR_FSR3)
     | (1 << RSF_SR_FSR4)
     | (1 << RSF_SR_XESS)
+    | (1 << RSF_SR_STUAA)
     | (1 << RSF_SR_AUTO);
 
 /// A directory tree holding every package file `sr_backends` looks for, removed on drop.
@@ -163,10 +163,14 @@ mod tests {
             |index, name| index == 2 && name == "libxess.dll",
             false,
         );
-        assert_eq!(xess_only, (1 << RSF_SR_XESS) | (1 << RSF_SR_AUTO));
-        assert_eq!(sr_backends(Some(NVIDIA), |_, _| false, false), 0);
-        // A spatial scaler alone does not make Auto available: Auto picks a provider.
-        assert_eq!(sr_backends(None, |_, _| false, true), 1 << RSF_SR_SPATIAL);
+        // Without a package the Runtime's own upscaler is left, and Auto with it.
+        let own = (1 << RSF_SR_STUAA) | (1 << RSF_SR_AUTO);
+        assert_eq!(xess_only, own | (1 << RSF_SR_XESS));
+        assert_eq!(sr_backends(Some(NVIDIA), |_, _| false, false), own);
+        assert_eq!(
+            sr_backends(None, |_, _| false, true),
+            own | (1 << RSF_SR_SPATIAL)
+        );
     }
 
     #[test]
@@ -194,7 +198,7 @@ mod tests {
     }
 
     #[test]
-    fn ultra_quality_belongs_to_xess_and_spatial() {
+    fn ultra_quality_belongs_to_xess_spatial_and_stuaa() {
         for backend in [
             RSF_SR_DLSS,
             RSF_SR_FSR2,
@@ -204,7 +208,7 @@ mod tests {
         ] {
             assert_eq!(sr_quality(backend), RSF_OVERLAY_SR_QUALITY_STANDARD_MASK);
         }
-        for backend in [RSF_SR_XESS, RSF_SR_SPATIAL] {
+        for backend in [RSF_SR_XESS, RSF_SR_SPATIAL, RSF_SR_STUAA] {
             assert_eq!(sr_quality(backend), RSF_OVERLAY_SR_QUALITY_EXTENDED_MASK);
         }
     }

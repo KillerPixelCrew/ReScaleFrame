@@ -9,7 +9,12 @@ use rsf_game_sys::{
 use std::ffi::CStr;
 
 fn select(vendor: u32, requested: u32, offered: u32) -> u32 {
-    if vendor != 0x1414 && (1..AUTO).contains(&requested) && offered & (1 << requested) != 0 {
+    if vendor != 0x1414
+        && requested != 0
+        && requested != AUTO
+        && requested < u32::BITS
+        && offered & (1 << requested) != 0
+    {
         return requested;
     }
     crate::rsf_gpu_select_sr_backend(vendor, u32::from(vendor == 0x1414), offered)
@@ -61,7 +66,7 @@ unsafe extern "C" fn rsf_d3d11_sr_admit(request: *mut Admission) -> i32 {
 mod tests {
     use super::*;
 
-    use rsf_game_sys::{RSF_SR_DLSS, RSF_SR_FSR3, RSF_SR_FSR4, RSF_SR_XESS};
+    use rsf_game_sys::{RSF_SR_DLSS, RSF_SR_FSR3, RSF_SR_FSR4, RSF_SR_STUAA, RSF_SR_XESS};
 
     #[test]
     fn admission_offers_the_common_set_and_never_more_than_the_adapter_allows() {
@@ -109,12 +114,14 @@ mod tests {
             |index, name| index == 2 && name == "libxess.dll",
             false,
         ) & !(1 << AUTO);
-        assert_eq!(xess, 1 << RSF_SR_XESS);
+        assert_eq!(xess, (1 << RSF_SR_XESS) | (1 << RSF_SR_STUAA));
         assert_eq!(select(0x10de, AUTO, all), RSF_SR_DLSS);
         assert_eq!(select(0x1002, AUTO, all), RSF_SR_FSR3);
         assert_eq!(select(0x8086, AUTO, all), RSF_SR_XESS);
         assert_eq!(select(0x1002, RSF_SR_FSR4, all), RSF_SR_FSR4);
         assert_eq!(select(0x10de, RSF_SR_DLSS, xess), RSF_SR_XESS);
+        assert_eq!(select(0x10de, AUTO, 1 << RSF_SR_STUAA), RSF_SR_STUAA);
+        assert_eq!(select(0x1002, RSF_SR_STUAA, all), RSF_SR_STUAA);
         assert_eq!(select(0x1414, RSF_SR_XESS, all), 0);
     }
 }

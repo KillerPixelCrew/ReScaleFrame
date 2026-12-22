@@ -145,7 +145,7 @@ const fn legacy_fg<const FSR: bool, const COMPILED: bool, const ERROR: i32>() ->
     }
 }
 
-unsafe fn validate_open<'a>(desc: *const Open, out: *mut Raw) -> Result<&'a Open, i32> {
+pub(super) unsafe fn validate_open<'a>(desc: *const Open, out: *mut Raw) -> Result<&'a Open, i32> {
     const ULTRA_QUALITY: u32 = 5;
     let desc = unsafe { crate::sr_session::checked(desc) }.ok_or(INVALID_ARGUMENT)?;
     if out.is_null()

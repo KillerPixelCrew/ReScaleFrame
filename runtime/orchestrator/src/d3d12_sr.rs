@@ -17,6 +17,8 @@ mod fsr;
 mod legacy;
 #[cfg(not(test))]
 pub(crate) use legacy::{rsf_fsr_managed_sr_provider, rsf_xess_sr_provider};
+mod stuaa;
+pub(crate) use stuaa::provider as stuaa_provider;
 mod xess;
 
 type Raw = *mut c_void;
@@ -26,6 +28,7 @@ const ULTRA_PERFORMANCE: u32 = 4;
 enum Backend {
     Fsr(fsr::Owner),
     Xess(xess::Owner),
+    Stuaa(Box<crate::stuaa::Stuaa>),
 }
 
 struct Version {
@@ -98,6 +101,7 @@ unsafe extern "C" fn rsf_core_d3d12_sr_provider_plan(
     match unsafe { &mut (*session).backend } {
         Backend::Fsr(owner) => owner.plan(output, quality, width, height),
         Backend::Xess(owner) => owner.plan(output, quality, width, height),
+        Backend::Stuaa(_) => unsafe { stuaa::plan(output, quality, width, height) },
     }
 }
 
@@ -122,6 +126,7 @@ unsafe extern "C" fn rsf_core_d3d12_sr_provider_evaluate(
     match unsafe { &mut (*session).backend } {
         Backend::Fsr(owner) => owner.evaluate(commands, frame),
         Backend::Xess(owner) => owner.evaluate(commands, frame),
+        Backend::Stuaa(owner) => owner.evaluate(commands, frame).err().unwrap_or(OK),
     }
 }
 
@@ -225,6 +230,11 @@ pub(super) fn validate_resources(device: Raw, frame: &Frame) -> i32 {
         ),
         (
             &frame.transparency,
+            render,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        ),
+        (
+            &frame.ignore_history,
             render,
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
         ),

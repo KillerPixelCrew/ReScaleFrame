@@ -120,7 +120,7 @@ public final class NativeRenderer {
         @SuppressWarnings("unchecked") T result=(T)type.getMethod("query",Supplier.class).invoke(api,work);
         return result;
     }
-    private static String name(long id) {return switch((int)id) {case 0->"Off";case 1->"DLSS";case 2->"FSR2";case 3->"FSR3";case 4->"FSR4";case 5->"XeSS";case 7->"Auto";default->"Unknown";};}
+    private static String name(long id) {return switch((int)id) {case 0->"Off";case 1->"DLSS";case 2->"FSR2";case 3->"FSR3";case 4->"FSR4";case 5->"XeSS";case 7->"Auto";case 8->"STUAA";default->"Unknown";};}
     public static void input(int kinds) {if(handle!=0)inputs.sample(kinds);}
     public static void simulationEnd() {inputs.end();if(handle!=0)NativeBridge.cpu(handle,frame,NativeBridge.SIMULATION_END);}
     static boolean nativeRequested() {

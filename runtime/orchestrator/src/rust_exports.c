@@ -216,6 +216,8 @@ RSF_EXPORT(rsf_sr12_dlss_release)
 RSF_EXPORT(rsf_sr12_dlss_rr_supported)
 RSF_EXPORT(rsf_sr12_ray_reconstructed)
 RSF_EXPORT(rsf_sr12_set_sharpening)
+RSF_EXPORT(rsf_stuaa_set_options)
+RSF_EXPORT(rsf_stuaa_get_options)
 /* rsf_sharpening_defaults() in sharpening_settings.h calls it from DLL consumers. */
 RSF_EXPORT(rsf_sharpening_core_defaults)
 RSF_EXPORT(rsf_sr12_destroy)

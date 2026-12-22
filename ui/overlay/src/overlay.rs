@@ -1334,9 +1334,9 @@ mod tests {
         let controls = *overlay.controls();
         assert!(
             controls.backend.iter().all(Option::is_some),
-            "all seven backends are drawn, Auto and FSR1 included"
+            "every backend is drawn, Auto and FSR1 included"
         );
-        for index in [0, 5, 6] {
+        for index in [0, 5, 6, 7] {
             let [press, release] = click(&mut overlay, &stats, controls.backend[index].unwrap());
             assert!(
                 !press.backend_changed && !release.backend_changed,
@@ -1349,7 +1349,7 @@ mod tests {
         // Auto becomes selectable as soon as the Runtime offers it.
         stats.backend_choices |= 1 << 7;
         settle(&mut overlay, &stats);
-        let auto = overlay.controls().backend[6].unwrap();
+        let auto = overlay.controls().backend[7].unwrap();
         let [_, release] = click(&mut overlay, &stats, auto);
         assert!(release.backend_changed);
         assert_eq!(release.backend, 7);

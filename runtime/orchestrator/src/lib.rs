@@ -115,6 +115,8 @@ mod dlss_vulkan_capture_ledger;
 mod dx12_vulkan_interop;
 #[cfg(windows)]
 mod dx12_vulkan_platform;
+#[cfg(windows)]
+mod stuaa;
 #[cfg(all(windows, any(test, feature = "test-fixtures")))]
 use rsf_game_sys::dxbc_chunks;
 #[cfg(windows)]
@@ -417,6 +419,8 @@ mod vulkan_sr_split;
 #[cfg(windows)]
 mod vulkan_streamline_camera;
 #[cfg(windows)]
+mod vulkan_stuaa;
+#[cfg(windows)]
 mod vulkan_timing;
 #[cfg(windows)]
 // Bound only with xess-fg-vk; unit tests replace it with fakes.
@@ -541,7 +545,7 @@ fn write_c_text(target: &mut [std::ffi::c_char], text: &[u8]) {
 unsafe fn retain_object(object: *mut std::ffi::c_void) -> Option<windows::core::IUnknown> {
     (!object.is_null()).then(|| unsafe { com_ref::retain(object) })
 }
-use crate::sys::{RSF_SR_DLSS, RSF_SR_FSR3, RSF_SR_NONE, RSF_SR_XESS};
+use crate::sys::{RSF_SR_DLSS, RSF_SR_FSR3, RSF_SR_NONE, RSF_SR_STUAA, RSF_SR_XESS};
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rsf_gpu_default_sr_backend(vendor: u32, software: u32) -> u32 {
@@ -561,7 +565,8 @@ pub extern "C" fn rsf_gpu_select_sr_backend(vendor: u32, software: u32, choices:
     if preferred == RSF_SR_NONE {
         return RSF_SR_NONE;
     }
-    [preferred, RSF_SR_FSR3, RSF_SR_XESS]
+    // The Runtime's own needs no vendor file, so Auto has it where no package is.
+    [preferred, RSF_SR_FSR3, RSF_SR_XESS, RSF_SR_STUAA]
         .into_iter()
         .find(|backend| choices & (1 << backend) != 0)
         .unwrap_or(RSF_SR_NONE)

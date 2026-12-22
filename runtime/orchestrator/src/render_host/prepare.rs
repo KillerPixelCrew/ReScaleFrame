@@ -13,7 +13,8 @@
 use super::{Handle, SrSetup};
 use crate::copy_c_string;
 use crate::sr_prepare::{Preparation, Spawn, defer};
-use crate::sys::{RSF_SR_DLSS, RSF_SR_XESS};
+use crate::sys::RSF_SR_DLSS;
+use rsf_game_sys::sampling::backend_jitters;
 use rsf_game_sys::{rsf_camera_frame, rsf_game_render_pass};
 use std::ffi::CString;
 use std::ptr::null_mut;
@@ -165,7 +166,7 @@ impl Cold {
 /// Vendor contexts with resources prepared off the recording thread.
 /// DLSS keeps its viewport on the graphics owner through adoption.
 pub(super) fn prepared(backend: u32) -> bool {
-    (RSF_SR_DLSS..=RSF_SR_XESS).contains(&backend)
+    backend_jitters(backend)
 }
 
 /// What a preparation built, or its refusal. Whoever holds it last destroys the context.

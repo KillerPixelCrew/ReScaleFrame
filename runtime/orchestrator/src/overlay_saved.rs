@@ -426,6 +426,18 @@ impl Frame {
     }
 }
 
+/// The first of STUAA's rows in the built-in bank; the rows before it apply at the next start.
+const STUAA_ROWS: u32 = 7;
+
+unsafe extern "C" fn apply_stuaa(_: *mut c_void, index: u32, text: *const u16, length: u32) -> i32 {
+    let units = unsafe { std::slice::from_raw_parts(text, length as usize) };
+    let value = String::from_utf16(units).ok().and_then(|v| v.parse().ok());
+    match (index.checked_sub(STUAA_ROWS), value) {
+        (Some(row), Some(value)) => crate::stuaa::set_option(row, value),
+        _ => INVALID,
+    }
+}
+
 fn register_runtime_diagnostics() {
     use crate::sys::rsf_overlay_saved_option as Descriptor;
     let Some(path) = crate::diagnostic_preferences::profile() else {
@@ -478,6 +490,25 @@ fn register_runtime_diagnostics() {
         ),
         toggle(c"RSF_FRAME_CAPTURE_RESET_SR", c"Reset SR on D3D12 capture"),
         text(c"RSF_VULKAN_TIMING_FILE", c"Vulkan timing output file"),
+        // From here on `apply_stuaa` puts a change into effect at once.
+        Descriptor {
+            step: 4,
+            restart: 0,
+            ..number(
+                crate::stuaa::FRAMES,
+                c"STUAA kept frames (0: automatic)",
+                0,
+                RSF_STUAA_FRAMES_MAX as i32,
+            )
+        },
+        Descriptor {
+            restart: 0,
+            ..toggle(crate::stuaa::WIDE_COLOR, c"STUAA keeps 16-bit colours")
+        },
+        Descriptor {
+            restart: 0,
+            ..toggle(crate::stuaa::DEBUG, c"STUAA shows its sample count")
+        },
     ];
     let mut labels = Vec::new();
     for row in &mut rows {
@@ -497,6 +528,7 @@ fn register_runtime_diagnostics() {
         configuration_section: section.as_ptr(),
         options: rows.as_ptr(),
         option_count: rows.len() as u32,
+        apply: Some(apply_stuaa),
         ..Default::default()
     };
     let _ = unsafe { register_builtin(null_mut(), &setup) };

@@ -19,11 +19,14 @@ typedef uint32_t rsf_sr_backend;
 #define RSF_SR_SPATIAL 6u
 /* Settings value, not a backend: let the host choose per GPU. Never reaches a session. */
 #define RSF_SR_AUTO 7u
+/* The Runtime's own upscaler and antialiasing (stuaa_settings.h); needs no vendor file. */
+#define RSF_SR_STUAA 8u
 /* What a host passes as its SR choices when it has no limit of its own: every backend id and Auto.
    The Runtime offers the ones this GPU, this package and the host's engine scaler serve. */
 #define RSF_SR_CHOICES_ALL                                                                         \
     ((1u << RSF_SR_DLSS) | (1u << RSF_SR_FSR2) | (1u << RSF_SR_FSR3) | (1u << RSF_SR_FSR4) |       \
-     (1u << RSF_SR_XESS) | (1u << RSF_SR_SPATIAL) | (1u << RSF_SR_AUTO))
+     (1u << RSF_SR_XESS) | (1u << RSF_SR_SPATIAL) | (1u << RSF_SR_AUTO) |                      \
+     (1u << RSF_SR_STUAA))
 
 typedef struct rsf_sr_session rsf_sr_session;
 typedef struct rsf_sr_session_setup {

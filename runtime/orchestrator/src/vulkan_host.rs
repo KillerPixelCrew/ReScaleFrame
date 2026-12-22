@@ -26,7 +26,7 @@ use rsf_game_sys::{
     RSF_FG_BACKEND_XESS, RSF_FG_OFF, RSF_FRAME_FLAG_RESET, RSF_GAME_FRAME_ABI_VERSION,
     RSF_GAME_RENDER_FINAL_SCENE, RSF_GAME_RENDER_RESET, RSF_GAME_RENDER_SR, RSF_REFLEX_OFF,
     RSF_SCREEN_FLIGHT, RSF_SCREEN_GAMEPLAY, RSF_SR_AUTO, RSF_SR_DLSS, RSF_SR_FSR3, RSF_SR_FSR4,
-    RSF_SR_NONE, RSF_SR_SPATIAL, RSF_SR_XESS, rsf_frame_record, rsf_game_log_fn,
+    RSF_SR_NONE, RSF_SR_SPATIAL, RSF_SR_STUAA, RSF_SR_XESS, rsf_frame_record, rsf_game_log_fn,
 };
 use std::ffi::{CStr, CString, c_int, c_void};
 use std::mem::size_of_val;
@@ -193,13 +193,14 @@ impl State {
     /// The SR providers this session can serve on the device of `receipt`: DLSS needs the
     /// Streamline session started with DLSS SR and FG; XeSS the device created with the XeSS
     /// requirements; FSR4 its build, the engine's graph lease capability and the interop device.
-    /// FSR3 is always served.
+    /// FSR3 and STUAA are always served.
     fn sr_choices(&self, receipt: &DeviceReceipt) -> u32 {
         let fsr4 = cfg!(feature = "fsr4-vk") && self.graph_handoff && receipt.interop;
         choice(true, RSF_SR_FSR3)
             | choice(self.streamline_ready, RSF_SR_DLSS)
             | choice(receipt.xess, RSF_SR_XESS)
             | choice(fsr4, RSF_SR_FSR4)
+            | choice(true, RSF_SR_STUAA)
     }
 
     /// The FG providers offered to Auto: FSR3; XeSS with its build, the interop device and the
@@ -1106,7 +1107,7 @@ const PENDING: i32 = 1;
 /// build their pipelines at creation (the FSR4 split by warming its DX12 bridge). DLSS creates its
 /// feature at its first evaluate through Streamline, which stays on this thread.
 fn prepared(backend: u32) -> bool {
-    (RSF_SR_DLSS..=RSF_SR_XESS).contains(&backend)
+    rsf_game_sys::sampling::backend_jitters(backend)
 }
 
 /// What an SR session is opened for; a change to any part retires it.

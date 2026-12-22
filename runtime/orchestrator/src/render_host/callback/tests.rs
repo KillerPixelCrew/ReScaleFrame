@@ -6,6 +6,7 @@
 use super::*;
 use crate::com_ref::test::{Fake as ComHeader, add_ref};
 use crate::sync::lock;
+use crate::sys::{RSF_SR_DLSS, RSF_SR_STUAA, RSF_SR_XESS};
 use rsf_game_sys::rsf_game_probe as Probe;
 use std::cell::RefCell;
 use windows_sys::Win32::System::WindowsProgramming::{
@@ -558,7 +559,7 @@ fn admission_refuses_in_the_native_order() {
         assert_eq!(describe(setup), 1);
     }
     with(|world| world.refused_preset = Some(7));
-    for (backend, quality, preset) in [(1, 1, 7), (8, 1, 0), (3, 6, 0), (1, 5, 0)] {
+    for (backend, quality, preset) in [(1, 1, 7), (9, 1, 0), (3, 6, 0), (1, 5, 0)] {
         let invalid = Setup {
             dlss_preset: preset,
             ..setup(&files, backend, quality)
@@ -912,13 +913,12 @@ fn auto_resolves_from_the_owning_adapter_and_prepares_the_vendor_context() {
             "Auto SR selected backend {backend} from owning D3D12 adapter vendor={vendor:#x} device=0x2204"
         )));
     }
-    // Without the provider packages Auto serves nothing rather than a provider that cannot start.
+    // Without the provider packages Auto has the Runtime's own upscaler.
     let host = host(&files, RSF_SR_AUTO, 2);
     with(|world| world.vendor = 0x10de);
     let device = fake(null_mut());
     run(&host, fake(device), &sr((1920, 1080)), true);
-    assert!(!events().iter().any(|event| event.starts_with("create")));
-    assert_eq!(host.lock().backend, RSF_SR_NONE);
+    assert_eq!(host.lock().backend, RSF_SR_STUAA);
 }
 
 #[test]
@@ -1308,8 +1308,12 @@ fn the_overlay_reports_host_state_and_persists_panel_intent() {
     assert_eq!((stats.output_width, stats.output_height), (2560, 1440));
     assert_eq!((stats.sharpening_available, stats.jitter_active), (1, 1));
     assert_eq!((stats.dlss_preset, stats.fg_available), (6, 0));
-    // The fixture has no package files, so only the engine's own scaler is served.
-    assert_eq!(stats.sr_backend_choices, 1 << RSF_SR_SPATIAL);
+    // The fixture has no package files, so only the engine's own scaler and the Runtime's STUAA are
+    // served, and Auto with the latter.
+    assert_eq!(
+        stats.sr_backend_choices,
+        (1 << RSF_SR_SPATIAL) | (1 << RSF_SR_STUAA) | (1 << RSF_SR_AUTO)
+    );
     assert_eq!(refs(device), 1);
 
     // Generation options go to FG12 from the status the panel was drawn with.

@@ -96,6 +96,7 @@ const KNOWN_SR: u32 = (1 << RSF_SR_DLSS)
     | (1 << RSF_SR_FSR4)
     | (1 << RSF_SR_XESS)
     | (1 << RSF_SR_SPATIAL)
+    | (1 << RSF_SR_STUAA)
     | (1 << RSF_SR_AUTO);
 const KNOWN_LATENCY: u32 = (1 << RSF_REFLEX_OFF) | (1 << RSF_REFLEX_ON) | (1 << RSF_REFLEX_BOOST);
 const OPTION_LIMIT: usize = RSF_OVERLAY_SERVICE_OPTION_LIMIT as usize;

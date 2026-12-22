@@ -68,13 +68,14 @@ const LATENCY_ANTILAG_VULKAN: u32 = 4;
 
 /// Super-resolution backends by ID. The ID is the bit the host's choices mask uses.
 const SR_AUTO: u32 = 7;
-const SR_BACKENDS: [(u32, &str); 7] = [
+const SR_BACKENDS: [(u32, &str); 8] = [
     (1, "DLSS"),
     (2, "FSR2"),
     (3, "FSR3"),
     (4, "FSR4"),
     (5, "XeSS"),
     (6, "FSR1"),
+    (8, "STUAA"),
     (SR_AUTO, "Auto"),
 ];
 
@@ -887,7 +888,7 @@ fn upscale_tab(ui: &mut Ui, frame: &Frame<'_, '_>, intent: &mut Intent, controls
         banner(
             ui,
             "No upscaler available",
-            "No DLSS, FSR or XeSS runtime could be used for this GPU and install.",
+            "No upscaler could be used for this GPU and install.",
         );
     }
 
@@ -1000,7 +1001,7 @@ fn upscale_tab(ui: &mut Ui, frame: &Frame<'_, '_>, intent: &mut Intent, controls
     } else if offers && stats.sr_quality_choices & QUALITY_ALL != QUALITY_ALL {
         note(
             ui,
-            "Greyed out: Ultra Quality is served by XeSS and the engine's own scaler only.",
+            "Greyed out: Ultra Quality is served by XeSS, STUAA and the engine's own scaler only.",
             MUTED,
         );
     }

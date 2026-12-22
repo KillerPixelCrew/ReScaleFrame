@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
-use crate::{RSF_SR_DLSS, RSF_SR_FSR2, RSF_SR_FSR3, RSF_SR_FSR4, RSF_SR_SPATIAL, RSF_SR_XESS};
+use crate::{
+    RSF_SR_DLSS, RSF_SR_FSR2, RSF_SR_FSR3, RSF_SR_FSR4, RSF_SR_SPATIAL, RSF_SR_STUAA, RSF_SR_XESS,
+};
 
 // Both precisions preserve the arithmetic used by their projection convention.
 macro_rules! halton {
@@ -39,7 +41,7 @@ pub struct VendorSampling {
 pub const fn backend_jitters(backend: u32) -> bool {
     matches!(
         backend,
-        RSF_SR_DLSS | RSF_SR_FSR2 | RSF_SR_FSR3 | RSF_SR_FSR4 | RSF_SR_XESS
+        RSF_SR_DLSS | RSF_SR_FSR2 | RSF_SR_FSR3 | RSF_SR_FSR4 | RSF_SR_XESS | RSF_SR_STUAA
     )
 }
 
@@ -52,6 +54,8 @@ pub const fn backend_jitters(backend: u32) -> bool {
 ///   and -1.585 at Ultra performance, -1.202 at the 2.3x Performance preset).
 /// - DLSS: `8 n^2` phases, bias `log2(render / output) - 1` (DLSS programming guide, mip-map bias
 ///   and jitter phase sections; the -1 confirmed here from integration notes, not NVIDIA's text).
+/// - STUAA: as many phases as it keeps frames, 8 at full size and 16 above, so a picture that stands
+///   still has them all in every frame; bias `log2(render / output) - 0.5` (docs/stuaa.md).
 /// - FSR1 and the engine's spatial scaler: no history, so no jitter; bias `log2(render / output)`.
 ///
 /// No backend, an unknown one, or a render extent above the output: 8 phases and no bias.
@@ -71,6 +75,7 @@ pub fn vendor_sampling(backend: u32, render_width: u32, output_width: u32) -> Ve
         RSF_SR_FSR2 | RSF_SR_FSR3 | RSF_SR_FSR4 => ((base as u32).max(8), scale - 1.0),
         RSF_SR_DLSS => (at_least, scale - 1.0),
         RSF_SR_XESS => (at_least, scale),
+        RSF_SR_STUAA => (if ratio < 1.2 { 8 } else { 16 }, scale - 0.5),
         RSF_SR_SPATIAL => (1, scale),
         _ => return NONE,
     };
@@ -123,6 +128,8 @@ mod tests {
             assert!(backend_jitters(backend), "{backend}");
             assert!(vendor_sampling(backend, 1280, 3840).phases > 1);
         }
+        assert_eq!(at(RSF_SR_STUAA, 3840), (8, -0.5));
+        assert_eq!(at(RSF_SR_STUAA, 1920), (16, -1.5));
         for backend in [0, RSF_SR_SPATIAL, 7, 40] {
             assert!(!backend_jitters(backend), "{backend}");
         }

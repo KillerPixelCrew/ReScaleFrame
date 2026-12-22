@@ -6,7 +6,7 @@ use crate::sys::{
 };
 use crate::sys::{
     RSF_OVERLAY_FG_RUNTIME_SWITCH, RSF_SR_DLSS, RSF_SR_FSR3, RSF_SR_FSR4, RSF_SR_SPATIAL,
-    rsf_native_input_routes, rsf_native_latency_status, rsf_overlay_intent as Intent,
+    RSF_SR_STUAA, rsf_native_input_routes, rsf_native_latency_status, rsf_overlay_intent as Intent,
     rsf_overlay_stats as Stats,
 };
 use crate::{
@@ -111,6 +111,7 @@ pub(super) fn sr_name(backend: u32) -> &'static CStr {
         RSF_SR_FSR4 => c"FSR4",
         RSF_SR_XESS => c"XeSS",
         RSF_SR_SPATIAL => c"Spatial",
+        RSF_SR_STUAA => c"STUAA",
         RSF_SR_AUTO => c"Auto",
         _ => c"Off",
     }

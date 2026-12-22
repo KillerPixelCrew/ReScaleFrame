@@ -32,7 +32,7 @@ use crate::sys::{
     RSF_D3D11_FORMAT_RG32_FLOAT, RSF_D3D11_FORMAT_RGBA16_FLOAT, RSF_D3D11_USAGE_DEFAULT,
     rsf_d3d11_texture_desc as TextureDesc,
 };
-use crate::sys::{RSF_DLSS_ABI_VERSION, RSF_SR_DLSS, RSF_SR_SPATIAL, RSF_SR_XESS};
+use crate::sys::{RSF_DLSS_ABI_VERSION, RSF_SR_DLSS, RSF_SR_SPATIAL, RSF_SR_STUAA, RSF_SR_XESS};
 use crate::sys::{
     RSF_DLSS_PIPELINE_ABI_VERSION as ABI, rsf_dlss_pipeline_frame as Frame,
     rsf_motion_decode_params as DecodeParams,
@@ -169,9 +169,12 @@ impl Range {
     }
 }
 
-/// The backends this pipeline serves: the vendors' and the Runtime's own FSR1.
+/// The backends this pipeline serves: the vendors' and the Runtime's own.
 fn served(backend: u32) -> bool {
-    matches!(backend, RSF_SR_DLSS..=RSF_SR_XESS | RSF_SR_SPATIAL)
+    matches!(
+        backend,
+        RSF_SR_DLSS..=RSF_SR_XESS | RSF_SR_SPATIAL | RSF_SR_STUAA
+    )
 }
 
 /// The backends served through the legacy adapter, whose vendors build their pipelines on first

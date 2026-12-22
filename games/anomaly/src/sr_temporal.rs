@@ -51,6 +51,7 @@ fn backend_name(backend: u32) -> &'static str {
         FSR4 => "FSR4",
         XESS => "XeSS",
         6 => "FSR1",
+        rsf_game_sys::RSF_SR_STUAA => "STUAA",
         AUTO => "Auto",
         _ => "none",
     }

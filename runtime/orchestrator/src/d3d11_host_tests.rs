@@ -64,8 +64,9 @@ fn the_panel_offers_the_common_set_and_greys_what_the_machine_lacks() {
         fg_choices(true, true),
         (1 << FG_BACKEND_FSR3) | (1 << FG_BACKEND_FSR4)
     );
-    // No package files: only FSR1, which needs none; no Auto.
-    assert_eq!(Fixture::new().host.sr_offer(0x10de), fsr1);
+    // No package files: FSR1 and STUAA need none, and Auto has STUAA to pick.
+    let own = (1 << rsf_game_sys::RSF_SR_STUAA) | (1 << rsf_game_sys::RSF_SR_AUTO);
+    assert_eq!(Fixture::new().host.sr_offer(0x10de), fsr1 | own);
 }
 
 thread_local! {

@@ -38,7 +38,9 @@ use crate::sys::{
     RSF_OVERLAY_SR_CHANGE_REFUSED, RSF_REFLEX_ON, rsf_overlay_host_option as HostOption,
     rsf_overlay_intent as Intent, rsf_overlay_stats as Stats, rsf_render_status as Status,
 };
-use crate::sys::{RSF_SR_AUTO, RSF_SR_DLSS, RSF_SR_NONE, RSF_SR_SPATIAL, RSF_SR_XESS};
+use crate::sys::{
+    RSF_SR_AUTO, RSF_SR_DLSS, RSF_SR_NONE, RSF_SR_SPATIAL, RSF_SR_STUAA, RSF_SR_XESS,
+};
 use crate::sys::{rsf_backend_log_fn, rsf_fg12_setup as FgSetup};
 use crate::sys::{rsf_dlss_setup as DlssSetup, rsf_sr12_setup as SrSetup};
 use crate::wide::copy_nul as wide_copy;
@@ -989,8 +991,10 @@ impl Host {
         drop(owner);
         // Auto needs the owning adapter, which is known only once the game records a pass.
         s.backend = self.resolve_backend(s);
-        let served = matches!(s.backend, RSF_SR_DLSS..=RSF_SR_XESS | RSF_SR_SPATIAL)
-            && has(self.sr_choices, s.backend);
+        let served = matches!(
+            s.backend,
+            RSF_SR_DLSS..=RSF_SR_XESS | RSF_SR_SPATIAL | RSF_SR_STUAA
+        ) && has(self.sr_choices, s.backend);
         if reconfigure {
             return self.plan(s, pass, served);
         }

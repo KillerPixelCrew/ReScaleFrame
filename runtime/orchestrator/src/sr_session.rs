@@ -234,7 +234,7 @@ impl Session {
     }
 
     fn select(&mut self, backend: u32, quality: u32, version_id: u64, force: bool) -> i32 {
-        if (backend != 0 && !(RSF_SR_FSR2..=RSF_SR_XESS).contains(&backend))
+        if !matches!(backend, 0 | RSF_SR_FSR2..=RSF_SR_XESS | RSF_SR_STUAA)
             || quality > ULTRA_QUALITY
         {
             return INVALID_ARGUMENT;
@@ -269,10 +269,10 @@ impl Session {
     }
 
     fn replace(&mut self, backend: u32, quality: u32, version_id: u64) -> i32 {
-        let provider = if backend == RSF_SR_XESS {
-            self.xess
-        } else {
-            self.fsr
+        let provider = match backend {
+            RSF_SR_XESS => self.xess,
+            RSF_SR_STUAA => crate::d3d12_sr::stuaa_provider(),
+            _ => self.fsr,
         };
         if !unsafe { has_capacity(provider) } {
             return INIT_FAILED;
@@ -288,9 +288,16 @@ impl Session {
         };
         let open = rsf_sr_open_desc {
             quality,
-            fsr_major: if backend == RSF_SR_XESS { 0 } else { backend },
+            fsr_major: if (RSF_SR_FSR2..=RSF_SR_FSR4).contains(&backend) {
+                backend
+            } else {
+                0
+            },
             version_id,
-            runtime_directory_utf8: self.directories[(backend - RSF_SR_FSR2) as usize].as_ptr(),
+            runtime_directory_utf8: self
+                .directories
+                .get((backend - RSF_SR_FSR2) as usize)
+                .map_or(ptr::null(), |directory| directory.as_ptr()),
             ..self.open
         };
         let opening = Instant::now();

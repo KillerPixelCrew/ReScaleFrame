@@ -29,7 +29,7 @@
 extern "C" {
 #endif
 
-#define RSF_BACKEND_ABI_VERSION 5u
+#define RSF_BACKEND_ABI_VERSION 6u
 
 /* Ordered as the Rust capability model orders them, so the two can be compared field by field
    rather than through a mapping nobody maintains. */
@@ -265,6 +265,10 @@ typedef struct rsf_sr_frame {
     rsf_backend_resource transparency;
     /* ABI 4. FFX native sharpening only; zero for custom post passes. */
     float sharpness;
+    /* ABI 6. Optional, one channel in [0, 1] over the render extent: how far the current colour
+       is preferred to what was kept, 1 for a pixel whose past is not its own. STUAA reads it;
+       DLSS gets the same mask as its bias; the others have no input for it. */
+    rsf_backend_resource ignore_history;
 } rsf_sr_frame;
 
 typedef struct rsf_sr_provider {

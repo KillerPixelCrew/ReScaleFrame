@@ -4,7 +4,6 @@ use crate::sdk_module::{FFX_CONTEXT_EXPORTS, FIDELITYFX_DLL, Loader, SdkModule};
 use crate::sharpening_policy;
 use crate::sr_session::has_capacity;
 use crate::sys::*;
-use crate::sys::{RSF_OVERLAY_SR_QUALITY_EXTENDED_MASK, RSF_OVERLAY_SR_QUALITY_STANDARD_MASK};
 use crate::vulkan_dispatch::{promoted_device_proc_alias, succeeded};
 use crate::vulkan_fg_copy::{Barrier, BarrierFn, CopyFn, ImageCopy, TRANSFER_SRC, UNDEFINED};
 use crate::vulkan_fg_resources::Image as OwnedImage;
@@ -76,17 +75,13 @@ unsafe fn setup_admit(setup: *const Setup) -> i32 {
     if s.abi_version != RSF_SRVK_ABI_VERSION {
         return ABI_MISMATCH;
     }
-    let quality_choices = if s.backend == RSF_SR_XESS {
-        RSF_OVERLAY_SR_QUALITY_EXTENDED_MASK
-    } else {
-        RSF_OVERLAY_SR_QUALITY_STANDARD_MASK
-    };
+    let quality_choices = crate::sr_choices::sr_quality(s.backend);
     if s.instance.is_null()
         || s.physical_device.is_null()
         || s.device.is_null()
         || s.device_proc.is_none()
         || s.instance_proc.is_none()
-        || s.runtime_directory_utf8.is_null()
+        || (s.runtime_directory_utf8.is_null() && s.backend != RSF_SR_STUAA)
         || s.output_width == 0
         || s.output_height == 0
         || s.quality >= 32
@@ -99,7 +94,7 @@ unsafe fn setup_admit(setup: *const Setup) -> i32 {
     }
     if matches!(
         s.backend,
-        RSF_SR_DLSS | RSF_SR_XESS | RSF_SR_FSR2 | RSF_SR_FSR3
+        RSF_SR_DLSS | RSF_SR_XESS | RSF_SR_FSR2 | RSF_SR_FSR3 | RSF_SR_STUAA
     ) {
         0
     } else {
@@ -205,9 +200,9 @@ unsafe fn frame_admit(setup: &Setup, frame: &Frame, planned: [u32; 2]) -> i32 {
         return INVALID_ARGUMENT;
     }
     let record = unsafe { &*frame.record };
-    // XeSS owns a queried inclusive range. All leased images still follow
-    // the actual camera/record size, even when it differs from the plan.
-    let render = if setup.backend == RSF_SR_XESS {
+    // XeSS owns a queried inclusive range, and STUAA takes any size. All leased images still
+    // follow the actual camera/record size, even when it differs from the plan.
+    let render = if matches!(setup.backend, RSF_SR_XESS | RSF_SR_STUAA) {
         [record.render_width, record.render_height]
     } else {
         planned
@@ -336,7 +331,7 @@ unsafe fn lookup_device_proc(
 }
 
 #[derive(Default)]
-pub(super) struct History {
+pub(crate) struct History {
     frame: u64,
     session: u64,
     view: u32,
@@ -344,7 +339,7 @@ pub(super) struct History {
 }
 
 impl History {
-    pub(super) fn needs_reset(&self, record: &rsf_frame_record) -> bool {
+    pub(crate) fn needs_reset(&self, record: &rsf_frame_record) -> bool {
         record.flags & RSF_FRAME_FLAG_RESET != 0
             || self.frame.wrapping_add(1) != record.frame_id
             || self.session != record.session_id
@@ -352,7 +347,7 @@ impl History {
             || self.generation != record.resource_generation
     }
 
-    pub(super) fn commit(&mut self, record: &rsf_frame_record) {
+    pub(crate) fn commit(&mut self, record: &rsf_frame_record) {
         *self = Self {
             frame: record.frame_id,
             session: record.session_id,
@@ -854,6 +849,7 @@ enum Backend {
     Dlss(Box<crate::vulkan_dlss_sr::Owner>),
     Ffx(Box<FidelityFx>),
     Xess(Box<xess::XessOwner>),
+    Stuaa(Box<crate::vulkan_stuaa::Owner>),
 }
 
 struct Owner {
@@ -885,6 +881,11 @@ impl Owner {
                         .map_err(|e| e.map(Backend::Xess))?;
                     let plan = owner.plan();
                     (Backend::Xess(owner), plan)
+                }
+                RSF_SR_STUAA => {
+                    let owner = unsafe { crate::vulkan_stuaa::Owner::create(&setup) }?;
+                    let plan = owner.plan();
+                    (Backend::Stuaa(owner), plan)
                 }
                 _ => {
                     let (owner, render) = unsafe { FidelityFx::create(&platform.ffx, &setup) }
@@ -967,7 +968,9 @@ unsafe fn rsf_core_srvk_create(
     if admission != 0 {
         return admission;
     }
-    let Some(platform) = platform else {
+    // STUAA needs nothing of a vendor's, so every build has it.
+    let own = (unsafe { (*setup).backend } == RSF_SR_STUAA).then_some(&NATIVE);
+    let Some(platform) = platform.or(own) else {
         return NOT_COMPILED;
     };
     match unsafe { Owner::create(platform, *setup) } {
@@ -1063,6 +1066,7 @@ unsafe extern "C" fn rsf_srvk_evaluate(
         Backend::Dlss(dlss) => dlss.evaluate(commands, &frame, record),
         Backend::Ffx(ffx) => ffx.evaluate(owner.platform, &owner.setup, commands, &frame, record),
         Backend::Xess(xess) => xess.evaluate(commands, &frame),
+        Backend::Stuaa(stuaa) => unsafe { stuaa.evaluate(commands, &frame) },
     };
     unsafe { (owner.platform.dump_result)(record, c"sr".as_ptr(), owner.setup.backend, result) };
     result
@@ -1081,6 +1085,7 @@ unsafe extern "C" fn rsf_srvk_retire_commands(owner: *mut Owner, commands: Handl
             Backend::Dlss(dlss) => dlss.retire_commands(commands),
             Backend::Ffx(ffx) => ffx.retire_commands(commands),
             Backend::Xess(xess) => xess.retire_commands(commands),
+            Backend::Stuaa(stuaa) => stuaa.retire_commands(commands),
         }
         owner.depth_copies.remove(&(commands as usize));
     }
@@ -1095,6 +1100,7 @@ unsafe extern "C" fn rsf_srvk_destroy(owner: *mut Owner) -> i32 {
         Backend::Dlss(dlss) => dlss.destroy(),
         Backend::Ffx(ffx) => ffx.destroy(),
         Backend::Xess(xess) => xess.destroy(),
+        Backend::Stuaa(stuaa) => stuaa.destroy(),
     };
     if result == 0 {
         drop(unsafe { Box::from_raw(raw.as_ptr()) });

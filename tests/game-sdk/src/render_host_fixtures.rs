@@ -165,7 +165,7 @@ extern "C" fn rsf_test_callback_host_abi() -> i32 {
     );
     assert_eq!(
         start(&rsf_callback_host_setup {
-            backend: RSF_SR_AUTO + 1,
+            backend: RSF_SR_STUAA + 1,
             ..valid
         }),
         2

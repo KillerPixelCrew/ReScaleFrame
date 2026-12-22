@@ -39,13 +39,14 @@ use crate::sys::{
     RSF_OVERLAY_SR_CHANGE_APPLIED, RSF_OVERLAY_SR_CHANGE_PENDING, RSF_OVERLAY_SR_CHANGE_REFUSED,
     rsf_overlay_intent as Intent, rsf_overlay_stats as Stats,
 };
-use crate::sys::{RSF_SR_AUTO, RSF_SR_DLSS, RSF_SR_NONE, RSF_SR_SPATIAL, RSF_SR_XESS};
+use crate::sys::{RSF_SR_AUTO, RSF_SR_NONE, RSF_SR_SPATIAL};
 use crate::sys::{
     rsf_native_fg_options as FgOptions, rsf_native_fg_status as FgStatus,
     rsf_sharpening_options as Sharpening,
 };
 use crate::wide::copy_nul as wide_copy;
 use rsf_game_sys::ffi_util::{checked, has_capacity};
+use rsf_game_sys::sampling::backend_jitters;
 use rsf_game_sys::vendor_paths::VendorPaths;
 use rsf_game_sys::{
     RSF_CALLBACK_HOST_ABI_VERSION as HOST_ABI_VERSION, RSF_CALLBACK_HOST_ABI_VERSION_V2,
@@ -516,7 +517,7 @@ impl Host {
             sr_change_status: s.sr_change_status,
             requested_backend: s.requested_backend,
             quality: s.quality,
-            sharpening_available: u32::from((RSF_SR_DLSS..=RSF_SR_XESS).contains(&s.backend)),
+            sharpening_available: u32::from(backend_jitters(s.backend)),
             dlss_preset: s.preset,
             enabled: u32::from(s.enabled),
             last_result: s.last_result,

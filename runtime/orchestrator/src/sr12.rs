@@ -890,7 +890,7 @@ unsafe fn create_parts(setup: *const Setup, planned_dlss: Option<(u32, u32)>) ->
         || s.device.is_null()
         || s.output_width == 0
         || s.output_height == 0
-        || (s.backend > RSF_SR_XESS && s.backend != RSF_SR_SPATIAL)
+        || !matches!(s.backend, 0..=RSF_SR_XESS | RSF_SR_SPATIAL | RSF_SR_STUAA)
         || s.quality > MAX_QUALITY
     {
         return Err(INVALID_ARGUMENT);
@@ -1755,6 +1755,10 @@ impl Sr12 {
         } else {
             None
         };
+        if let Some(mask) = &bias {
+            frame.ignore_history =
+                unsafe { self.resource(mask.as_raw(), false, record.resource_generation) };
+        }
         let extras = Extras {
             bias: raw(bias.as_ref()),
             guides: guides.as_ref().map(|(guides, _)| *guides),
@@ -2002,7 +2006,7 @@ pub(crate) unsafe extern "C" fn rsf_core_sr12_create(
 #[unsafe(export_name = "rsf_sr12_quality_supported")]
 extern "C" fn rsf_core_sr12_quality_supported(backend: u32, quality: u32) -> u32 {
     u32::from(
-        backend <= RSF_SR_AUTO
+        backend <= RSF_SR_STUAA
             && quality <= MAX_QUALITY
             && !(backend == RSF_SR_DLSS && quality == MAX_QUALITY),
     )
@@ -2060,7 +2064,7 @@ unsafe extern "C" fn rsf_core_sr12_create_planned(
         || setup.output_width == 0
         || setup.output_height == 0
         || setup.quality > MAX_QUALITY
-        || (setup.backend > RSF_SR_XESS && setup.backend != RSF_SR_AUTO)
+        || !matches!(setup.backend, 0..=RSF_SR_XESS | RSF_SR_AUTO | RSF_SR_STUAA)
     {
         return INVALID_ARGUMENT;
     }

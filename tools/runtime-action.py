@@ -84,7 +84,7 @@ assert SourceStatus.source_provenance.offset == 320 and SourceStatus.input_qpc.o
 
 # Values from sr_session.h, backend.h and frame_generation.h. Advertised masks
 # and the core settings API remain authoritative for this particular host/device.
-PATCH_RANGES = {'sr_enabled': (0, 1), 'sr_backend': (0, 7), 'sr_quality': (0, 5),
+PATCH_RANGES = {'sr_enabled': (0, 1), 'sr_backend': (0, 8), 'sr_quality': (0, 5),
     'fg_enabled': (0, 1), 'generated_frames': (1, 0xffffffff), 'latency': (0, 2)}
 FG_BACKENDS = frozenset((1, 3, 4, 5, 7))
 ACTIONS = ('input-routes', 'receipts-status', 'capture-sequence', 'capture-failures-on', 'capture-failures-off', 'capture', 'on', 'off', 'status', 'quality0', 'apply', 'latency-status', 'source-status')

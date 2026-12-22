@@ -2,7 +2,7 @@
 class_name ReScaleFrameSettings
 extends Resource
 
-@export_enum("Off:0", "DLSS:1", "FSR 2:2", "FSR 3:3", "FSR 4:4", "XeSS:5", "FSR 1:6", "Auto:7") var sr_backend := 7
+@export_enum("Off:0", "DLSS:1", "FSR 2:2", "FSR 3:3", "FSR 4:4", "XeSS:5", "FSR 1:6", "Auto:7", "STUAA:8") var sr_backend := 7
 @export_enum("Native:0", "Quality:1", "Balanced:2", "Performance:3", "Ultra Performance:4", "Ultra Quality:5") var quality := 1
 @export_range(0, 15, 1) var dlss_preset := 0
 @export_enum("DLSS:1", "FSR 3:3", "FSR 4:4", "XeSS:5", "Auto:7") var fg_backend := 7

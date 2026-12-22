@@ -6,7 +6,7 @@ using UnityEngine.Rendering;
 namespace ReScaleFrame
 {
     public enum SharpeningMode { Off, RCAS, DepthRCAS, DepthDAS, VendorFSROnly }
-    public enum SuperResolution { Off, DLSS, FSR2, FSR3, FSR4, XeSS, FSR1, Auto }
+    public enum SuperResolution { Off, DLSS, FSR2, FSR3, FSR4, XeSS, FSR1, Auto, STUAA }
     public enum ReconstructionQuality { Native, Quality, Balanced, Performance, UltraPerformance, UltraQuality }
     public enum FrameGeneration { DLSS = 1, FSR3 = 3, FSR4 = 4, XeSS = 5, Auto = 7 }
     public enum LatencyMode { Off, On, OnWithBoost }

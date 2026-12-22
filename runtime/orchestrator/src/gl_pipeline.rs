@@ -18,7 +18,7 @@ use crate::sys::{
 };
 use crate::sys::{
     RSF_SR_AUTO, RSF_SR_DLSS, RSF_SR_FSR2, RSF_SR_FSR3, RSF_SR_FSR4, RSF_SR_NONE, RSF_SR_SPATIAL,
-    RSF_SR_XESS,
+    RSF_SR_STUAA, RSF_SR_XESS,
 };
 use rsf_game_sys::backend_result::{
     FEATURE_FAILED, INIT_FAILED, INVALID_ARGUMENT, NEEDS_RESTART, NOT_READY, OK,
@@ -51,7 +51,8 @@ const SR_CHOICES: u32 = (1 << RSF_SR_DLSS)
     | (1 << RSF_SR_FSR2)
     | (1 << RSF_SR_FSR3)
     | (1 << RSF_SR_FSR4)
-    | (1 << RSF_SR_XESS);
+    | (1 << RSF_SR_XESS)
+    | (1 << RSF_SR_STUAA);
 const MAX_QUALITY: u32 = 5;
 const DLSS_ENGINE_CUSTOM: u32 = 0;
 const SR12_ABI_VERSION: u32 = 1;
@@ -84,7 +85,7 @@ fn depth_domains_requested(pass: &Pass) -> bool {
 fn valid_options(options: &rsf_gl_pipeline_options, width: u32, height: u32) -> bool {
     width != 0
         && height != 0
-        && options.sr_backend <= RSF_SR_AUTO
+        && options.sr_backend <= RSF_SR_STUAA
         && options.sr_backend != RSF_SR_SPATIAL
         && options.quality <= MAX_QUALITY
         && unsafe { native::dlss_preset_valid(options.dlss_preset) } != 0

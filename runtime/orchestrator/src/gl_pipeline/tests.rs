@@ -689,7 +689,9 @@ fn automatic_selection_keeps_first_created_backend_then_falls_back_to_off() {
         (RSF_SR_AUTO, RSF_SR_XESS, OK)
     );
 
-    world(|world| world.failing_backends = [RSF_SR_DLSS, RSF_SR_FSR3, RSF_SR_XESS].into());
+    world(|world| {
+        world.failing_backends = [RSF_SR_DLSS, RSF_SR_FSR3, RSF_SR_XESS, RSF_SR_STUAA].into()
+    });
     assert_eq!(
         unsafe { rsf_gl_pipeline_configure(pipeline, &options(RSF_SR_AUTO, 2), 1280, 720) },
         OK
@@ -697,7 +699,13 @@ fn automatic_selection_keeps_first_created_backend_then_falls_back_to_off() {
     let created = world(|world| std::mem::take(&mut world.created_backends));
     assert_eq!(
         created,
-        [RSF_SR_DLSS, RSF_SR_FSR3, RSF_SR_XESS, RSF_SR_NONE]
+        [
+            RSF_SR_DLSS,
+            RSF_SR_FSR3,
+            RSF_SR_XESS,
+            RSF_SR_STUAA,
+            RSF_SR_NONE
+        ]
     );
     let fallback = status(pipeline);
     assert_eq!(
@@ -986,7 +994,7 @@ fn rejected_options_do_not_touch_the_graphics_owner() {
     world(|world| world.refused_preset = Some(7));
     let mut invalid = [
         options(RSF_SR_SPATIAL, 1),
-        options(8, 1),
+        options(RSF_SR_STUAA + 1, 1),
         options(RSF_SR_DLSS, 6),
         options(RSF_SR_DLSS, 1),
         options(RSF_SR_DLSS, 1),

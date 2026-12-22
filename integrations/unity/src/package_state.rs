@@ -27,10 +27,10 @@ use self::presentation::{Identity, Presentation};
 use self::services::Services;
 use crate::sys::{
     RSF_FG_BACKEND_AUTO, RSF_FG_STAT_TOTAL_PRESENTED, RSF_RENDER_FRONTEND_ABI_VERSION, RSF_SR_AUTO,
-    RSF_SR_DLSS, RSF_SR_NONE, RSF_SR_XESS, RSF_UNITY_SETTINGS_ABI_VERSION,
-    rsf_callback_host_status, rsf_native_fg_status, rsf_native_latency_status, rsf_render_settings,
-    rsf_sharpening_options, rsf_unity_frame_counters, rsf_unity_native_api,
-    rsf_unity_package_settings, rsf_unity_package_status,
+    RSF_SR_NONE, RSF_UNITY_SETTINGS_ABI_VERSION, rsf_callback_host_status, rsf_native_fg_status,
+    rsf_native_latency_status, rsf_render_settings, rsf_sharpening_options,
+    rsf_unity_frame_counters, rsf_unity_native_api, rsf_unity_package_settings,
+    rsf_unity_package_status,
 };
 use rsf_game_sys::ffi_util::lock_or_recover;
 use rsf_game_sys::{backend_result, rsf_game_host_services};
@@ -372,7 +372,7 @@ impl Package {
     fn temporal_ready(&self) -> bool {
         self.bridge_result.load(SeqCst) == 0
             && host_status().is_some_and(|sr| {
-                sr.enabled != 0 && (RSF_SR_DLSS..=RSF_SR_XESS).contains(&sr.active_backend)
+                sr.enabled != 0 && rsf_game_sys::sampling::backend_jitters(sr.active_backend)
             })
     }
 

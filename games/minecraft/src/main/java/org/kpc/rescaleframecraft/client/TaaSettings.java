@@ -15,7 +15,7 @@ public final class TaaSettings {
     public static TaaSettings current=new TaaSettings();
     public boolean enabled=true;
     public enum Upscaler {
-        OFF(0),AUTO(7),DLSS(1),FSR_2(2),FSR_3(3),FSR_4(4),XESS(5);
+        OFF(0),AUTO(7),DLSS(1),FSR_2(2),FSR_3(3),FSR_4(4),XESS(5),STUAA(8);
         public final int id;Upscaler(int id) {this.id=id;}
     }
     public enum Quality { NATIVE,QUALITY,BALANCED,PERFORMANCE,ULTRA_PERFORMANCE }

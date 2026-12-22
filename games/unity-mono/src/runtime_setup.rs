@@ -456,7 +456,7 @@ mod tests {
     fn unity_passes_no_provider_limit_of_its_own() {
         // Every provider, URP's FSR1 and Auto: the Runtime narrows them to this machine, and the
         // callback host's own test checks what it then offers.
-        assert_eq!(RSF_SR_CHOICES_ALL, 0b1111_1110);
+        assert_eq!(RSF_SR_CHOICES_ALL, 0b1_1111_1110);
     }
 
     #[test]
