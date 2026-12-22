@@ -1,0 +1,37 @@
+[package]
+name = "rsf-upscaling-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# An offline comparison of the SR backends on scenes with a known true picture (README.md).
+[[bin]]
+name = "rsf-upscaling-bench"
+path = "src/main.rs"
+
+[features]
+# FSR and XeSS in the Runtime this links. Off by default, so that a workspace build leaves the
+# orchestrator's features as they are.
+vendors = ["rsf-orchestrator/ffx", "rsf-orchestrator/xess"]
+
+[lints]
+workspace = true
+
+[target."cfg(windows)".dependencies]
+rsf-orchestrator = { path = "../../runtime/orchestrator" }
+rsf-game-sys = { path = "../../sdk/game" }
+rsf-shader-compiler = { path = "../../runtime/shader_patch/compiler" }
+windows = { workspace = true, features = [
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D_Fxc",
+  "Win32_Graphics_Direct3D12",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_Security",
+  "Win32_System_Threading",
+] }
+
+[target."cfg(windows)".dev-dependencies]
+ash = { workspace = true, features = ["loaded"] }
