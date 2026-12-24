@@ -672,7 +672,7 @@ Specific input contracts read in `inputs.cpp`:
   Census/capture diagnostics are off; forced DX12 and Social Club fix remain enabled.
 - A diagnostic INI is staged under `.local/rdr2-tools/native-run-aa-20261026/`; no AA run occurred.
   Do not ask for that run yet: the complete capture bundle is unfinished.
-- Graphics XML at `C:\Users\N1GHT\Documents\Rockstar Games\Red Dead Redemption 2\Settings\system.xml`
+- Graphics XML at `%USERPROFILE%\Documents\Rockstar Games\Red Dead Redemption 2\Settings\system.xml`
   was last observed with DX12, HDR false, `dlssIndex=0`, `fsr2Index=1`, `dlssQuality=1`.
   Despite those indices, the actual active path was DLSS. Do not infer the provider from these
   indices. XML restoration remains to be reconciled with the pre-run backup.

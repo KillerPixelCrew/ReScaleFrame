@@ -8,7 +8,7 @@ readiness. `docs/tooling.md` and installed tools were checked first.
 
 Existing WinGet CLI `presentmon.exe --help` reports PresentMon2.6.0.
 Resolved executable:
-`C:\Users\N1GHT\AppData\Local\Microsoft\WinGet\Packages\Intel.PresentMon.Console_Microsoft.Winget.Source_8wekyb3d8bbwe\presentmon.exe`.
+`%USERPROFILE%\AppData\Local\Microsoft\WinGet\Packages\Intel.PresentMon.Console_Microsoft.Winget.Source_8wekyb3d8bbwe\presentmon.exe`.
 SHA256 `b2a706bc6ad475749e3b7e3409263aa1e6906d45bdcf993f6dbc0f660188f1af`
 matches the official x64 asset; Intel Authenticode is valid. The executable
 has no file/product version resource, so version comes from its CLI and hash.

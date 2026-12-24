@@ -1,4 +1,4 @@
-param([string]$Instance='C:\Users\N1GHT\AppData\Roaming\PrismLauncher\instances\N1GHT')
+param([string]$Instance="$env:USERPROFILE\AppData\Roaming\PrismLauncher\instances\N1GHT")
 $ErrorActionPreference='Stop'
 $project=Split-Path -Parent $PSScriptRoot
 $game=Join-Path $Instance 'minecraft'

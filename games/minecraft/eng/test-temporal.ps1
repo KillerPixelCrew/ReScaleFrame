@@ -1,4 +1,4 @@
-param([string]$JavaHome='C:\Users\N1GHT\AppData\Roaming\PrismLauncher\java\java-runtime-delta')
+param([string]$JavaHome="$env:USERPROFILE\AppData\Roaming\PrismLauncher\java\java-runtime-delta")
 $ErrorActionPreference='Stop'
 Push-Location (Split-Path -Parent $PSScriptRoot)
 try {

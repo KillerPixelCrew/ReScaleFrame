@@ -6,7 +6,7 @@ Provide a central Unity project integration with full shared SR, FG and PCL on D
 DX12 and Vulkan. RTSS compatibility is a hard acceptance requirement: RTSS stays enabled
 during validation, including active frame generation and runtime provider changes.
 Canonical source is `integrations/unity`; the open development project
-is `C:/Users/N1GHT/ReScaleFrame`, Unity `6000.6.6f1` (`d20c9ac777da`), URP `17.6.0`.
+is `%USERPROFILE%/ReScaleFrame`, Unity `6000.6.6f1` (`d20c9ac777da`), URP `17.6.0`.
 This is distinct from the shipped-player Mono/Harmony adapter for Drag'n Wash.
 
 Source inspection found URP's `IUpscaler`, `UpscalerRegistry`, `UpscalingIO`, context

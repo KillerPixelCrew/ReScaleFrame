@@ -95,7 +95,7 @@ game debugging run.
 A recovery project copy was prepared outside the motion agent's project. The first GUI launch
 failed because Ghidra rejects project paths containing `.local`; a copy under
 `references/ghidra-ac7-fg/` avoids that constraint. The user subsequently opened the active
-`AC7` project at `C:/Users/N1GHT/AC7.gpr`. MCP's explicit program metadata identifies the retained
+`AC7` project at `%USERPROFILE%/AC7.gpr`. MCP's explicit program metadata identifies the retained
 dump, x86-64 Windows language, base `0x7ff741350000`, and 71,407,384 imported bytes.
 
 Ghidra entry points agree with the six candidates above. Decompilation independently exposes
