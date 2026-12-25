@@ -389,7 +389,7 @@ impl Owner {
                         return Err(error);
                     }
                 };
-            match self.image([TURNS as u32, 1], 1, vk::Format::R32_SFLOAT, usage) {
+            match self.image([TURNS as u32, 2], 1, vk::Format::R32_SFLOAT, usage) {
                 Ok(gains) => Kept {
                     colors,
                     facts,

@@ -467,7 +467,7 @@ impl Stuaa {
         let kept = Kept {
             colors: texture(device, room.size, slices, colors)?,
             facts: texture(device, room.size, slices, DXGI_FORMAT_R16G16B16A16_UINT)?,
-            gains: texture(device, [MAX_FRAMES as u32, 1], 1, DXGI_FORMAT_R32_FLOAT)?,
+            gains: texture(device, [MAX_FRAMES as u32, 2], 1, DXGI_FORMAT_R32_FLOAT)?,
         };
         let described = [&kept.colors, &kept.facts].map(|t| unsafe { t.GetDesc() });
         let bytes = unsafe { device.GetResourceAllocationInfo(0, &described) }.SizeInBytes;

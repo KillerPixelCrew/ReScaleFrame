@@ -18,6 +18,9 @@ static const float TOGETHER = 0.03;
 
 static float gain, sharp;
 
+// The kept colour of a sample without its frame's pre-exposure.
+float3 keptAt(int3 at) { return unpackColor(colors[at]) * gains[int2(at.z, 1)]; }
+
 float brightWeight(float3 c) { return 1 / (1 + peak(c) * gain * BRIGHT); }
 
 struct Walk {
@@ -37,7 +40,7 @@ Walk walk(float2 place, float slack, Facts now, bool ahead) {
         int2 q = clamp(int2(floor(at)), 0, int2(size) - 1);
         uint slice = newest >= age ? newest - age : newest + slices - age;
         float2 off = q + 0.5 - at;
-        float3 c = unpackColor(colors[int3(q, slice)]);
+        float3 c = keptAt(int3(q, slice));
         Facts f = unpacked(facts[int3(q, slice)]);
         bool taken = true;
         float worth = 1;
@@ -126,7 +129,7 @@ float fillOf(uint found) { return 0.01 + 0.1 * saturate(1 - (found - 1) / 3.0); 
     float4 fill = 0, fillBack = 0;
     [branch] if (edge || w.found < 4 || w.sum.a < 0.5) {
         [unroll] for (i = 0; i < 9; i++) {
-            float3 c = unpackColor(colors[int3(clamp(middle + int2(i % 3, i / 3) - 1, 0, last), newest)]);
+            float3 c = keptAt(int3(clamp(middle + int2(i % 3, i / 3) - 1, 0, last), newest));
             float2 off = middle + int2(i % 3, i / 3) - 0.5 - at;
             float4 part = float4(c, 1) * exp(-dot(off, off) * FILL_SHARP) * brightWeight(c);
             if (!edge || near[i] - near[back] > near[front] - near[i]) fill += part; else fillBack += part;
