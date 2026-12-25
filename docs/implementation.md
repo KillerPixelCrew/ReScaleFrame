@@ -1,5 +1,15 @@
 # Implementation tracker
 
+## Frame generation on Direct3D 12 by its maker, 25 December 2026
+
+A native D3D12 host that owns its swapchain creation needed the presentation bridge's own functions,
+provider numbers, vendor file names and card rules beside `rsf_fg12_*`. `native_fg_d3d12.h` now has all
+of it for the three makers alike: `rsf_fg12_offer` (runs here, files missing, another adapter, refused),
+`rsf_fg12_create_swapchain`, `rsf_fg12_select` with `rsf_fg12_selected`, and `rsf_fg12_render_end`.
+FSR 4 stands in for FSR 3 where the bridge says that the adapter runs it. The rules are pure and lie in
+`fg12/offer.rs` with unit tests; `tests/fg12_abi.c` covers the refusals without a swapchain. Written and
+read, not compiled or run when this entry was made.
+
 ## STUAA, the Runtime's own upscaler and antialiasing, 22 December 2026
 
 SR backend 8 needs no vendor file and is offered on Direct3D 12, through the bridge on Direct3D 11 and

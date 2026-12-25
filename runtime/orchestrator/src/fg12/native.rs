@@ -7,10 +7,13 @@ use std::sync::atomic::AtomicPtr;
 // The linked native calls fg12 makes as `native::*`. Unit tests do not build this module.
 pub(super) use crate::d3d11_present::{
     rsf_d3d11_present_backend as present_backend,
+    rsf_d3d11_present_backend_choices as present_choices,
     rsf_d3d11_present_generation as present_generation, rsf_d3d11_present_has_owner as has_owner,
-    rsf_d3d11_present_is_owner as is_owner, rsf_d3d11_present_provider as present_provider,
-    rsf_d3d11_present_queue as present_queue, rsf_d3d11_present_retire as present_retire,
+    rsf_d3d11_present_host as present_host, rsf_d3d11_present_is_owner as is_owner,
+    rsf_d3d11_present_provider as present_provider, rsf_d3d11_present_queue as present_queue,
+    rsf_d3d11_present_request as present_request, rsf_d3d11_present_retire as present_retire,
     rsf_d3d11_present_source_queue as source_queue,
+    rsf_d3d11_present_switch_result as present_switch_result,
 };
 pub(super) use crate::d3d12_host::fg::{
     rsf_fg12_platform_buffer_index as buffer_index, rsf_fg12_platform_copy as copy,
@@ -127,4 +130,45 @@ extern "C" fn rsf_fg12_cpu_service() -> *const rsf_cpu_session_service {
         execution: None,
     };
     &SERVICE
+}
+
+unsafe extern "C" {
+    // The bridge's explicit creation, runtime/presentation/src/d3d11_present_bridge.c.
+    fn rsf_d3d11_present_create_for_hwnd(
+        factory: *mut c_void,
+        queue: *mut c_void,
+        window: *mut c_void,
+        description: *const c_void,
+        out: *mut *mut c_void,
+    ) -> i32;
+}
+
+/// # Safety
+/// As `rsf_fg12_create_swapchain`.
+pub(super) unsafe fn create_swapchain(
+    factory: *mut c_void,
+    queue: *mut c_void,
+    window: *mut c_void,
+    description: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    unsafe { rsf_d3d11_present_create_for_hwnd(factory, queue, window, description, out) }
+}
+
+/// The PCI vendor of the adapter `device` was made on, zero when it is not known.
+///
+/// # Safety
+/// `device` is null or a live ID3D12Device.
+pub(super) unsafe fn adapter_vendor(device: *mut c_void) -> u32 {
+    use windows::Win32::Graphics::Direct3D12::ID3D12Device;
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
+    let Some(device) = (unsafe { ID3D12Device::from_raw_borrowed(&device) }) else {
+        return 0;
+    };
+    unsafe {
+        CreateDXGIFactory1::<IDXGIFactory4>()
+            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
+            .and_then(|adapter| adapter.GetDesc1())
+            .map_or(0, |desc| desc.VendorId)
+    }
 }

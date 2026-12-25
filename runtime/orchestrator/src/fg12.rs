@@ -38,6 +38,7 @@ use native::texture_desc;
 
 mod admission;
 mod colors;
+mod offer;
 mod retirement;
 use colors::Colors;
 use retirement::VendorUse;
@@ -1367,6 +1368,126 @@ pub(super) unsafe extern "C" fn rsf_core_fg12_options(request: *const rsf_native
     }
     unsafe { native::fg_options_set(request) };
     OWNER.lock().unwrap().options = *request;
+}
+
+/// Whether every file of `maker` lies in one of the directories `setup` names for it.
+unsafe fn installed(setup: &rsf_fg12_setup, maker: u32) -> bool {
+    let directory = match maker {
+        RSF_FG12_MAKER_NVIDIA => setup.streamline_directory_utf8,
+        RSF_FG12_MAKER_AMD => setup.fsr3_directory_utf8,
+        RSF_FG12_MAKER_INTEL => setup.xess_directory_utf8,
+        _ => return false,
+    };
+    // As the bridge reads them: a directory that is not named is the runtime's.
+    let directory = if directory.is_null() {
+        setup.runtime_directory_utf8
+    } else {
+        directory
+    };
+    if directory.is_null() {
+        return false;
+    }
+    let Ok(directories) = (unsafe { CStr::from_ptr(directory) }).to_str() else {
+        return false;
+    };
+    offer::files(maker).iter().all(|file| {
+        directories
+            .split(';')
+            .any(|directory| !directory.is_empty() && PathBuf::from(directory).join(file).is_file())
+    })
+}
+
+#[unsafe(export_name = "rsf_fg12_offer")]
+pub(super) unsafe extern "C" fn rsf_core_fg12_offer(
+    setup: *const rsf_fg12_setup,
+    device: *mut c_void,
+    maker: u32,
+) -> u32 {
+    let Some(setup) = (unsafe { checked(setup) }) else {
+        return 0;
+    };
+    if offer::files(maker).is_empty() {
+        return 0;
+    }
+    offer::state(
+        maker,
+        offer::Facts {
+            files: unsafe { installed(setup, maker) },
+            vendor: unsafe { native::adapter_vendor(device) },
+            choices: (native::has_owner() != 0).then(|| native::present_choices()),
+            host: !native::present_host().is_null(),
+        },
+    )
+}
+
+#[unsafe(export_name = "rsf_fg12_create_swapchain")]
+pub(super) unsafe extern "C" fn rsf_core_fg12_create_swapchain(
+    factory: *mut c_void,
+    queue: *mut c_void,
+    window: *mut c_void,
+    description: *const c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    const E_INVALIDARG: i32 = 0x8007_0057_u32 as i32;
+    const E_NOT_VALID_STATE: i32 = 0x8007_139f_u32 as i32;
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    unsafe { out.write(null_mut()) };
+    if factory.is_null() || queue.is_null() || window.is_null() || description.is_null() {
+        return E_INVALIDARG;
+    }
+    if INSTALL.load(Ordering::Acquire) != 2 {
+        return E_NOT_VALID_STATE;
+    }
+    unsafe { native::create_swapchain(factory, queue, window, description, out) }
+}
+
+#[unsafe(export_name = "rsf_fg12_select")]
+pub(super) extern "C" fn rsf_core_fg12_select(maker: u32) -> i32 {
+    if native::has_owner() == 0 {
+        return NOT_READY;
+    }
+    if maker == RSF_FG12_MAKER_NONE {
+        return native::present_request(0);
+    }
+    match offer::backend(maker, Some(native::present_choices())) {
+        Some(backend) => native::present_request(backend),
+        None => NOT_SUPPORTED,
+    }
+}
+
+#[unsafe(export_name = "rsf_fg12_selected")]
+pub(super) unsafe extern "C" fn rsf_core_fg12_selected(output: *mut rsf_fg12_selection) -> i32 {
+    if !unsafe { has_capacity(output) } {
+        return 0;
+    }
+    unsafe {
+        output.write(rsf_fg12_selection {
+            struct_size: size_of::<rsf_fg12_selection>() as u32,
+            maker: offer::maker(native::present_backend()),
+            result: native::present_switch_result(),
+            generation: native::present_generation(),
+        });
+    }
+    1
+}
+
+#[unsafe(export_name = "rsf_fg12_render_end")]
+pub(super) extern "C" fn rsf_core_fg12_render_end(session: u64, id: u64) {
+    let frame = Frame { session, id };
+    if session == 0 || id == 0 {
+        return;
+    }
+    // Only a source whose rendering was reported has an end.
+    let started = {
+        let owner = OWNER.lock().unwrap();
+        let timing = &owner.cpu[frame.index(CPU_SLOTS)];
+        timing.frame == frame && timing.render_started
+    };
+    if started {
+        native::latency_render(id, 0);
+    }
 }
 
 #[unsafe(export_name = "rsf_fg12_capture_outputs")]

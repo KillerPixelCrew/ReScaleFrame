@@ -46,6 +46,24 @@ int main(void)
     CHECK(rsf_fg12_capture_outputs("\xff") == RSF_BACKEND_ERROR_INVALID_ARGUMENT);
     CHECK(rsf_fg12_capture_outputs("") == RSF_BACKEND_OK);
 
+    /* No swapchain: nothing can be chosen, and nobody's files lie in these directories. */
+    void* chain = &setup;
+    CHECK(rsf_fg12_create_swapchain(NULL, NULL, NULL, NULL, &chain) < 0 && !chain);
+    CHECK(rsf_fg12_create_swapchain(&setup, &setup, &setup, &setup, NULL) < 0);
+    CHECK(rsf_fg12_select(RSF_FG12_MAKER_AMD) == RSF_BACKEND_ERROR_NOT_READY);
+    setup.fsr3_directory_utf8 = setup.xess_directory_utf8 = setup.streamline_directory_utf8 =
+        "Z:\\definitely\\not\\here;";
+    for (uint32_t maker = RSF_FG12_MAKER_NVIDIA; maker <= RSF_FG12_MAKER_INTEL; ++maker) {
+        CHECK(rsf_fg12_offer(&setup, NULL, maker) == RSF_FG12_OFFER_FILES);
+    }
+    CHECK(!rsf_fg12_offer(&setup, NULL, RSF_FG12_MAKER_NONE));
+    CHECK(!rsf_fg12_offer(NULL, NULL, RSF_FG12_MAKER_NVIDIA));
+    rsf_fg12_selection selection = {0};
+    CHECK(!rsf_fg12_selected(&selection));
+    selection.struct_size = sizeof(selection);
+    CHECK(rsf_fg12_selected(&selection) && selection.maker == RSF_FG12_MAKER_NONE);
+    rsf_fg12_render_end(1, 1);
+
     _Alignas(rsf_native_fg_status) uint32_t short_status = sizeof(short_status);
     CHECK(!rsf_fg12_status_try((rsf_native_fg_status*)&short_status));
     CHECK(short_status == sizeof(short_status));

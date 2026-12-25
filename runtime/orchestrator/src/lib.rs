@@ -162,11 +162,14 @@ use rsf_fsr4_compat::ffx_version;
 use rsf_game_sys::diagnostic_preferences;
 #[cfg(all(windows, not(test)))]
 mod fg12;
-// Unit tests reach only the FG12 retirement policy and admission naming; the owner calls native
+// Unit tests reach only the FG12 retirement policy, offers and admission naming; the owner calls native
 // leaves.
 #[cfg(all(windows, test))]
 #[path = "fg12/admission.rs"]
 mod fg12_admission;
+#[cfg(all(windows, test))]
+#[path = "fg12/offer.rs"]
+mod fg12_offer;
 #[cfg(all(windows, test))]
 #[path = "fg12/retirement.rs"]
 mod fg12_retirement;

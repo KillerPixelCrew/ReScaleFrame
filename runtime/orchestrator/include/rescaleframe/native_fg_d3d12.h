@@ -59,6 +59,43 @@ RSF_RUNTIME_API int rsf_fg12_status(rsf_native_fg_status*);
 /* Window/script-thread observer: returns zero instead of waiting for a graphics owner. */
 RSF_RUNTIME_API int rsf_fg12_status_try(rsf_native_fg_status*);
 RSF_RUNTIME_API void rsf_fg12_options(const rsf_native_fg_options*);
+/* One interface for every maker's frame generation. A host names a maker, never a provider, a
+   vendor file or a card rule: those are decided here. */
+#define RSF_FG12_MAKER_NONE 0u
+#define RSF_FG12_MAKER_NVIDIA 1u
+#define RSF_FG12_MAKER_AMD 2u
+#define RSF_FG12_MAKER_INTEL 3u
+#define RSF_FG12_OFFER_READY 1u
+/* Its files are not in the directories the setup names. */
+#define RSF_FG12_OFFER_FILES 2u
+/* It needs another maker's adapter. */
+#define RSF_FG12_OFFER_ADAPTER 3u
+/* Files and adapter are there and the presentation bridge refused it: an older card, a driver or
+   a setting of the system. The log says which. Known only once there is a swapchain. */
+#define RSF_FG12_OFFER_REFUSED 4u
+/* What stands for or against a maker on this PC. The setup need not be installed: only its
+   directories are read. device is the ID3D12Device, or null while there is none. Zero for an
+   unknown maker or a short setup. Graphics-free and callable from any thread. */
+RSF_RUNTIME_API uint32_t rsf_fg12_offer(const rsf_fg12_setup*, void* device, uint32_t maker);
+/* The engine's swapchain, after rsf_fg12_install_explicit: an IDXGIFactory2, the direct queue, a
+   window without another swapchain and a DXGI_SWAP_CHAIN_DESC1. out owns one IDXGISwapChain1
+   reference. Its buffers stay the same objects over a change of maker. Returns an HRESULT. */
+RSF_RUNTIME_API int32_t rsf_fg12_create_swapchain(void* factory, void* queue, void* window,
+    const void* description, void** out);
+/* Asks for a maker, or RSF_FG12_MAKER_NONE for the plain chain. Taken at the end of a Present. */
+RSF_RUNTIME_API rsf_backend_result rsf_fg12_select(uint32_t maker);
+typedef struct rsf_fg12_selection {
+    uint32_t struct_size;
+    /* The maker that presents now. */
+    uint32_t maker;
+    /* Of the last rsf_fg12_select: negative when it was refused. */
+    int32_t result;
+    /* Changes with each swapchain made below the engine's: counters start anew. */
+    uint64_t generation;
+} rsf_fg12_selection;
+RSF_RUNTIME_API int rsf_fg12_selected(rsf_fg12_selection*);
+/* Engine render-thread boundary: the last list of this source was submitted. */
+RSF_RUNTIME_API void rsf_fg12_render_end(uint64_t session_id, uint64_t source_frame_id);
 /* Opt-in bounded original final/HUD-less pixel pair, once per provider generation.
    Configure before graphics callers start. An empty directory disables it. */
 RSF_RUNTIME_API rsf_backend_result rsf_fg12_capture_outputs(const char* directory_utf8);
