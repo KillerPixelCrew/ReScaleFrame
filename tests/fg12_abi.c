@@ -78,5 +78,8 @@ int main(void)
     CHECK(rsf_fg12_status_try(&status));
     CHECK(status.requested.mode == RSF_FG_FIXED && status.requested.generated_frames == 3);
     CHECK(!status.vendor.active && !status.tagged_frames);
+    char missing[3] = "xx";
+    CHECK(!rsf_fg12_missing(NULL, 3) && !rsf_fg12_missing(missing, 0) && missing[0] == 'x');
+    CHECK(rsf_fg12_missing(missing, 3) == 2 && missing[0] == 'n' && missing[1] == 'o' && !missing[2]);
     return 0;
 }

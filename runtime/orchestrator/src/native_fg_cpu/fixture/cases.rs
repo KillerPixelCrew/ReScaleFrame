@@ -222,6 +222,35 @@ pub(super) fn run() -> i32 {
     assert!(send(fact(24, RSF_GAME_CPU_FRAME_END)));
     platform::rsf_native_fg_reflex_ordering_set(1);
 
+    // The next begin closes a source whose rendering is still to come. When the engine then
+    // drops it, and when a source's facts were refused, its token is given back all the same.
+    let skipped = |source: u64| {
+        send(Event {
+            flags: RSF_GAME_CPU_INPUT_KEYED | RSF_GAME_CPU_RENDER_SKIPPED,
+            ..fact(source, RSF_GAME_CPU_FRAME_END)
+        })
+    };
+    for stage in [
+        RSF_GAME_CPU_FRAME_BEGIN,
+        RSF_GAME_CPU_INPUT_SAMPLE,
+        RSF_GAME_CPU_SIMULATION_BEGIN,
+        RSF_GAME_CPU_SIMULATION_END,
+    ] {
+        assert!(send(fact(25, stage)));
+    }
+    let aborts = abort_calls();
+    assert!(send(fact(26, RSF_GAME_CPU_FRAME_BEGIN)));
+    assert!(abort_calls() == aborts && snapshot(25).failed == 0);
+    assert!(skipped(25));
+    assert!(abort_calls() == aborts + 1 && snapshot(25).failed != 0);
+    assert!(send(fact(26, RSF_GAME_CPU_SIMULATION_BEGIN)));
+    assert!(!send(Event {
+        timestamp_qpc: 1,
+        ..fact(26, RSF_GAME_CPU_INPUT_SAMPLE)
+    }));
+    assert!(!skipped(26));
+    assert!(abort_calls() == aborts + 2 && snapshot(26).failed != 0);
+
     latency_end_session(SESSION + 1);
     assert!(snapshot(3).failed != 0 && rsf_native_latency_has_claim(1) != 0);
     latency_end_session(SESSION);

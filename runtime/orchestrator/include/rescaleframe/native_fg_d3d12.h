@@ -58,6 +58,11 @@ RSF_RUNTIME_API void rsf_fg12_window(const rsf_game_render_pass*);
 RSF_RUNTIME_API int rsf_fg12_status(rsf_native_fg_status*);
 /* Window/script-thread observer: returns zero instead of waiting for a graphics owner. */
 RSF_RUNTIME_API int rsf_fg12_status_try(rsf_native_fg_status*);
+/* Why the last Present was RSF_NATIVE_FG_REASON_NOT_PREPARED: the first fact its frame lacked, as
+   the log's missing= has it ("window", "inputs", "cpu-failed", ...), "none" when it lacked none.
+   Copied with its end into name, cut to capacity. Returns the length copied, zero for no room and
+   instead of waiting for a graphics owner. */
+RSF_RUNTIME_API uint32_t rsf_fg12_missing(char* name, uint32_t capacity);
 RSF_RUNTIME_API void rsf_fg12_options(const rsf_native_fg_options*);
 /* One interface for every maker's frame generation. A host names a maker, never a provider, a
    vendor file or a card rule: those are decided here. */

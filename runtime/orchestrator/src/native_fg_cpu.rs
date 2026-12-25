@@ -964,6 +964,18 @@ fn begin(event: &Event, source: Source) {
         source.id,
         result,
     );
+    if result != OK {
+        // Without its token the source is neither paced nor marked, and nothing is generated.
+        failure(
+            Failure::FrameToken,
+            source,
+            result,
+            0,
+            generation,
+            None,
+            None,
+        );
+    }
     let mut ledger = lock(&LEDGER);
     let previous = ledger.last_begun;
     ledger.last_begun = source;

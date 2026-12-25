@@ -259,7 +259,7 @@ struct Owner {
     samples: u64,
     diagnostics: u64,
     prepare_failures: u32,
-    // The fact the last unprepared Present lacked, and how many changes were logged.
+    // The fact the last Present lacked, and how many changes were logged.
     missing: &'static str,
     missing_reports: u32,
 }
@@ -879,11 +879,12 @@ fn cpu_gap(frame: Frame, timing: Cpu, generation: u64) -> Option<&'static str> {
     if timing.generation != generation {
         return Some("cpu-generation");
     }
-    if !timing.begun {
-        return Some("cpu-unpaced");
-    }
+    // A source that failed is not paced either: the failure is the cause.
     if timing.failed {
         return Some("cpu-failed");
+    }
+    if !timing.begun {
+        return Some("cpu-unpaced");
     }
     if !latency_frame(frame.id)
         .is_some_and(|core| core.generation == generation && core.failed == 0)
@@ -1044,11 +1045,9 @@ unsafe extern "C" fn prepare(
         "none"
     };
     // A change of the missing fact is logged, bounded, so a run names what keeps FG off.
-    let missing_changed = owner.missing != missing && owner.missing_reports < 64;
-    if missing_changed {
-        owner.missing = missing;
-        owner.missing_reports += 1;
-    }
+    let missing_changed =
+        std::mem::replace(&mut owner.missing, missing) != missing && owner.missing_reports < 64;
+    owner.missing_reports += u32::from(missing_changed);
     let options = owner.options;
     unsafe { crate::frame_limit::observe_pacing_display(options.frame_limit_us, chain) };
     let mut request = crate::native_fg::provider_options(&options, &capability, reason == 0);
@@ -1356,6 +1355,24 @@ pub(super) unsafe extern "C" fn rsf_core_fg12_status(output: *mut rsf_native_fg_
 #[unsafe(export_name = "rsf_fg12_status_try")]
 pub(super) unsafe extern "C" fn rsf_core_fg12_status_try(output: *mut rsf_native_fg_status) -> i32 {
     unsafe { status_snapshot(output, false) }
+}
+
+#[unsafe(export_name = "rsf_fg12_missing")]
+pub(super) unsafe extern "C" fn rsf_core_fg12_missing(name: *mut c_char, capacity: u32) -> u32 {
+    if name.is_null() || capacity == 0 {
+        return 0;
+    }
+    let Ok(owner) = OWNER.try_lock() else {
+        return 0;
+    };
+    let missing = owner.missing.as_bytes();
+    let length = missing.len().min(capacity as usize - 1);
+    // The caller's buffer has room for `capacity` characters.
+    unsafe {
+        std::ptr::copy_nonoverlapping(missing.as_ptr(), name.cast(), length);
+        name.add(length).write(0);
+    }
+    length as u32
 }
 
 #[unsafe(export_name = "rsf_fg12_options")]

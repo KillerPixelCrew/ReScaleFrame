@@ -15,6 +15,7 @@ use std::sync::{Mutex, MutexGuard};
 
 type Event = rsf_game_cpu_event;
 type Sink = rsf_game_cpu_event_fn;
+type Route = (Sink, *mut c_void);
 
 const FRAMES: usize = 128;
 const PENDING: usize = 16;
@@ -535,7 +536,7 @@ impl Dispatcher {
         if let Some(result) = self.correct_derived(event, sink, user) {
             return result;
         }
-        let route = {
+        let (route, result) = {
             let mut guard = self.lock();
             match record(
                 &mut guard,
@@ -547,7 +548,7 @@ impl Dispatcher {
                 sink,
                 user,
             ) {
-                Ok(route) => route,
+                Ok(recorded) => recorded,
                 Err(result) => return result,
             }
         };
@@ -555,7 +556,7 @@ impl Dispatcher {
         if event.stage == FRAME_BEGIN && facts {
             self.flush_pending(event, sink, user);
         }
-        1
+        result
     }
 
     /// An observed simulation boundary replaces the derived one it was normalized from.
@@ -661,7 +662,11 @@ impl Dispatcher {
 }
 
 /// Records one framed fact under the lock. `Ok` carries the sink to run after
-/// unlocking, or none; `Err` is the immediate result.
+/// unlocking, or none, and the result; `Err` is the immediate result.
+///
+/// The sink leases a latency token for each source, so it hears of every source's end: also of
+/// one whose facts were refused, and of an engine's word that a source whose end was only
+/// derived will not be rendered. The token ring is short, and an end kept back empties it.
 #[allow(clippy::too_many_arguments)]
 fn record(
     state: &mut State,
@@ -672,8 +677,9 @@ fn record(
     unframed: bool,
     sink: Sink,
     user: *mut c_void,
-) -> Result<(Sink, *mut c_void), i32> {
+) -> Result<(Route, i32), i32> {
     let (session, source, stage) = (event.session_id, event.source_frame_id, event.stage);
+    let route = state.route(sink, user);
     if state.current_session == 0 && stage == FRAME_BEGIN {
         state.current_session = session;
         state.session_frequency = event.qpc_frequency;
@@ -703,16 +709,41 @@ fn record(
         state.last_begin = source;
         state.totals.frames = state.totals.frames.wrapping_add(1);
     } else {
-        let frame = &mut state.frames[index].record;
-        if frame.source_frame_id != source || frame.session_id != session || frame.ended != 0 {
+        let CpuFrame {
+            record: frame,
+            derived_stages,
+        } = &mut state.frames[index];
+        if frame.source_frame_id != source || frame.session_id != session {
             return Err(0);
         }
-        if frame.failed != 0 {
-            if stage == FRAME_END {
-                frame.ended = 1;
-                state.ledger.end(session, source);
+        if frame.ended != 0 {
+            let skipped = stage == FRAME_END
+                && event.flags & RENDER_SKIPPED != 0
+                && event.flags & DERIVED == 0
+                && *derived_stages & stage_bit(FRAME_END) != 0;
+            if !skipped {
+                return Err(0);
             }
-            return Err(0);
+            *derived_stages &= !stage_bit(FRAME_END);
+            if *derived_stages == 0 {
+                frame.flags &= !DERIVED;
+            }
+            state.ledger.present_result(
+                state.current_session,
+                session,
+                source,
+                RSF_NATIVE_CPU_PRESENT_ABORTED,
+                0,
+            );
+            return Ok((route, 1));
+        }
+        if frame.failed != 0 {
+            if stage != FRAME_END {
+                return Err(0);
+            }
+            frame.ended = 1;
+            state.ledger.end(session, source);
+            return Ok((route, 0));
         }
     }
     let State {
@@ -844,6 +875,7 @@ fn record(
             if stage == FRAME_END {
                 frame.ended = 1;
                 ledger.end(session, source);
+                return Ok((route, 0));
             }
             return Err(0);
         }
@@ -878,9 +910,97 @@ fn record(
         forward = !(refused_binding && stage != FRAME_BEGIN && stage != FRAME_END);
     }
     if !forward {
-        return Ok((None, ptr::null_mut()));
+        return Ok(((None, ptr::null_mut()), 1));
     }
-    Ok(state.route(sink, user))
+    Ok((route, 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Producer {
+        cpu: Dispatcher,
+        delivered: Vec<(u64, u32, u32)>,
+    }
+
+    impl Producer {
+        fn new() -> Self {
+            Self {
+                cpu: Dispatcher {
+                    rendered: AtomicBool::new(false),
+                    state: Mutex::new(State::new()),
+                },
+                delivered: Vec::new(),
+            }
+        }
+
+        fn send(&mut self, source: u64, stage: u32, timestamp_qpc: u64, flags: u32) -> i32 {
+            unsafe extern "C" fn sink(user: *mut c_void, event: *const Event) {
+                let (delivered, event) =
+                    unsafe { (&mut *user.cast::<Vec<(u64, u32, u32)>>(), &*event) };
+                delivered.push((event.source_frame_id, event.stage, event.flags));
+            }
+            let event = Event {
+                struct_size: EVENT_SIZE,
+                stage,
+                session_id: 3,
+                source_frame_id: source,
+                timestamp_qpc,
+                qpc_frequency: 1000,
+                event_version: RSF_GAME_CPU_EVENT_VERSION,
+                flags: KEYED | flags,
+                ..EMPTY_EVENT
+            };
+            let user = ptr::from_mut(&mut self.delivered).cast();
+            self.cpu.dispatch(&event, Some(sink), user)
+        }
+
+        fn ends(&self, source: u64) -> Vec<u32> {
+            let ends = self.delivered.iter();
+            ends.filter(|end| (end.0, end.1) == (source, FRAME_END))
+                .map(|end| end.2 & (DERIVED | RENDER_SKIPPED))
+                .collect()
+        }
+    }
+
+    // A producer ahead of its render thread: the next begin closes a source whose rendering is
+    // still to come. That the source is then dropped is news, once.
+    #[test]
+    fn a_skipped_source_is_ended_again_after_its_derived_end() {
+        let mut producer = Producer::new();
+        for (stage, at) in [
+            (FRAME_BEGIN, 10),
+            (SIMULATION_BEGIN, 11),
+            (INPUT_SAMPLE, 12),
+            (SIMULATION_END, 13),
+        ] {
+            assert_eq!(producer.send(1, stage, at, 0), 1);
+        }
+        assert_eq!(producer.send(2, FRAME_BEGIN, 20, 0), 1);
+        assert_eq!(producer.ends(1), [DERIVED]);
+        assert_eq!(producer.send(1, FRAME_END, 30, 0), 0, "nothing new");
+        assert_eq!(producer.send(1, FRAME_END, 31, RENDER_SKIPPED), 1);
+        assert_eq!(producer.send(1, FRAME_END, 32, RENDER_SKIPPED), 0);
+        assert_eq!(producer.ends(1), [DERIVED, RENDER_SKIPPED]);
+        let record = producer.cpu.read(3, 1).unwrap();
+        assert_eq!((record.ended, record.failed, record.flags), (1, 0, KEYED));
+    }
+
+    #[test]
+    fn a_refused_source_still_ends_at_the_sink() {
+        let mut producer = Producer::new();
+        assert_eq!(producer.send(1, FRAME_BEGIN, 10, 0), 1);
+        assert_eq!(producer.send(1, SIMULATION_BEGIN, 12, 0), 1);
+        // An input dated before the simulation it is reported in.
+        assert_eq!(producer.send(1, INPUT_SAMPLE, 11, 0), 0);
+        assert_eq!(producer.send(1, SIMULATION_END, 13, 0), 0);
+        assert!(producer.ends(1).is_empty());
+        assert_eq!(producer.send(1, FRAME_END, 14, RENDER_SKIPPED), 0);
+        assert_eq!(producer.send(1, FRAME_END, 15, RENDER_SKIPPED), 0);
+        assert_eq!(producer.ends(1), [RENDER_SKIPPED]);
+        assert_eq!(producer.cpu.read(3, 1).unwrap().failed, 1);
+    }
 }
 
 /// Validates and records a CPU fact, then delivers it to the supplied sink, or to the

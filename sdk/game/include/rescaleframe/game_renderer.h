@@ -249,7 +249,8 @@ typedef void (*rsf_game_render_pass_fn)(void* user, void* native_command_list,
 #define RSF_GAME_CPU_INPUT_SUBSTITUTE 2u
 /* INPUT_EVENT with a delivered/dequeued message ID; source 0 means no engine frame owns it yet. */
 #define RSF_GAME_CPU_WINDOW_MESSAGE 4u
-/* FRAME_END: the engine did not render/present this source (for example an inactive update). */
+/* FRAME_END: the engine did not render/present this source (for example an inactive update). Also
+   taken for a source that the next FRAME_BEGIN has closed already: it gives its token back. */
 #define RSF_GAME_CPU_RENDER_SKIPPED 8u
 /* Received kind without an engine source yet; the core may associate it within its bounded window. */
 #define RSF_GAME_CPU_INPUT_UNFRAMED 16u

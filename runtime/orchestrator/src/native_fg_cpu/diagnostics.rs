@@ -234,6 +234,7 @@ pub(crate) enum Failure {
     RenderProvider,
     RenderOwner,
     PresentWithoutSubmission,
+    FrameToken,
 }
 
 impl Failure {
@@ -252,6 +253,7 @@ impl Failure {
             Self::RenderProvider => "render-provider",
             Self::RenderOwner => "render-owner",
             Self::PresentWithoutSubmission => "present-without-submission",
+            Self::FrameToken => "frame-token",
         }
     }
 }

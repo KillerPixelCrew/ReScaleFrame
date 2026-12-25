@@ -456,9 +456,14 @@ unsafe extern "C" fn configure(pointer: Handle, options: *const Options) -> i32 
     if options.mode != RSF_FG_OFF && before.status.low_latency_available == 0 {
         return NOT_SUPPORTED;
     }
-    let latency = reflex(host, mode, options.frame_limit_us);
-    if latency != OK {
-        return latency;
+    // Reflex options wait for no sleeper: while the next CPU source sleeps they are refused and
+    // tried again at the next Present. Generation alone needs none of that, and a host that is
+    // held back most of the time would hardly ever be switched on.
+    if !reflex_matches {
+        let latency = reflex(host, mode, options.frame_limit_us);
+        if latency != OK {
+            return latency;
+        }
     }
     // Record the accepted latency change even if generation refuses the request.
     // The next call compares against the live host before taking the equality fast path.

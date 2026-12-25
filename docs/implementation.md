@@ -1,5 +1,19 @@
 # Implementation tracker
 
+## Every source gives its latency token back, 25 December 2026
+
+A D3D12 host whose ticks run ahead of its render thread had `missing=cpu-unpaced` on every Present, with
+DLSS and with FSR. The Streamline host has six tokens, and a source keeps one until its Present or its
+abort. Two kinds of ends never reached the owner that aborts: the `RENDER_SKIPPED` end of a source that the
+next `FRAME_BEGIN` had closed by itself, and the end of a source whose facts were refused. Six dropped
+sources, as a loading screen has them in its first moments, and no later source got a token, a sleep or a
+marker. `native_cpu.rs` delivers both ends now (unit tests, `native_fg_cpu_contract`).
+
+With it: a refused token is logged once (`Native failure stage=frame-token`), such a source is
+`missing=cpu-failed` and not `cpu-unpaced`, `rsf_fg12_missing` hands the missing fact to the host, and
+DLSS-G is switched on or off without touching Reflex options that already stand, which are refused while
+the next source sleeps. Written and read, not compiled or run when this entry was made.
+
 ## Frame generation on Direct3D 12 by its maker, 25 December 2026
 
 A native D3D12 host that owns its swapchain creation needed the presentation bridge's own functions,
