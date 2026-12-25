@@ -1342,6 +1342,14 @@ impl Owner {
         ));
     }
 
+    /// One Present after a switch is over; only the first few leave receipts.
+    fn receipt_done(&self) {
+        let frames = self.post_switch_frames.load(Ordering::Relaxed);
+        if frames != 0 {
+            self.post_switch_frames.store(frames - 1, Ordering::Relaxed);
+        }
+    }
+
     fn generation_setup(&self, backend: u32) -> rsf_generation_setup {
         let setup = settings();
         let facts = self.facts();
@@ -2570,6 +2578,7 @@ impl Owner {
             }
             self.notify_presented(&mut event, result);
             drop(physical);
+            self.receipt_done();
             if !failed(result) && switching {
                 let available = self.application_frame_complete(slot.load(Ordering::Relaxed));
                 if failed(available) {
@@ -2678,10 +2687,7 @@ impl Owner {
         self.receipt("application-complete", result);
         self.notify_presented(&mut event, result);
         drop(physical);
-        let frames = self.post_switch_frames.load(Ordering::Relaxed);
-        if frames != 0 {
-            self.post_switch_frames.store(frames - 1, Ordering::Relaxed);
-        }
+        self.receipt_done();
         if debug && !failed(result) {
             ticks[5] = crate::now_qpc();
             self.trace_pacing(&ticks, index, sync, physical_flags);
