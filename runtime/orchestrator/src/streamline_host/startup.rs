@@ -168,7 +168,7 @@ pub(super) unsafe fn create_host(setup: &Setup, graphics: [Handle; 2]) -> Result
         pcl_state: None,
         mfg: mfg_state::rsf_core_mfg_create(),
         borrowers: AtomicU32::new(0),
-        generation_loaded: AtomicBool::new(true),
+        generation_loaded: AtomicBool::new(false),
         frames: Mutex::new(Frames::new(0)),
         common_present: Mutex::new(None),
         reflex: Mutex::new(()),
@@ -339,8 +339,46 @@ unsafe fn lookup<T: Copy>(host: &Host, id: u32, name: &CStr) -> Option<T> {
     }
 }
 
+// Streamline sl_result.h, sl::Result::eErrorFeatureMissing. A requested
+// plugin may have been rejected while the other features initialized.
+const FEATURE_MISSING: i32 = 31;
+
+fn initial_generation_state(result: i32, loaded: bool) -> Option<bool> {
+    match result {
+        sdk::OK => Some(loaded),
+        FEATURE_MISSING => Some(false),
+        _ => None,
+    }
+}
+
+fn generation_at_start(host: &Host) -> bool {
+    if !host.features.contains(DLSS_G) {
+        return false;
+    }
+    type IsLoaded = unsafe extern "C-unwind" fn(u32, *mut bool) -> i32;
+    let state = host.module.symbol(c"slIsFeatureLoaded").and_then(|entry| {
+        // SAFETY: the host retains the interposer. The second argument of
+        // slIsFeatureLoaded is a writable C++ bool reference for this call.
+        let query: IsLoaded = unsafe { sdk_api::function(entry as *const () as Handle) }?;
+        let mut loaded = false;
+        let result = unsafe { query(DLSS_G, &mut loaded) };
+        initial_generation_state(result, loaded)
+    });
+    // Keep the original requested-plugin behavior on an indeterminate query.
+    // A real unload failure must still be reported by the presentation bridge.
+    let message = match state {
+        Some(true) => c"Streamline startup: DLSS-G loaded",
+        Some(false) => c"Streamline startup: DLSS-G absent or unloaded",
+        None => c"Streamline startup: DLSS-G state unknown, retaining requested state",
+    };
+    unsafe { streamline_log::emit(LOG_SLOT, true, message.as_ptr()) };
+    state.unwrap_or(true)
+}
+
 unsafe fn resolve_features(host: &mut Host) {
-    if host.features.contains(DLSS_G) {
+    let loaded = generation_at_start(host);
+    *host.generation_loaded.get_mut() = loaded;
+    if loaded {
         let generation = unsafe {
             Generation {
                 get_state: lookup(host, DLSS_G, c"slDLSSGGetState"),
@@ -361,7 +399,7 @@ unsafe fn resolve_features(host: &mut Host) {
         host.pcl_state = lookup(host, PCL, c"slPCLGetState");
         host.pcl_options = lookup(host, PCL, c"slPCLSetOptions");
     }
-    if host.features.contains(DLSS_G) {
+    if loaded {
         unsafe { prepare_mfg(host) };
     }
     let mut pcl_message = 0;
@@ -436,5 +474,18 @@ pub(super) unsafe fn prepare_mfg(host: &Host) {
                 host.log_user,
             )
         };
+    }
+}
+
+#[cfg(test)]
+mod generation_state_tests {
+    use super::*;
+
+    #[test]
+    fn initial_state_distinguishes_missing_from_query_failure() {
+        assert_eq!(initial_generation_state(sdk::OK, true), Some(true));
+        assert_eq!(initial_generation_state(sdk::OK, false), Some(false));
+        assert_eq!(initial_generation_state(FEATURE_MISSING, true), Some(false));
+        assert_eq!(initial_generation_state(-1, false), None);
     }
 }
