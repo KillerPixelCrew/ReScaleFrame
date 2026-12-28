@@ -36,10 +36,10 @@ int main(void)
     changed = setup; changed.struct_size = offsetof(rsf_sr12_setup, output_unordered) - sizeof(void*);
     CHECK(refused(&changed, &placeholder, RSF_BACKEND_ERROR_INVALID_ARGUMENT));
     /* Spatial (FSR1) is a served backend and is admitted past this check, so it is not used here:
-       admission would reach the placeholder device. Auto and anything past it are refused. */
+       admission would reach the placeholder device. Auto and numbers past the last backend are refused. */
     changed = setup; changed.backend = RSF_SR_AUTO;
     CHECK(refused(&changed, &placeholder, RSF_BACKEND_ERROR_INVALID_ARGUMENT));
-    changed = setup; changed.backend = RSF_SR_AUTO + 1;
+    changed = setup; changed.backend = RSF_SR_STUAA + 1;
     CHECK(refused(&changed, &placeholder, RSF_BACKEND_ERROR_INVALID_ARGUMENT));
     changed = setup; changed.quality = 6;
     CHECK(refused(&changed, &placeholder, RSF_BACKEND_ERROR_INVALID_ARGUMENT));
