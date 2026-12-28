@@ -429,6 +429,11 @@ pub(crate) unsafe fn bridge_sharpness(owner: Handle, amount: f32) -> i32 {
     0
 }
 
+pub(crate) unsafe fn bridge_exposure(_: Handle, _: Handle) -> i32 {
+    with(|c| check!(c, false)); // No scenario here hands an exposure in.
+    0
+}
+
 pub(crate) unsafe fn bridge_evaluate(owner: Handle, frame: *const BridgeFrame) -> i32 {
     let frame = unsafe { *frame };
     with(|c| {

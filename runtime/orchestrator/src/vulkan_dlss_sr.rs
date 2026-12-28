@@ -23,6 +23,7 @@ use crate::vulkan_sr::{
     GENERAL, History, R32_FLOAT, RG16_FLOAT, RGBA16_FLOAT, SAMPLED_USAGE, SHADER_READ,
     STORAGE_USAGE, TRANSFER_DST_USAGE, TRANSFER_SRC_USAGE,
 };
+use crate::vulkan_sr_inputs::{EngineInputs, Range};
 use crate::vulkan_streamline_camera::{camera_constants, rsf_slvk_sdk_header};
 use rsf_game_sys::rsf_frame_record;
 use std::ffi::c_void;
@@ -36,6 +37,8 @@ pub(crate) struct Images {
     pub(crate) depth: rsf_vkfg_image,
     pub(crate) motion: rsf_vkfg_image,
     pub(crate) bias: rsf_vkfg_image,
+    /// The host's, for a context that works by it.
+    pub(crate) exposure: rsf_vkfg_image,
     pub(crate) output: rsf_vkfg_image,
 }
 
@@ -57,6 +60,9 @@ pub(crate) struct Init {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) options: *const rsf_vkdlss_options,
+    /// The range of dynamic sizes, zero where the SDK names none.
+    pub(crate) minimum: [u32; 2],
+    pub(crate) maximum: [u32; 2],
 }
 
 /// The owner's Streamline, device, image, sharpening and capture leaves: `leaves::NATIVE` in
@@ -144,6 +150,7 @@ pub(super) struct Owner {
     history: History,
     preset: u32,
     resources: bool,
+    external_exposure: bool,
 }
 
 impl Drop for Owner {
@@ -158,6 +165,7 @@ impl Drop for Owner {
             &mut self.images.motion,
             &mut self.images.output,
             &mut self.images.bias,
+            &mut self.images.exposure,
         ] {
             // A refused create allocated nothing; only images it holds are released.
             if image.image != 0 || image.memory != 0 || image.view != 0 {
@@ -190,6 +198,20 @@ impl Owner {
             {
                 return false;
             }
+        }
+        if self.external_exposure
+            && unsafe {
+                allocate(
+                    self.native,
+                    &mut self.images.exposure,
+                    1,
+                    1,
+                    R32_FLOAT,
+                    INPUT_USAGE,
+                )
+            } == 0
+        {
+            return false;
         }
         unsafe {
             allocate(
@@ -259,7 +281,8 @@ unsafe extern "C" fn evaluate(_: *mut c_void, token: usize, user: *mut c_void) -
         return result;
     }
     let mut evaluate_options = options(owner.mode, record.output_width, record.output_height);
-    evaluate_options.auto_exposure = 1;
+    // Without the host's exposure Streamline has DLSS measure one.
+    evaluate_options.auto_exposure = u8::from(!owner.external_exposure);
     evaluate_options.pre_exposure = input.pre_exposure;
     evaluate_options.presets = [owner.preset; 6];
     let result = unsafe { (platform.options)(native, &evaluate_options) };
@@ -280,6 +303,10 @@ unsafe extern "C" fn evaluate(_: *mut c_void, token: usize, user: *mut c_void) -
     if input.bias_current_color.image != 0 {
         dispatch.stage(*commands, &input.bias_current_color, &images.bias, true);
         images.bias.initialized = 1;
+    }
+    if owner.external_exposure {
+        dispatch.stage(*commands, &input.exposure, &images.exposure, false);
+        images.exposure.initialized = 1;
     }
     if images.output.initialized == 0 {
         dispatch.initialize_output(*commands, &images.output);
@@ -312,6 +339,17 @@ unsafe extern "C" fn evaluate(_: *mut c_void, token: usize, user: *mut c_void) -
             },
             29,
         ),
+        Tag {
+            image: if owner.external_exposure {
+                &images.exposure
+            } else {
+                ptr::null()
+            },
+            kind: 13,
+            layout: SHADER_READ,
+            width: 1,
+            height: 1,
+        },
     ];
     let result = unsafe { (platform.tag)(native, token, *commands, tags.as_ptr()) };
     if result != 0 {
@@ -369,6 +407,7 @@ impl Owner {
     pub(super) fn begin(
         platform: &'static Platform,
         setup: &rsf_srvk_setup,
+        extent: &mut EngineInputs,
     ) -> Result<Box<Self>, i32> {
         let mode = *SDK_MODES
             .get(setup.quality as usize)
@@ -384,6 +423,7 @@ impl Owner {
             history: History::default(),
             preset: 0,
             resources: false,
+            external_exposure: extent.external_exposure,
         });
         if raw.is_null() {
             return Err(INIT_FAILED);
@@ -402,14 +442,17 @@ impl Owner {
             width: 0,
             height: 0,
             options: &request,
+            minimum: [0; 2],
+            maximum: [0; 2],
         };
         let call = slvk_call(None, platform.initialize, ptr::from_mut(&mut init).cast());
         let result = unsafe { (platform.invoke)(&call) };
         if result != 0 {
             return Err(result);
         }
-        owner.width = init.width;
-        owner.height = init.height;
+        // Streamline makes the network for its plan and evaluates the extent of the colour's tag.
+        let range = Range::of([init.width, init.height], init.minimum, init.maximum);
+        [owner.width, owner.height] = extent.settle("DLSS", range)?;
         Ok(owner)
     }
 
@@ -430,8 +473,9 @@ impl Owner {
     pub(super) fn create(
         platform: &'static Platform,
         setup: &rsf_srvk_setup,
+        extent: &mut EngineInputs,
     ) -> Result<Box<Self>, i32> {
-        Self::begin(platform, setup)?.finish(setup)
+        Self::begin(platform, setup, extent)?.finish(setup)
     }
 
     pub(super) fn plan(&self) -> [u32; 2] {

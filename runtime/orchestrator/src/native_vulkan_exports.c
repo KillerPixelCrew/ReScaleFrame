@@ -86,6 +86,7 @@ RSF_EXPORT(rsf_fgvk_destroy)
 
 /* vulkan_sr.rs */
 RSF_EXPORT(rsf_srvk_create)
+RSF_EXPORT(rsf_srvk_create_inputs)
 RSF_EXPORT(rsf_srvk_plan)
 RSF_EXPORT(rsf_srvk_evaluate)
 RSF_EXPORT(rsf_srvk_retire_commands)
@@ -95,6 +96,7 @@ RSF_EXPORT(rsf_srvk_spatial_fallback)
 
 /* vulkan_sr_split.rs */
 RSF_EXPORT(rsf_srvk_fsr4_create)
+RSF_EXPORT(rsf_srvk_fsr4_create_inputs)
 RSF_EXPORT(rsf_srvk_fsr4_plan)
 RSF_EXPORT(rsf_srvk_fsr4_evaluate)
 RSF_EXPORT(rsf_srvk_fsr4_destroy)

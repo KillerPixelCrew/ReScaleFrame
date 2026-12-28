@@ -409,12 +409,15 @@ impl Capsule {
         const COMMON: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COMMON;
         const READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         const WRITE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        let resources = [
+        let mut resources = vec![
             (frame.color, READ),
             (frame.depth, READ),
             (frame.motion, READ),
             (frame.output, WRITE),
         ];
+        if !frame.exposure.is_null() {
+            resources.push((frame.exposure, READ));
+        }
         for (image, state) in &resources {
             dx12::transition(list, unsafe { dx12::borrow(image) }, COMMON, *state);
         }
@@ -428,6 +431,9 @@ impl Capsule {
             desc.depth = ffx_resource::describe(frame.depth, COMPUTE_READ);
             desc.motionVectors = ffx_resource::describe(frame.motion, COMPUTE_READ);
             desc.output = ffx_resource::describe(frame.output, UNORDERED_ACCESS);
+            if !frame.exposure.is_null() {
+                desc.exposure = ffx_resource::describe(frame.exposure, COMPUTE_READ);
+            }
         }
         let code = unsafe { dispatch(&mut self.effect, &raw const desc.header) } as i32;
         if code != 0 {
@@ -621,4 +627,9 @@ unsafe extern "C" fn RsfFsr4BridgeEvaluate(value: *mut Session, frame: *const Br
 #[unsafe(no_mangle)]
 unsafe extern "C" fn RsfFsr4BridgeSharpness(value: *mut Session, amount: f32) -> i32 {
     unsafe { super::sharpness(value, amount) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn RsfFsr4BridgeExposure(value: *mut Session, resource: Handle) -> i32 {
+    unsafe { super::exposure(value, resource) }
 }

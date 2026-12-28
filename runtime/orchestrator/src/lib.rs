@@ -416,6 +416,8 @@ mod vulkan_sharpening;
 #[cfg(windows)]
 mod vulkan_sr;
 #[cfg(windows)]
+mod vulkan_sr_inputs;
+#[cfg(windows)]
 mod vulkan_sr_session;
 #[cfg(windows)]
 mod vulkan_sr_split;

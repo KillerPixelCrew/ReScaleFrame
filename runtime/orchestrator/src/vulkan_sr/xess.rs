@@ -36,6 +36,7 @@ const XESS_UNSUPPORTED_DRIVER: i32 = -2;
 const XESS_NOT_IMPLEMENTED: i32 = -7;
 const XESS_UNSUPPORTED: i32 = -10;
 const XESS_INVERTED_DEPTH: u32 = 1 << 1;
+const XESS_EXPOSURE_TEXTURE: u32 = 1 << 2;
 const XESS_JITTERED_MV: u32 = 1 << 7;
 const XESS_AUTOEXPOSURE: u32 = 1 << 8;
 // RSF quality 0..5: native AA, quality, balanced, performance, ultra performance, ultra quality.
@@ -337,6 +338,9 @@ pub(super) struct XessOwner {
     color: OwnedImage,
     depth: OwnedImage,
     motion: OwnedImage,
+    // The host's, for a context that works by it.
+    exposure: OwnedImage,
+    external_exposure: bool,
     output: OwnedImage,
     // Dropped after the native owner, which copied this SDK's entry points.
     _library: Arc<Library>,
@@ -346,6 +350,7 @@ impl XessOwner {
     pub(super) unsafe fn create(
         ops: &'static XessOps,
         setup: &Setup,
+        extent: &mut EngineInputs,
     ) -> Result<Box<Self>, CreateError<Box<Self>>> {
         let library = session().clone().ok_or(NOT_READY)?;
         let mut native = ptr::null_mut();
@@ -370,10 +375,12 @@ impl XessOwner {
             color: OwnedImage::default(),
             depth: OwnedImage::default(),
             motion: OwnedImage::default(),
+            exposure: OwnedImage::default(),
+            external_exposure: extent.external_exposure,
             output: OwnedImage::default(),
             _library: library,
         });
-        match unsafe { owner.initialize(output) } {
+        match unsafe { owner.initialize(output, extent) } {
             Ok(()) => Ok(owner),
             Err(status) => {
                 let cleanup = (owner.destroy_context() != 0).then_some(owner);
@@ -382,7 +389,11 @@ impl XessOwner {
         }
     }
 
-    unsafe fn initialize(&mut self, output: [u32; 2]) -> Result<(), i32> {
+    unsafe fn initialize(
+        &mut self,
+        output: [u32; 2],
+        extent: &mut EngineInputs,
+    ) -> Result<(), i32> {
         let (ops, native, setup) = (self.ops, self.native, self.setup);
         // A refused creation can leave a partial context for the cleanup leaf.
         sdk(unsafe { (ops.create_context)(native, &setup) }, INIT_FAILED)?;
@@ -392,8 +403,11 @@ impl XessOwner {
                 y: output[1],
             },
             qualitySetting: XESS_QUALITY[setup.quality as usize],
-            initFlags: XESS_AUTOEXPOSURE
-                | (setup.depth_inverted * XESS_INVERTED_DEPTH)
+            initFlags: if self.external_exposure {
+                XESS_EXPOSURE_TEXTURE
+            } else {
+                XESS_AUTOEXPOSURE
+            } | (setup.depth_inverted * XESS_INVERTED_DEPTH)
                 | (setup.motion_jittered * XESS_JITTERED_MV),
             ..Default::default()
         };
@@ -409,6 +423,7 @@ impl XessOwner {
         {
             return Err(INIT_FAILED);
         }
+        let plan = extent.settle("XeSS", Range::of(plan, minimum, maximum))?;
         (self.plan, self.minimum, self.maximum) = (plan, minimum, maximum);
         succeeded(unsafe { (ops.bind_device)(native, &setup) })?;
         let mut version = xess_version_t::default();
@@ -433,6 +448,19 @@ impl XessOwner {
         ] {
             ensure_image(ops.images, image_user, image, extent, format, usage, true)
                 .map_err(|_| INIT_FAILED)?;
+        }
+        if self.external_exposure {
+            let exposure = &mut self.exposure;
+            ensure_image(
+                ops.images,
+                image_user,
+                exposure,
+                [1; 2],
+                R32_FLOAT,
+                INPUT_USAGE,
+                true,
+            )
+            .map_err(|_| INIT_FAILED)?;
         }
         Ok(())
     }
@@ -499,7 +527,11 @@ impl XessOwner {
             (&frame.color, &mut self.color),
             (&frame.depth, &mut self.depth),
             (&frame.motion, &mut self.motion),
-        ] {
+            (&frame.exposure, &mut self.exposure),
+        ]
+        .into_iter()
+        .take(if self.external_exposure { 4 } else { 3 })
+        {
             unsafe {
                 record_shader_read_copy(
                     ops.barrier,
@@ -530,6 +562,11 @@ impl XessOwner {
             colorTexture: texture(&self.color),
             depthTexture: texture(&self.depth),
             velocityTexture: texture(&self.motion),
+            exposureScaleTexture: if self.external_exposure {
+                texture(&self.exposure)
+            } else {
+                Default::default()
+            },
             outputTexture: texture(&self.output),
             jitterOffsetX: record.camera.jitter_pixels[0],
             jitterOffsetY: record.camera.jitter_pixels[1],
@@ -611,6 +648,7 @@ impl Drop for XessOwner {
                 &mut self.color,
                 &mut self.depth,
                 &mut self.motion,
+                &mut self.exposure,
                 &mut self.output,
             ] {
                 release_image(ops.images, image_user, image);

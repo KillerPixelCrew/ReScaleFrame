@@ -41,6 +41,9 @@ extern "C" {
    borrowed only during create. Failed cleanup can retain *owner on failure:
    keep it for destroy; plan/evaluate are invalid until create succeeds. */
 RSF_RUNTIME_API int32_t rsf_srvk_fsr4_create(const rsf_srvk_setup*, const rsf_fsr4vk_handoff*, rsf_fsr4vk** owner);
+/* As rsf_srvk_fsr4_create with what the engine fixes (rsf_srvk_create_inputs). */
+RSF_RUNTIME_API int32_t rsf_srvk_fsr4_create_inputs(const rsf_srvk_setup*, rsf_srvk_engine_inputs*,
+    const rsf_fsr4vk_handoff*, rsf_fsr4vk** owner);
 RSF_RUNTIME_API int32_t rsf_srvk_fsr4_plan(const rsf_fsr4vk*, uint32_t* width, uint32_t* height);
 /* One stable view/session per owner, strictly increasing frame IDs. Drain and
    recreate for a new size, quality or view. Images are single-sample, level-zero,

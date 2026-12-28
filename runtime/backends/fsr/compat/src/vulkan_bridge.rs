@@ -55,6 +55,8 @@ const SHARED_FENCE: u32 = 1 << 5;
 const DEPTH_INVERTED: u32 = 1 << 0;
 const DEPTH_INFINITE: u32 = 1 << 1;
 const MOTION_JITTERED: u32 = 1 << 2;
+/// The host hands its exposure in (`exposure`); without it the provider measures one.
+const EXTERNAL_EXPOSURE: u32 = 1 << 3;
 
 // DXGI_FORMAT values the public frame accepts.
 const RGBA16_FLOAT: u32 = DXGI_FORMAT_R16G16B16A16_FLOAT.0 as u32;
@@ -123,6 +125,8 @@ struct Dispatch {
     depth: Handle,
     motion: Handle,
     output: Handle,
+    /// Null where the provider measures the exposure. The session fills it in.
+    exposure: Handle,
     render_width: u32,
     render_height: u32,
     output_width: u32,
@@ -218,6 +222,9 @@ pub struct Session {
     depth_infinite: bool,
     compatibility: bool,
     sharpness: f32,
+    external_exposure: bool,
+    // Borrowed from the host, which keeps it until the bridge is prepared for its end.
+    exposure: Handle,
     // Local completion-fence values: the latest submission and each allocator's.
     completion: u64,
     allocator_values: [u64; SLOTS],
@@ -241,6 +248,8 @@ impl Session {
             depth_infinite: false,
             compatibility: false,
             sharpness: 0.0,
+            external_exposure: false,
+            exposure: ptr::null_mut(),
             completion: 0,
             allocator_values: [0; SLOTS],
             next_allocator: 0,
@@ -330,6 +339,7 @@ impl Session {
         self.max_render = [request.render_width, request.render_height];
         self.max_output = [request.output_width, request.output_height];
         self.depth_infinite = request.flags & DEPTH_INFINITE != 0;
+        self.external_exposure = request.flags & EXTERNAL_EXPOSURE != 0;
         self.native.create_commands()
     }
 
@@ -469,6 +479,7 @@ impl Session {
             || dispatch.output.is_null()
             || ready == 0
             || done == 0
+            || (self.external_exposure && self.exposure.is_null())
             || !self.has(SHARED_FENCE)
         {
             return FAILED;
@@ -484,6 +495,7 @@ impl Session {
         }
         dispatch.slot = slot as u32;
         dispatch.sharpness = self.sharpness;
+        dispatch.exposure = self.exposure;
         let code = self.native.record(&dispatch);
         if code != 0 {
             return code;
@@ -564,15 +576,21 @@ impl Session {
             return FAILED;
         }
         let output = self.max_output;
-        let images = [
+        let exposure = self
+            .external_exposure
+            .then_some(([1; 2], DXGI_FORMAT_R32_FLOAT, false));
+        let images: Vec<Handle> = [
             (render, DXGI_FORMAT_R16G16B16A16_FLOAT, false),
             (render, DXGI_FORMAT_R32_FLOAT, false),
             (render, DXGI_FORMAT_R16G16_FLOAT, false),
             (output, DXGI_FORMAT_R16G16B16A16_FLOAT, true),
         ]
+        .into_iter()
+        .chain(exposure)
         .map(|([width, height], format, writable)| {
             self.native.create_blank(width, height, format, writable)
-        });
+        })
+        .collect();
         let result = if images.iter().any(|image| image.is_null()) {
             FAILED
         } else {
@@ -586,11 +604,10 @@ impl Session {
         result
     }
 
-    fn dispatch_blank(
-        &mut self,
-        [color, depth, motion, output]: &[Handle; 4],
-        render: [u32; 2],
-    ) -> i32 {
+    fn dispatch_blank(&mut self, images: &[Handle], render: [u32; 2]) -> i32 {
+        let [color, depth, motion, output, exposure @ ..] = images else {
+            return FAILED;
+        };
         let Some(completed) = next_local_completion(self.completion) else {
             return UNEXPECTED;
         };
@@ -606,6 +623,7 @@ impl Session {
             depth: *depth,
             motion: *motion,
             output: *output,
+            exposure: exposure.first().copied().unwrap_or(ptr::null_mut()),
             render_width: render[0],
             render_height: render[1],
             output_width,
@@ -692,7 +710,7 @@ pub unsafe fn create_public(setup: *const BridgeCreate, output: *mut *mut Sessio
     }
     let setup = unsafe { &*setup };
     if !unsafe { absolute_wide_path(setup.runtime_directory, 32767) }
-        || setup.reserved != 0
+        || setup.external_exposure > 1
         || setup.depth_inverted > 1
         || setup.depth_infinite > 1
         || setup.motion_jittered > 1
@@ -708,6 +726,9 @@ pub unsafe fn create_public(setup: *const BridgeCreate, output: *mut *mut Sessio
     }
     if setup.motion_jittered != 0 {
         flags |= MOTION_JITTERED;
+    }
+    if setup.external_exposure != 0 {
+        flags |= EXTERNAL_EXPOSURE;
     }
     let request = Request {
         luid: setup.adapter_luid,
@@ -752,6 +773,27 @@ pub unsafe fn sharpness(session: *mut Session, amount: f32) -> i32 {
         return INVALID_ARGUMENT;
     }
     session.sharpness = amount;
+    0
+}
+
+/// Names the image that holds the host's exposure in every later frame: 1x1, R32_FLOAT, in COMMON
+/// between frames like the others. Only for a bridge created with `external_exposure`.
+///
+/// # Safety
+/// A non-null `session` must be a live bridge, and `resource` null or a resource of its device that
+/// outlives its use.
+pub unsafe fn exposure(session: *mut Session, resource: Handle) -> i32 {
+    let Some(session) = (unsafe { session.as_mut() }) else {
+        return INVALID_ARGUMENT;
+    };
+    if !session.external_exposure || resource.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    let image = native::describe(resource);
+    if (image.width, image.height, image.format) != (1, 1, R32_FLOAT) {
+        return INVALID_ARGUMENT;
+    }
+    session.exposure = resource;
     0
 }
 
@@ -855,6 +897,7 @@ unsafe fn evaluate_legacy(session: *mut Session, frame: *const LegacyFrame) -> i
         depth: frame.depth,
         motion: frame.motion,
         output: frame.output,
+        exposure: ptr::null_mut(),
         render_width: frame.render_width,
         render_height: frame.render_height,
         output_width: frame.display_width,
@@ -900,6 +943,7 @@ pub unsafe fn evaluate(session: *mut Session, frame: *const BridgeFrame) -> i32 
         depth: frame.depth,
         motion: frame.motion,
         output: frame.output,
+        exposure: ptr::null_mut(),
         render_width: frame.render_width,
         render_height: frame.render_height,
         output_width: frame.output_width,
@@ -1091,6 +1135,7 @@ mod tests {
     fn null_bridges_and_vendor_policy() {
         unsafe {
             assert_eq!(sharpness(ptr::null_mut(), 0.5), INVALID_ARGUMENT);
+            assert_eq!(exposure(ptr::null_mut(), ptr::null_mut()), INVALID_ARGUMENT);
             assert_eq!(wait_idle(ptr::null_mut()), 0);
             assert_eq!(prepare_destroy(ptr::null_mut()), 0);
             assert_eq!(destroy(ptr::null_mut()), 0);

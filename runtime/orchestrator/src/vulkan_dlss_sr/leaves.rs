@@ -41,7 +41,7 @@ const SR_DLSS: u32 = 1;
 const COMMAND_RETIREMENT: u32 = 1;
 // Viewport zero belongs to DLSS-G. A staged SR owner must never free the serving viewport.
 static NEXT_VIEWPORT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
-const TAGS: usize = 5;
+const TAGS: usize = 6;
 
 #[derive(Default)]
 struct Sdk {
@@ -161,6 +161,8 @@ unsafe extern "C" fn rsf_core_vkdlss_sdk_initialize(
     }
     init.width = plan.width;
     init.height = plan.height;
+    init.minimum = [plan.min_width, plan.min_height];
+    init.maximum = [plan.max_width, plan.max_height];
     OK
 }
 

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 use super::{
-    Context, DEPTH_INFINITE, DEPTH_INVERTED, Dispatch, FAILED, Handle, MAX_VERSIONS,
-    MOTION_JITTERED, Version, ffx_version,
+    Context, DEPTH_INFINITE, DEPTH_INVERTED, Dispatch, EXTERNAL_EXPOSURE, FAILED, Handle,
+    MAX_VERSIONS, MOTION_JITTERED, Version, ffx_version,
 };
 use crate::ffx_abi::*;
 use core::ptr;
@@ -119,7 +119,10 @@ pub(super) unsafe fn create(
     setup: &Context,
 ) -> i32 {
     let Some(create) = create else { return FAILED };
-    let mut flags = FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
+    let mut flags = FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE;
+    if setup.flags & EXTERNAL_EXPOSURE == 0 {
+        flags |= FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
+    }
     if setup.flags & DEPTH_INVERTED != 0 {
         flags |= FFX_UPSCALE_ENABLE_DEPTH_INVERTED;
     }

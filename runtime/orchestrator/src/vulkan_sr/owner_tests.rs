@@ -31,6 +31,8 @@ enum Call {
     DlssBias,
     DlssParameters(u32),
     DlssPublish,
+    /// The host's exposure reached the provider; for DLSS also its copy.
+    Exposure(u64),
     Retire(usize),
     Flush,
     Destroy,
@@ -142,6 +144,8 @@ unsafe extern "C" fn dlss_proc(_: Handle, name: *const c_char) -> rsf_vk_functio
         assert_eq!(extent.depth, 1);
         let call = if (extent.width, extent.height) == (128, 72) {
             Call::DlssPublish
+        } else if (extent.width, extent.height) == (1, 1) {
+            Call::Exposure(0)
         } else {
             assert_eq!((extent.width, extent.height), (64, 36));
             Call::DlssStage
@@ -203,6 +207,7 @@ static DLSS: rsf_vkdlss_platform = rsf_vkdlss_platform {
         assert_eq!((options.hdr, options.auto_exposure), (1, 0));
         init.width = 64;
         init.height = 36;
+        (init.minimum, init.maximum) = ([64, 36], [128, 72]);
         0
     })),
     prepare: leaf!(|_: Handle| -> i32 { 0 }),
@@ -255,8 +260,11 @@ static DLSS: rsf_vkdlss_platform = rsf_vkdlss_platform {
         |native: Handle, options: *const rsf_vkdlss_options| -> i32 {
             let options = unsafe { &*options };
             assert_eq!(options.mode, 3);
-            assert_eq!((options.hdr, options.auto_exposure), (1, 1));
+            assert_eq!(options.hdr, 1);
             assert_eq!(options.presets, [FAKE_DLSS_PRESET; 6]);
+            if options.auto_exposure == 0 {
+                unsafe { fake(native).calls.push(Call::Exposure(u64::MAX)) };
+            }
             unsafe {
                 fake(native)
                     .calls
@@ -266,9 +274,14 @@ static DLSS: rsf_vkdlss_platform = rsf_vkdlss_platform {
         }
     ),
     tag: leaf!(
-        |_: Handle, _: usize, _: Handle, tags: *const rsf_vkdlss_tag| -> i32 {
-            let tags = unsafe { &*tags.cast::<[rsf_vkdlss_tag; 5]>() };
-            assert_eq!(tags.each_ref().map(|tag| tag.kind), [3, 0, 1, 4, 29]);
+        |native: Handle, _: usize, _: Handle, tags: *const rsf_vkdlss_tag| -> i32 {
+            let tags = unsafe { &*tags.cast::<[rsf_vkdlss_tag; 6]>() };
+            assert_eq!(tags.each_ref().map(|tag| tag.kind), [3, 0, 1, 4, 29, 13]);
+            if let Some(exposure) = unsafe { tags[5].image.as_ref() } {
+                assert_eq!((exposure.width, exposure.height), (1, 1));
+                assert_eq!((exposure.format, exposure.initialized), (R32_FLOAT, 1));
+                unsafe { fake(native).calls.push(Call::Exposure(exposure.image)) };
+            }
             assert_eq!(unsafe { (*tags[0].image).initialized }, 1);
             assert_eq!(unsafe { (*tags[3].image).initialized }, 1);
             assert_eq!(
@@ -466,6 +479,9 @@ pub(super) static PLATFORM: Platform = Platform {
         }),
         dispatch: leaf!(|handle: Handle, _: Handle, call: &FfxDispatch| -> i32 {
             let state = unsafe { fake(handle) };
+            if let Some(exposure) = call.exposure {
+                state.calls.push(Call::Exposure(exposure.image));
+            }
             state.calls.push(Call::Dispatch(
                 call.reset,
                 call.reactive.image,
@@ -592,7 +608,14 @@ fn ffx_owner_reuses_staging_and_only_publishes_an_accepted_output() {
     let setup = state.setup(RSF_SR_FSR3);
     let mut owner = ptr::null_mut();
     assert_eq!(
-        unsafe { rsf_core_srvk_create(Some(&PLATFORM), &setup, &mut owner) },
+        unsafe {
+            rsf_core_srvk_create(
+                Some(&PLATFORM),
+                &setup,
+                &mut EngineInputs::default(),
+                &mut owner,
+            )
+        },
         0
     );
     let owner = owner.cast();
@@ -703,7 +726,14 @@ fn ffx_creation_refusal_unwinds_partial_resources_and_native_aa_skips_the_query(
     setup.quality = 0;
     let mut owner = ptr::null_mut();
     assert_eq!(
-        unsafe { rsf_core_srvk_create(Some(&PLATFORM), &setup, &mut owner) },
+        unsafe {
+            rsf_core_srvk_create(
+                Some(&PLATFORM),
+                &setup,
+                &mut EngineInputs::default(),
+                &mut owner,
+            )
+        },
         INIT_FAILED
     );
     assert!(owner.is_null());
@@ -726,7 +756,14 @@ fn ffx_creation_refusal_unwinds_partial_resources_and_native_aa_skips_the_query(
     state.calls.clear();
     state.effective = 33;
     assert_eq!(
-        unsafe { rsf_core_srvk_create(Some(&PLATFORM), &setup, &mut owner) },
+        unsafe {
+            rsf_core_srvk_create(
+                Some(&PLATFORM),
+                &setup,
+                &mut EngineInputs::default(),
+                &mut owner,
+            )
+        },
         NOT_SUPPORTED
     );
     assert_eq!(
@@ -751,7 +788,14 @@ fn ffx_create_preserves_cleanup_owner_when_the_effect_refuses_rollback() {
     let setup = state.setup(RSF_SR_FSR3);
     let mut owner = ptr::null_mut();
     assert_eq!(
-        unsafe { rsf_core_srvk_create(Some(&PLATFORM), &setup, &mut owner) },
+        unsafe {
+            rsf_core_srvk_create(
+                Some(&PLATFORM),
+                &setup,
+                &mut EngineInputs::default(),
+                &mut owner,
+            )
+        },
         INIT_FAILED
     );
     assert!(!owner.is_null());
@@ -808,9 +852,9 @@ fn a_vulkan_dlss_candidate_allocates_private_images_while_the_serving_viewport_i
     use crate::vulkan_dlss_sr::Owner;
     let mut state = Fake::default();
     let setup = state.setup(RSF_SR_DLSS);
-    let serving = Owner::create(&DLSS, &setup).unwrap();
+    let serving = Owner::create(&DLSS, &setup, &mut EngineInputs::default()).unwrap();
     state.calls.clear();
-    let candidate = Owner::begin(&DLSS, &setup).unwrap();
+    let candidate = Owner::begin(&DLSS, &setup, &mut EngineInputs::default()).unwrap();
     assert!(state.calls.is_empty(), "size query precedes the GPU work");
     let candidate = candidate.finish(&setup).unwrap();
     assert_eq!(
@@ -844,18 +888,25 @@ fn dlss_owner_routing_preserves_history_and_checked_release() {
         ..DLSS
     };
     assert_eq!(
-        crate::vulkan_dlss_sr::Owner::create(&REFUSING, &setup).err(),
+        crate::vulkan_dlss_sr::Owner::create(&REFUSING, &setup, &mut EngineInputs::default()).err(),
         Some(NOT_READY)
     );
     assert_eq!(std::mem::take(&mut state.calls), [Call::Close]);
 
     let mut raw = ptr::null_mut();
     assert_eq!(
-        unsafe { rsf_core_srvk_create(None, &setup, &mut raw) },
+        unsafe { rsf_core_srvk_create(None, &setup, &mut EngineInputs::default(), &mut raw) },
         NOT_COMPILED
     );
     assert_eq!(
-        unsafe { rsf_core_srvk_create(Some(&PLATFORM), &setup, &mut raw) },
+        unsafe {
+            rsf_core_srvk_create(
+                Some(&PLATFORM),
+                &setup,
+                &mut EngineInputs::default(),
+                &mut raw,
+            )
+        },
         0
     );
     let owner = raw.cast();
@@ -938,4 +989,189 @@ fn dlss_owner_routing_preserves_history_and_checked_release() {
             Call::Close,
         ]
     );
+}
+
+/// Creates by the sized entry, retires what came of it and returns the result with the record.
+fn sized(setup: &Setup, size: [u32; 2], said: &mut String) -> (i32, rsf_srvk_engine_inputs) {
+    let mut wire = crate::vulkan_sr_inputs::tests::wire(size[0], size[1], said);
+    let mut raw = ptr::null_mut();
+    let result = unsafe { create_inputs(Some(&PLATFORM), setup, &mut wire, &mut raw) };
+    assert_eq!(raw.is_null(), result != 0);
+    if result == 0 {
+        let (mut width, mut height) = (0, 0);
+        unsafe {
+            assert_eq!(rsf_srvk_plan(raw.cast(), &mut width, &mut height), 0);
+            assert_eq!(rsf_srvk_destroy(raw.cast()), 0);
+        }
+        assert_eq!([wire.width, wire.height], [width, height]);
+    }
+    (result, wire)
+}
+
+#[test]
+fn the_engines_own_extent_is_used_for_every_private_image() {
+    for backend in [RSF_SR_DLSS, RSF_SR_FSR3] {
+        let mut state = Fake::default();
+        let setup = state.setup(backend);
+        let mut said = String::new();
+        let (result, wire) = sized(&setup, [64, 40], &mut said);
+        assert_eq!((result, wire.width, wire.height), (0, 64, 40));
+        assert_eq!([wire.planned_width, wire.planned_height], [64, 36]);
+        assert_eq!([wire.max_width, wire.max_height], [128, 72]);
+        let inputs: Vec<_> = state
+            .calls
+            .iter()
+            .filter_map(|call| match call {
+                Call::Allocate(_, width, height, _) if *width != 128 => Some((*width, *height)),
+                _ => None,
+            })
+            .collect();
+        // DLSS copies four inputs; FSR reads the engine's and has an empty mask of that size.
+        let expected = if backend == RSF_SR_DLSS { 4 } else { 1 };
+        assert_eq!(inputs, vec![(64, 40); expected]);
+        assert_eq!(said, "");
+        // Without a wish it is the maker's plan, and the range comes back all the same.
+        let (result, wire) = sized(&setup, [0; 2], &mut said);
+        assert_eq!((result, wire.width, wire.height), (0, 64, 36));
+        assert_eq!([wire.min_width, wire.min_height], [64, 36]);
+    }
+}
+
+#[test]
+fn an_extent_outside_the_makers_range_makes_no_owner_and_says_both_sizes() {
+    for backend in [RSF_SR_DLSS, RSF_SR_FSR3] {
+        for size in [[64, 32], [144, 72]] {
+            let mut state = Fake::default();
+            let setup = state.setup(backend);
+            let mut said = String::new();
+            let (result, wire) = sized(&setup, size, &mut said);
+            assert_eq!(result, NOT_SUPPORTED);
+            assert_eq!([wire.min_width, wire.max_width], [64, 128]);
+            assert!(said.contains("64x36 to 128x72"), "{said}");
+            assert!(said.contains(&format!("{}x{}", size[0], size[1])), "{said}");
+            assert_eq!(state.calls.last(), Some(&Call::Close));
+            assert!(
+                !state
+                    .calls
+                    .iter()
+                    .any(|call| matches!(call, Call::Allocate(..)))
+            );
+        }
+    }
+}
+
+/// The exposure as an engine has it.
+fn exposure(setup: &Setup) -> Image {
+    Image {
+        device: setup.device,
+        image: 9,
+        format: R32_FLOAT,
+        width: 1,
+        height: 1,
+        layout: SHADER_READ,
+        copy_source: 1,
+    }
+}
+
+#[test]
+fn the_engines_exposure_reaches_the_maker_in_place_of_a_measured_one() {
+    for (backend, seen) in [
+        // Not measured, copied, tagged.
+        (RSF_SR_DLSS, vec![u64::MAX, 0, 5]),
+        // AMD reads the engine's image.
+        (RSF_SR_FSR3, vec![9]),
+    ] {
+        let mut state = Fake::default();
+        let setup = state.setup(backend);
+        let mut said = String::new();
+        let mut wire = crate::vulkan_sr_inputs::tests::wire(0, 0, &mut said);
+        wire.external_exposure = 1;
+        let mut raw = ptr::null_mut();
+        assert_eq!(
+            unsafe { create_inputs(Some(&PLATFORM), &setup, &mut wire, &mut raw) },
+            0
+        );
+        for call in &state.calls {
+            if let Call::Create(_, flags) = call {
+                assert_eq!(flags & FFX_AUTO_EXPOSURE, 0);
+            }
+        }
+        let owner = raw.cast();
+        if backend == RSF_SR_DLSS {
+            assert_eq!(unsafe { rsf_srvk_dlss_preset(owner, FAKE_DLSS_PRESET) }, 0);
+        }
+        let commands = ptr::from_mut(&mut state).cast();
+        let mut record = frame_record();
+        record.frame_id = 1;
+        let mut frame = frame_input(&setup, &record);
+        frame.depth.format = R32_FLOAT;
+        // The frame's own log says what is missing.
+        frame.log = wire.log;
+        frame.log_user = wire.log_user;
+        state.calls.clear();
+        let wrong = [
+            Image::default(),
+            Image {
+                copy_source: 0,
+                ..exposure(&setup)
+            },
+            Image {
+                width: 2,
+                ..exposure(&setup)
+            },
+            Image {
+                format: RGBA16_FLOAT,
+                ..exposure(&setup)
+            },
+        ];
+        for image in wrong {
+            frame.exposure = image;
+            assert_eq!(
+                unsafe { rsf_srvk_evaluate(owner, commands, &frame) },
+                INVALID_ARGUMENT
+            );
+        }
+        assert!(state.calls.is_empty());
+        assert_eq!(said.matches("no exposure").count(), 4, "{said}");
+        frame.exposure = exposure(&setup);
+        assert_eq!(unsafe { rsf_srvk_evaluate(owner, commands, &frame) }, 0);
+        let exposures: Vec<_> = state
+            .calls
+            .iter()
+            .filter_map(|call| match call {
+                Call::Exposure(image) => Some(*image),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(exposures, seen);
+        assert_eq!(unsafe { rsf_srvk_destroy(owner) }, 0);
+    }
+}
+
+#[test]
+fn a_host_of_the_plain_setup_keeps_the_measured_exposure() {
+    for backend in [RSF_SR_DLSS, RSF_SR_FSR3] {
+        let mut state = Fake::default();
+        let setup = state.setup(backend);
+        let mut raw = ptr::null_mut();
+        let plain = &mut EngineInputs::default();
+        assert_eq!(
+            unsafe { rsf_core_srvk_create(Some(&PLATFORM), &setup, plain, &mut raw) },
+            0
+        );
+        let owner = raw.cast();
+        if backend == RSF_SR_DLSS {
+            assert_eq!(unsafe { rsf_srvk_dlss_preset(owner, FAKE_DLSS_PRESET) }, 0);
+        }
+        let mut record = frame_record();
+        record.frame_id = 1;
+        let mut frame = frame_input(&setup, &record);
+        frame.depth.format = R32_FLOAT;
+        frame.exposure = exposure(&setup);
+        let commands = ptr::from_mut(&mut state).cast();
+        assert_eq!(unsafe { rsf_srvk_evaluate(owner, commands, &frame) }, 0);
+        let handed = |call: &Call| matches!(call, Call::Exposure(_));
+        assert!(!state.calls.iter().any(handed));
+        assert_eq!(unsafe { rsf_srvk_destroy(owner) }, 0);
+    }
 }

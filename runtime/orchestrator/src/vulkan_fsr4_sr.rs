@@ -12,6 +12,7 @@ use crate::vulkan_sr::{
     GENERAL, R32_FLOAT, RG16_FLOAT, RGBA16_FLOAT, SAMPLED_USAGE, SHADER_READ, SHARPENING_VENDOR,
     STORAGE_USAGE, TRANSFER_DST, valid_frame_record, valid_image,
 };
+use crate::vulkan_sr_inputs::{EngineInputs, Range, ULTRA_PERFORMANCE, exposure_there};
 use crate::vulkan_sr_split::{Provider, SplitLease};
 use ash::vk;
 use rsf_game_sys::{RSF_FRAME_FLAG_AMBIGUOUS_ID, RSF_FRAME_FLAG_NO_SR, RSF_FRAME_FLAG_RESET};
@@ -135,6 +136,10 @@ mod leaf {
         unsafe { bridge::sharpness(bridge.cast(), amount) }
     }
 
+    pub(super) unsafe fn bridge_exposure(bridge: Handle, resource: Handle) -> i32 {
+        unsafe { bridge::exposure(bridge.cast(), resource) }
+    }
+
     pub(super) unsafe fn bridge_evaluate(bridge: Handle, frame: *const BridgeFrame) -> i32 {
         guarded(|| unsafe { bridge::evaluate(bridge.cast(), frame) })
     }
@@ -231,6 +236,8 @@ struct Owner {
     lease: SplitLease,
     render: [u32; 2],
     images: Option<[SharedImage; 4]>,
+    /// The host's exposure on the way to the bridge, for a context that works by it.
+    exposure: Option<SharedImage>,
     history: History,
     terminal: bool,
 }
@@ -257,7 +264,12 @@ impl Owner {
         Ok(info)
     }
 
-    fn initialize(&mut self, luid: u64, directory: &[u16]) -> Result<(), i32> {
+    fn initialize(
+        &mut self,
+        luid: u64,
+        directory: &[u16],
+        extent: &mut EngineInputs,
+    ) -> Result<(), i32> {
         let output = self.output();
         let request = BridgeCreate {
             struct_size: size_of::<BridgeCreate>() as u32,
@@ -271,11 +283,23 @@ impl Owner {
             depth_inverted: self.setup.depth_inverted,
             depth_infinite: self.setup.depth_infinite,
             motion_jittered: self.setup.motion_jittered,
-            reserved: 0,
+            external_exposure: u32::from(extent.external_exposure),
         };
         succeeded(unsafe { leaf::bridge_create(&request, &mut self.bridge) })?;
-        let [width, height] = &mut self.render;
-        succeeded(unsafe { leaf::bridge_plan(self.bridge, self.setup.quality, width, height) })?;
+        let planned = |quality| -> Result<[u32; 2], i32> {
+            let (mut width, mut height) = (0, 0);
+            succeeded(unsafe { leaf::bridge_plan(self.bridge, quality, &mut width, &mut height) })?;
+            Ok([width, height])
+        };
+        let plan = planned(self.setup.quality)?;
+        // As for FSR 3: up to the output size, which the context is made for, and down to the
+        // smallest size AMD plans, since it has no query for a range.
+        let smallest = if extent.asked {
+            planned(ULTRA_PERFORMANCE)?
+        } else {
+            plan
+        };
+        self.render = extent.settle("FSR 4", Range::of(plan, smallest, output))?;
         let info = self.query_info()?;
         succeeded(unsafe {
             leaf::capture_initialize(self.graphics.handle, &self.setup, info.provider_version)
@@ -308,6 +332,11 @@ impl Owner {
             import(motion, self.render, false)?,
             import(RGBA16_FLOAT, output, true)?,
         ]);
+        if extent.external_exposure {
+            let exposure = import(R32_FLOAT, [1; 2], false)?;
+            succeeded(unsafe { leaf::bridge_exposure(self.bridge, exposure.dx12_resource) })?;
+            self.exposure = Some(exposure);
+        }
         // FSR4 builds its pipelines at its first dispatch: here, on the thread that creates the
         // owner (the Vulkan host's preparation worker), rather than in the first evaluate.
         let [width, height] = self.render;
@@ -327,6 +356,7 @@ impl Owner {
             && record.flags & (RSF_FRAME_FLAG_NO_SR | RSF_FRAME_FLAG_AMBIGUOUS_ID) == 0
             && frame.reactive.image == 0
             && frame.composition.image == 0
+            && (self.exposure.is_none() || exposure_there(frame, device))
             && [&frame.color, &frame.depth, &frame.motion]
                 .into_iter()
                 .zip(INPUT_FORMATS)
@@ -388,15 +418,20 @@ impl Owner {
         }
         let initialized = self.history.done != 0;
         let family = self.handoff.queue_family;
-        for (source, target) in [frame.color, frame.depth, frame.motion]
+        let guides = [frame.color, frame.depth, frame.motion]
             .into_iter()
             .zip(images)
-        {
+            .map(|(source, target)| (source, target, self.render));
+        let exposure = self
+            .exposure
+            .iter()
+            .map(|target| (frame.exposure, target, [1; 2]));
+        for (source, target, extent) in guides.chain(exposure) {
             let transfer = Transfer {
                 source: source.image,
                 target: target.image,
-                source_extent: self.render,
-                target_extent: self.render,
+                source_extent: extent,
+                target_extent: extent,
             };
             let plan = vulkan_external_copy::plan(
                 transfer,
@@ -601,6 +636,7 @@ impl Owner {
         // Once SDK teardown starts, keep the imports for retries but close
         // admission. A capture or SDK failure can leave the context half retired.
         self.images = None;
+        self.exposure = None;
         if !self.bridge.is_null() {
             succeeded(unsafe { leaf::bridge_prepare_destroy(self.bridge) })?;
         }
@@ -627,13 +663,15 @@ unsafe fn create(setup: *const Setup, handoff: *const Handoff, output: *mut *mut
         Ok(args) => args,
         Err(error) => return private_setup_result(error),
     };
-    unsafe { create_admitted(setup, handoff, output) }
+    unsafe { create_admitted(setup, handoff, &mut EngineInputs::default(), output) }
 }
 
 /// The split dispatcher's provider (vulkan_sr_split.rs), which has admitted and copied the setup
 /// and handoff records.
 pub(crate) static PROVIDER: Provider = Provider {
-    create: |setup, handoff, owner| unsafe { create_admitted(*setup, *handoff, owner.cast()) },
+    create: |setup, handoff, extent, owner| unsafe {
+        create_admitted(*setup, *handoff, extent, owner.cast())
+    },
     plan: |owner, width, height| unsafe { rsf_fsr4vk_plan(owner.cast(), width, height) },
     evaluate: |owner, commands, frame, next| unsafe {
         rsf_fsr4vk_evaluate(owner.cast(), commands, frame, next)
@@ -644,7 +682,12 @@ pub(crate) static PROVIDER: Provider = Provider {
     info: |owner, info| unsafe { public_info(owner.cast(), &mut *info) },
 };
 
-unsafe fn create_admitted(mut setup: Setup, handoff: Handoff, output: *mut *mut Owner) -> i32 {
+unsafe fn create_admitted(
+    mut setup: Setup,
+    handoff: Handoff,
+    extent: &mut EngineInputs,
+    output: *mut *mut Owner,
+) -> i32 {
     let wide = match directory::encode(unsafe { CStr::from_ptr(setup.runtime_directory_utf8) }) {
         Ok(wide) => wide,
         Err(directory::Error::Invalid) => return INVALID,
@@ -674,6 +717,7 @@ unsafe fn create_admitted(mut setup: Setup, handoff: Handoff, output: *mut *mut 
         lease: SplitLease::new(handoff.abi_version),
         render: [0; 2],
         images: None,
+        exposure: None,
         history: History::default(),
         terminal: false,
     });
@@ -681,7 +725,7 @@ unsafe fn create_admitted(mut setup: Setup, handoff: Handoff, output: *mut *mut 
         return OUT_OF_HOST_MEMORY;
     }
     unsafe { output.write(owner) };
-    if let Err(error) = unsafe { &mut *owner }.initialize(luid, &wide) {
+    if let Err(error) = unsafe { &mut *owner }.initialize(luid, &wide, extent) {
         if unsafe { rsf_fsr4vk_destroy(owner) } == 0 {
             unsafe { output.write(ptr::null_mut()) };
         }

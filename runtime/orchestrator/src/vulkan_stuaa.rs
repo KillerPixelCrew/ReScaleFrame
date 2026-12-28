@@ -735,6 +735,24 @@ impl Drop for Owner {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::stuaa::{options, set_option};
+
+    /// How many frames are kept is one setting for the process (`rsf_stuaa_set_options`), and the
+    /// Vulkan owner makes its room by it like the Direct3D 12 one: no field of a setup says it.
+    #[test]
+    fn the_kept_frames_follow_the_setting_of_every_graphics_interface() {
+        let before = options().frames;
+        let mut timeline = Timeline::new([1920, 1080], true);
+        let mut slices = |frames| {
+            assert_eq!(set_option(0, frames), 0);
+            timeline.admit([960, 544]).map(|room| room.slices)
+        };
+        let made = [5, 5, 12, 0].map(&mut slices);
+        assert_eq!(set_option(0, before), 0);
+        assert_eq!(made, [Some(5), None, Some(12), Some(16)]);
+    }
+
     /// The SPIR-V is what the shaders beside it compile to (tools/compile-stuaa-spirv.py).
     #[test]
     fn the_spirv_is_of_these_sources() {

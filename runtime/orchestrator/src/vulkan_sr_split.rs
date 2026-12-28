@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 use crate::sr_session::has_capacity;
 use crate::sys::*;
+use crate::vulkan_sr_inputs::EngineInputs;
 use rsf_game_sys::backend_result::{ABI_MISMATCH, INVALID_ARGUMENT, NOT_COMPILED, NOT_SUPPORTED};
 use rsf_game_sys::{RSF_GAME_CAMERA_ABI_VERSION, RSF_GAME_FRAME_ABI_VERSION};
 use std::ffi::c_void;
@@ -19,7 +20,8 @@ const FRAME_PREFIX: usize = offset_of!(Frame, bias_current_color);
 /// The FSR4 owner's calls after admission: `vulkan_fsr4_sr::PROVIDER` in a build with the Vulkan
 /// FSR4 provider, a stub in the tests below.
 pub(crate) struct Provider {
-    pub(crate) create: unsafe fn(*const Setup, *const Handoff, *mut Handle) -> i32,
+    pub(crate) create:
+        unsafe fn(*const Setup, *const Handoff, &mut EngineInputs, *mut Handle) -> i32,
     pub(crate) plan: unsafe fn(*const c_void, *mut u32, *mut u32) -> i32,
     pub(crate) evaluate: unsafe fn(Handle, Handle, *const Frame, *mut Handle) -> i32,
     pub(crate) destroy: unsafe fn(Handle) -> i32,
@@ -40,7 +42,42 @@ unsafe extern "C" fn rsf_srvk_fsr4_create(
     handoff: *const Handoff,
     owner: *mut Handle,
 ) -> i32 {
-    unsafe { rsf_core_srvk_fsr4_create(provider(), setup, handoff, owner) }
+    let mut extent = EngineInputs::default();
+    unsafe { rsf_core_srvk_fsr4_create(provider(), setup, handoff, &mut extent, owner) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rsf_srvk_fsr4_create_inputs(
+    setup: *const Setup,
+    extent: *mut rsf_srvk_engine_inputs,
+    handoff: *const Handoff,
+    owner: *mut Handle,
+) -> i32 {
+    unsafe { create_inputs(provider(), setup, extent, handoff, owner) }
+}
+
+unsafe fn create_inputs(
+    provider: Option<&Provider>,
+    setup: *const Setup,
+    wire: *mut rsf_srvk_engine_inputs,
+    handoff: *const Handoff,
+    owner: *mut Handle,
+) -> i32 {
+    if owner.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    unsafe { owner.write(ptr::null_mut()) };
+    let mut extent = match unsafe { EngineInputs::read(wire) } {
+        Ok(extent) => extent,
+        Err(error) => return error,
+    };
+    let result = unsafe { rsf_core_srvk_fsr4_create(provider, setup, handoff, &mut extent, owner) };
+    let mut size = [0; 2];
+    let [width, height] = &mut size;
+    let planned =
+        result == 0 && unsafe { rsf_core_srvk_fsr4_plan(provider, *owner, width, height) } == 0;
+    unsafe { extent.write(wire, planned.then_some(size)) };
+    result
 }
 
 #[unsafe(no_mangle)]
@@ -144,6 +181,7 @@ unsafe fn rsf_core_srvk_fsr4_create(
     provider: Option<&Provider>,
     setup: *const Setup,
     handoff: *const Handoff,
+    extent: &mut EngineInputs,
     owner: *mut Handle,
 ) -> i32 {
     if owner.is_null() {
@@ -157,7 +195,7 @@ unsafe fn rsf_core_srvk_fsr4_create(
     let Some(provider) = provider else {
         return NOT_COMPILED;
     };
-    public_result(unsafe { (provider.create)(&setup, &handoff, owner) })
+    public_result(unsafe { (provider.create)(&setup, &handoff, extent, owner) })
 }
 
 unsafe fn rsf_core_srvk_fsr4_plan(
@@ -359,6 +397,7 @@ impl SplitLease {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vulkan_sr_inputs::Range;
 
     use rsf_game_sys::rsf_frame_record;
 
@@ -461,7 +500,15 @@ mod tests {
         ];
         for (setup, expected) in invalid_setups {
             assert_eq!(
-                unsafe { rsf_core_srvk_fsr4_create(disabled, &setup, &handoff, &mut owner) },
+                unsafe {
+                    rsf_core_srvk_fsr4_create(
+                        disabled,
+                        &setup,
+                        &handoff,
+                        &mut EngineInputs::default(),
+                        &mut owner,
+                    )
+                },
                 expected
             );
             assert!(owner.is_null());
@@ -505,17 +552,37 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                unsafe { rsf_core_srvk_fsr4_create(disabled, &setup, &handoff, &mut owner) },
+                unsafe {
+                    rsf_core_srvk_fsr4_create(
+                        disabled,
+                        &setup,
+                        &handoff,
+                        &mut EngineInputs::default(),
+                        &mut owner,
+                    )
+                },
                 expected
             );
         }
         unsafe {
             assert_eq!(
-                rsf_core_srvk_fsr4_create(disabled, &setup, &handoff, ptr::null_mut()),
+                rsf_core_srvk_fsr4_create(
+                    disabled,
+                    &setup,
+                    &handoff,
+                    &mut EngineInputs::default(),
+                    ptr::null_mut()
+                ),
                 INVALID_ARGUMENT
             );
             assert_eq!(
-                rsf_core_srvk_fsr4_create(disabled, &setup, &handoff, &mut owner),
+                rsf_core_srvk_fsr4_create(
+                    disabled,
+                    &setup,
+                    &handoff,
+                    &mut EngineInputs::default(),
+                    &mut owner
+                ),
                 NOT_COMPILED
             );
             assert!(owner.is_null());
@@ -632,7 +699,16 @@ mod tests {
         }
     }
 
-    unsafe fn allocate(setup: *const Setup, handoff: *const Handoff, out: *mut Handle) -> i32 {
+    unsafe fn allocate(
+        setup: *const Setup,
+        handoff: *const Handoff,
+        extent: &mut EngineInputs,
+        out: *mut Handle,
+    ) -> i32 {
+        let range = Range::of([320, 180], [214, 120], [640, 360]);
+        if let Err(error) = extent.settle("FSR 4", range) {
+            return error;
+        }
         let (setup, handoff) = unsafe { (&*setup, &*handoff) };
         assert_eq!((setup.output_width, handoff.timeline_enabled), (640, 1));
         let result = if handoff.abi_version == RSF_SRVK_SPLIT_TRACKED_ABI_VERSION {
@@ -719,7 +795,13 @@ mod tests {
         };
         unsafe {
             assert_eq!(
-                rsf_core_srvk_fsr4_create(Some(&STUB), &setup, &handoff, &mut owner),
+                rsf_core_srvk_fsr4_create(
+                    Some(&STUB),
+                    &setup,
+                    &handoff,
+                    &mut EngineInputs::default(),
+                    &mut owner
+                ),
                 0
             );
             let (mut w, mut h) = (0, 0);
@@ -754,7 +836,13 @@ mod tests {
 
             handoff.abi_version = RSF_SRVK_SPLIT_TRACKED_ABI_VERSION;
             assert_eq!(
-                rsf_core_srvk_fsr4_create(Some(&STUB), &setup, &handoff, &mut owner),
+                rsf_core_srvk_fsr4_create(
+                    Some(&STUB),
+                    &setup,
+                    &handoff,
+                    &mut EngineInputs::default(),
+                    &mut owner
+                ),
                 -71
             );
             assert!(!owner.is_null());
@@ -784,6 +872,24 @@ mod tests {
             assert_eq!(rsf_core_srvk_fsr4_destroy(Some(&STUB), owner), -71);
             owner.cast::<i32>().write(0);
             assert_eq!(rsf_core_srvk_fsr4_destroy(Some(&STUB), owner), 0);
+        }
+    }
+
+    #[test]
+    fn the_engines_extent_reaches_the_provider_and_its_range_comes_back() {
+        let (setup, handoff, _) = records();
+        for (size, expected) in [([320, 180], 0), ([320, 90], NOT_SUPPORTED)] {
+            let mut said = String::new();
+            let mut wire = crate::vulkan_sr_inputs::tests::wire(size[0], size[1], &mut said);
+            let mut owner = ptr::null_mut();
+            unsafe {
+                let result = create_inputs(Some(&STUB), &setup, &mut wire, &handoff, &mut owner);
+                assert_eq!(result, expected);
+                assert_eq!(owner.is_null(), result != 0);
+                assert_eq!(rsf_core_srvk_fsr4_destroy(Some(&STUB), owner), 0);
+            }
+            assert_eq!([wire.min_width, wire.max_height], [214, 360]);
+            assert_eq!(said.contains("214x120 to 640x360"), expected != 0);
         }
     }
 

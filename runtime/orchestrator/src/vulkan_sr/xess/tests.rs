@@ -524,14 +524,30 @@ fn owner_sizes_the_cache_and_keys_history_on_identity_and_extent() {
         let mut owner = ptr::null_mut();
         let setup = setup();
         assert_eq!(
-            rsf_core_srvk_create(Some(&PLATFORM), &setup, &mut owner),
+            rsf_core_srvk_create(
+                Some(&PLATFORM),
+                &setup,
+                &mut EngineInputs::default(),
+                &mut owner
+            ),
             NOT_READY
         );
         assert!(owner.is_null());
         assert_eq!(rsf_core_xessvk_initialize(Some(&OPS), &requirements()), 0);
-        assert_eq!(rsf_core_srvk_create(None, &setup, &mut owner), NOT_COMPILED);
+        assert_eq!(
+            rsf_core_srvk_create(None, &setup, &mut EngineInputs::default(), &mut owner),
+            NOT_COMPILED
+        );
         edit_state(|fake| fake.calls.clear());
-        assert_eq!(rsf_core_srvk_create(Some(&PLATFORM), &setup, &mut owner), 0);
+        assert_eq!(
+            rsf_core_srvk_create(
+                Some(&PLATFORM),
+                &setup,
+                &mut EngineInputs::default(),
+                &mut owner
+            ),
+            0
+        );
         assert_eq!(
             calls(),
             [
@@ -736,7 +752,12 @@ fn refused_creation_unwinds_partial_state_and_releases_the_sdk_reference() {
             fake.calls.clear();
         });
         assert_eq!(
-            rsf_core_srvk_create(Some(&PLATFORM), &setup, &mut owner),
+            rsf_core_srvk_create(
+                Some(&PLATFORM),
+                &setup,
+                &mut EngineInputs::default(),
+                &mut owner
+            ),
             INIT_FAILED
         );
         assert_eq!(
@@ -756,7 +777,12 @@ fn refused_creation_unwinds_partial_state_and_releases_the_sdk_reference() {
             fake.calls.clear();
         });
         assert_eq!(
-            rsf_core_srvk_create(Some(&PLATFORM), &setup, &mut owner),
+            rsf_core_srvk_create(
+                Some(&PLATFORM),
+                &setup,
+                &mut EngineInputs::default(),
+                &mut owner
+            ),
             INIT_FAILED
         );
         assert!(owner.is_null());
@@ -778,7 +804,12 @@ fn refused_creation_unwinds_partial_state_and_releases_the_sdk_reference() {
             fake.destroy = -6;
         });
         assert_eq!(
-            rsf_core_srvk_create(Some(&PLATFORM), &setup, &mut owner),
+            rsf_core_srvk_create(
+                Some(&PLATFORM),
+                &setup,
+                &mut EngineInputs::default(),
+                &mut owner
+            ),
             INIT_FAILED
         );
         assert!(!owner.is_null());
@@ -809,7 +840,12 @@ fn shared_srvk_owner_routes_xess_and_refuses_presets() {
         assert_eq!(rsf_core_xessvk_initialize(Some(&OPS), &requirements()), 0);
         let mut owner = ptr::null_mut();
         assert_eq!(
-            rsf_core_srvk_create(Some(&PLATFORM), &setup(), &mut owner),
+            rsf_core_srvk_create(
+                Some(&PLATFORM),
+                &setup(),
+                &mut EngineInputs::default(),
+                &mut owner
+            ),
             0
         );
         let owner = owner.cast::<Owner>();
@@ -831,6 +867,58 @@ fn shared_srvk_owner_routes_xess_and_refuses_presets() {
         assert_eq!(calls().last(), Some(&Call::Retire(commands as usize)));
         assert_eq!(rsf_srvk_destroy(owner), 0);
         assert_eq!(calls().last(), Some(&Call::Close));
+        assert_eq!(rsf_core_xessvk_shutdown(Some(&OPS)), 0);
+    });
+}
+
+#[test]
+fn the_engines_exposure_takes_the_place_of_a_measured_one() {
+    with_state(|| unsafe {
+        assert_eq!(rsf_core_xessvk_initialize(Some(&OPS), &requirements()), 0);
+        let setup = setup();
+        let mut said = String::new();
+        let mut wire = crate::vulkan_sr_inputs::tests::wire(1136, 640, &mut said);
+        wire.external_exposure = 1;
+        let mut owner = ptr::null_mut();
+        assert_eq!(
+            create_inputs(Some(&PLATFORM), &setup, &mut wire, &mut owner),
+            0
+        );
+        assert!(calls().contains(&Call::Init(
+            104,
+            XESS_EXPOSURE_TEXTURE | XESS_INVERTED_DEPTH
+        )));
+        assert!(calls().contains(&Call::Allocate(14, 1, 1, 6)));
+        assert_eq!(
+            [wire.width, wire.min_width, wire.max_width],
+            [1136, 1024, 1280]
+        );
+        let commands = ptr::dangling_mut::<u16>().cast();
+        let record = record([1136, 640], 1);
+        let mut input = frame(&record);
+        assert_eq!(
+            rsf_srvk_evaluate(owner.cast(), commands, &input),
+            INVALID_ARGUMENT
+        );
+        input.exposure = Image {
+            image: 25,
+            width: 1,
+            height: 1,
+            ..input.depth
+        };
+        assert_eq!(rsf_srvk_evaluate(owner.cast(), commands, &input), 0);
+        assert!(calls().contains(&Call::Copy(ImageCopy::transfer(25, 14, [1; 2]))));
+        assert_eq!(rsf_srvk_destroy(owner.cast()), 0);
+        assert!(calls().contains(&Call::ReleaseImage(14)));
+
+        // Outside XeSS's own range nothing is left behind.
+        let mut wire = crate::vulkan_sr_inputs::tests::wire(1296, 720, &mut said);
+        assert_eq!(
+            create_inputs(Some(&PLATFORM), &setup, &mut wire, &mut owner),
+            NOT_SUPPORTED
+        );
+        assert!(owner.is_null());
+        assert!(said.contains("1024x576 to 1280x720") && said.contains("1296x720"));
         assert_eq!(rsf_core_xessvk_shutdown(Some(&OPS)), 0);
     });
 }

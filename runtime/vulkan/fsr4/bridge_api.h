@@ -16,7 +16,10 @@ typedef struct rsf_fsr4_bridge_create {
     uint64_t adapter_luid;
     const uint16_t* runtime_directory; /* Borrowed absolute UTF-16 directory. */
     uint32_t render_width, render_height, output_width, output_height;
-    uint32_t depth_inverted, depth_infinite, motion_jittered, reserved;
+    uint32_t depth_inverted, depth_infinite, motion_jittered;
+    /* Was reserved and zero. One: RsfFsr4BridgeExposure names the exposure before the first frame,
+       and the provider works by it. Zero: the provider measures one. */
+    uint32_t external_exposure;
 } rsf_fsr4_bridge_create;
 typedef struct rsf_fsr4_bridge_frame {
     uint32_t struct_size, abi_version;
@@ -45,6 +48,9 @@ extern "C" {
 RSF_FSR4_BRIDGE_API int32_t RsfFsr4BridgeCreate(const rsf_fsr4_bridge_create*, rsf_fsr4_bridge**);
 RSF_FSR4_BRIDGE_API int32_t RsfFsr4BridgeInfo(const rsf_fsr4_bridge*, rsf_fsr4_bridge_info*);
 RSF_FSR4_BRIDGE_API int32_t RsfFsr4BridgeSharpness(rsf_fsr4_bridge*, float amount);
+/* A 1x1 R32_FLOAT ID3D12Resource of the bridge's device, COMMON between frames, borrowed until
+   prepare_destroy. */
+RSF_FSR4_BRIDGE_API int32_t RsfFsr4BridgeExposure(rsf_fsr4_bridge*, void* resource);
 RSF_FSR4_BRIDGE_API int32_t RsfFsr4BridgePlan(rsf_fsr4_bridge*, uint32_t quality, uint32_t*, uint32_t*);
 /* Valid ready/done values always receive an ordered handoff, including SDK
    failures. A failed output must not be copied into the engine image. */

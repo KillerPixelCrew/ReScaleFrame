@@ -121,6 +121,9 @@ pub(super) unsafe fn dispatch_desc(
         reactive: resource(&call.reactive, false),
         transparencyAndComposition: resource(&call.composition, false),
         output: resource(&call.output, true),
+        exposure: call
+            .exposure
+            .map_or_else(FfxApiResource::default, |image| resource(&image, false)),
         jitterOffset: FfxApiFloatCoords2D {
             x: jitter_x,
             y: jitter_y,

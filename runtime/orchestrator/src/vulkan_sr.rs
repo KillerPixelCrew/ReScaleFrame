@@ -9,6 +9,7 @@ use crate::vulkan_fg_copy::{Barrier, BarrierFn, CopyFn, ImageCopy, TRANSFER_SRC,
 use crate::vulkan_fg_resources::Image as OwnedImage;
 use crate::vulkan_fg_resources::Platform as ImageOps;
 use crate::vulkan_fg_resources::{MemoryChoice, ensure_image_with_memory, release_image};
+use crate::vulkan_sr_inputs::{EngineInputs, Range, ULTRA_PERFORMANCE, exposure_there};
 use crate::vulkan_sr_split::normalize_frame;
 use ash::vk;
 use rsf_game_sys::backend_result::{
@@ -409,6 +410,8 @@ struct FfxDispatch<'a> {
     reactive: Image,
     composition: Image,
     output: Image,
+    /// The host's, for a context that works by it.
+    exposure: Option<Image>,
     far_plane: f32,
     sharpness: f32,
     reset: u32,
@@ -528,6 +531,7 @@ struct FidelityFx {
     _module: SdkModule,
     effect_live: bool,
     initialized: bool,
+    external_exposure: bool,
     output: OwnedImage,
     zero_mask: OwnedImage,
     history: History,
@@ -584,6 +588,7 @@ impl FidelityFx {
     unsafe fn create(
         ops: &'static FfxOps,
         setup: &Setup,
+        extent: &mut EngineInputs,
     ) -> Result<(Box<Self>, [u32; 2]), CreateError<Box<Self>>> {
         let output = [setup.output_width, setup.output_height];
         let module =
@@ -596,12 +601,13 @@ impl FidelityFx {
             _module: module,
             effect_live: false,
             initialized: false,
+            external_exposure: extent.external_exposure,
             output: OwnedImage::default(),
             zero_mask: OwnedImage::default(),
             history: History::default(),
         });
-        match unsafe { owner.initialize(setup, output) } {
-            Ok(plan) => Ok((owner, plan)),
+        match unsafe { owner.initialize(setup, output, extent) } {
+            Ok(render) => Ok((owner, render)),
             Err(status) => {
                 let cleanup = (owner.effect_live && owner.destroy_effect() != 0).then_some(owner);
                 Err(CreateError { status, cleanup })
@@ -609,7 +615,12 @@ impl FidelityFx {
         }
     }
 
-    unsafe fn initialize(&mut self, setup: &Setup, output: [u32; 2]) -> Result<[u32; 2], i32> {
+    unsafe fn initialize(
+        &mut self,
+        setup: &Setup,
+        output: [u32; 2],
+        extent: &mut EngineInputs,
+    ) -> Result<[u32; 2], i32> {
         let (ops, handle) = (self.ops, self.handle);
         succeeded(dispatch_register_with_lookup(
             setup.device,
@@ -630,7 +641,11 @@ impl FidelityFx {
         .ok_or(NOT_SUPPORTED)?
         .id;
         let flags = FFX_HDR
-            | FFX_AUTO_EXPOSURE
+            | if self.external_exposure {
+                0
+            } else {
+                FFX_AUTO_EXPOSURE
+            }
             | (setup.depth_inverted * FFX_INVERTED_DEPTH)
             | (setup.depth_infinite * FFX_INFINITE_DEPTH)
             | (setup.motion_jittered * FFX_JITTER_CANCELLATION);
@@ -644,23 +659,37 @@ impl FidelityFx {
         }
         unsafe { (ops.capture_provider)(handle, version, setup.backend) };
 
+        let planned = |setup: &Setup| -> Result<[u32; 2], i32> {
+            let (mut width, mut height) = (0, 0);
+            succeeded(unsafe { (ops.plan)(handle, setup, &mut width, &mut height) })?;
+            Ok([width, height])
+        };
         let plan = if setup.backend == RSF_SR_FSR2 && setup.quality == 0 {
             output
         } else {
-            let (mut width, mut height) = (0, 0);
-            succeeded(unsafe { (ops.plan)(handle, setup, &mut width, &mut height) })?;
-            [width, height]
+            planned(setup)?
         };
         if plan.contains(&0) {
             return Err(INIT_FAILED);
         }
+        // The context takes every input up to the output size (its maxRenderSize). AMD has no query
+        // for a range: the smallest size it plans is the other end.
+        let smallest = if extent.asked {
+            planned(&Setup {
+                quality: ULTRA_PERFORMANCE,
+                ..*setup
+            })?
+        } else {
+            plan
+        };
+        let render = extent.settle("FSR", Range::of(plan, smallest, output))?;
         let mask_usage = TRANSFER_DST_USAGE | SAMPLED_USAGE;
         let output_usage = mask_usage | STORAGE_USAGE | TRANSFER_SRC_USAGE;
         let user = unsafe { (ops.image_user)(handle) };
         let type_count = unsafe { (ops.memory_type_count)(handle) };
         for (image, extent, format, usage) in [
             (&mut self.output, output, RGBA16_FLOAT, output_usage),
-            (&mut self.zero_mask, plan, R8_UNORM, mask_usage),
+            (&mut self.zero_mask, render, R8_UNORM, mask_usage),
         ] {
             ensure_image_with_memory(
                 ops.images,
@@ -673,7 +702,7 @@ impl FidelityFx {
             )
             .map_err(|_| INIT_FAILED)?;
         }
-        Ok(plan)
+        Ok(render)
     }
 
     fn record_capture(
@@ -759,6 +788,7 @@ impl FidelityFx {
                 zero
             },
             output,
+            exposure: self.external_exposure.then_some(frame.exposure),
             far_plane: if record.camera.far_plane > 0.0 {
                 record.camera.far_plane
             } else {
@@ -857,6 +887,7 @@ struct Owner {
     platform: &'static Platform,
     backend: Backend,
     render: [u32; 2],
+    external_exposure: bool,
     depth_copies: HashMap<usize, Vec<depth_storage::Storage>>,
 }
 
@@ -866,41 +897,47 @@ impl Owner {
     unsafe fn create(
         platform: &'static Platform,
         mut setup: Setup,
+        extent: &mut EngineInputs,
     ) -> Result<Self, CreateError<Self>> {
         let result = (|| -> Result<_, CreateError<Backend>> {
             let (backend, render) = match setup.backend {
                 RSF_SR_DLSS => {
                     let ops = platform.dlss.ok_or(NOT_COMPILED)?;
-                    let owner = crate::vulkan_dlss_sr::Owner::create(ops, &setup)?;
+                    let owner = crate::vulkan_dlss_sr::Owner::create(ops, &setup, extent)?;
                     let plan = owner.plan();
                     (Backend::Dlss(owner), plan)
                 }
                 RSF_SR_XESS => {
                     let ops = platform.xess.ok_or(NOT_COMPILED)?;
-                    let owner = unsafe { xess::XessOwner::create(ops, &setup) }
+                    let owner = unsafe { xess::XessOwner::create(ops, &setup, extent) }
                         .map_err(|e| e.map(Backend::Xess))?;
                     let plan = owner.plan();
                     (Backend::Xess(owner), plan)
                 }
                 RSF_SR_STUAA => {
                     let owner = unsafe { crate::vulkan_stuaa::Owner::create(&setup) }?;
-                    let plan = owner.plan();
-                    (Backend::Stuaa(owner), plan)
+                    // It takes any size, so the range is every size.
+                    let range = Range::of(owner.plan(), [2; 2], [u32::MAX; 2]);
+                    let render = extent.settle("STUAA", range)?;
+                    (Backend::Stuaa(owner), render)
                 }
                 _ => {
-                    let (owner, render) = unsafe { FidelityFx::create(&platform.ffx, &setup) }
-                        .map_err(|e| e.map(Backend::Ffx))?;
+                    let (owner, render) =
+                        unsafe { FidelityFx::create(&platform.ffx, &setup, extent) }
+                            .map_err(|e| e.map(Backend::Ffx))?;
                     (Backend::Ffx(owner), render)
                 }
             };
             Ok((backend, render))
         })();
         setup.runtime_directory_utf8 = ptr::null();
+        let external_exposure = extent.external_exposure;
         let wrap = |backend, render| Self {
             setup,
             platform,
             backend,
             render,
+            external_exposure,
             depth_copies: HashMap::new(),
         };
         result
@@ -911,7 +948,36 @@ impl Owner {
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn rsf_srvk_create(setup: *const Setup, out: *mut Handle) -> i32 {
-    unsafe { rsf_core_srvk_create(platform(), setup, out) }
+    unsafe { rsf_core_srvk_create(platform(), setup, &mut EngineInputs::default(), out) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rsf_srvk_create_inputs(
+    setup: *const Setup,
+    extent: *mut rsf_srvk_engine_inputs,
+    out: *mut Handle,
+) -> i32 {
+    unsafe { create_inputs(platform(), setup, extent, out) }
+}
+
+unsafe fn create_inputs(
+    platform: Option<&'static Platform>,
+    setup: *const Setup,
+    wire: *mut rsf_srvk_engine_inputs,
+    out: *mut Handle,
+) -> i32 {
+    if out.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    unsafe { out.write(ptr::null_mut()) };
+    let mut extent = match unsafe { EngineInputs::read(wire) } {
+        Ok(extent) => extent,
+        Err(error) => return error,
+    };
+    let result = unsafe { rsf_core_srvk_create(platform, setup, &mut extent, out) };
+    let taken = (result == 0).then(|| unsafe { (*(*out).cast::<Owner>()).render });
+    unsafe { extent.write(wire, taken) };
+    result
 }
 
 // SDK lookup and optimal-size query run under the shared session on the recording thread.
@@ -922,7 +988,7 @@ pub(super) fn begin_dlss(setup: &Setup) -> Result<Box<crate::vulkan_dlss_sr::Own
         return Err(result);
     }
     let ops = platform().and_then(|p| p.dlss).ok_or(NOT_COMPILED)?;
-    crate::vulkan_dlss_sr::Owner::begin(ops, setup)
+    crate::vulkan_dlss_sr::Owner::begin(ops, setup, &mut EngineInputs::default())
 }
 
 pub(super) fn finish_dlss(
@@ -942,6 +1008,7 @@ pub(super) fn finish_dlss(
         setup,
         platform,
         render,
+        external_exposure: false,
         backend: Backend::Dlss(owner),
         depth_copies: HashMap::new(),
     }))
@@ -958,6 +1025,7 @@ unsafe extern "C" fn rsf_srvk_spatial_fallback(call: *const rsf_srvk_fallback) -
 unsafe fn rsf_core_srvk_create(
     platform: Option<&'static Platform>,
     setup: *const Setup,
+    extent: &mut EngineInputs,
     out: *mut Handle,
 ) -> i32 {
     if out.is_null() {
@@ -973,7 +1041,7 @@ unsafe fn rsf_core_srvk_create(
     let Some(platform) = platform.or(own) else {
         return NOT_COMPILED;
     };
-    match unsafe { Owner::create(platform, *setup) } {
+    match unsafe { Owner::create(platform, *setup, extent) } {
         Ok(owner) => {
             unsafe { out.write(Box::into_raw(Box::new(owner)).cast()) };
             0
@@ -1028,6 +1096,9 @@ unsafe extern "C" fn rsf_srvk_evaluate(
     let admission = unsafe { frame_admit(&owner.setup, &frame, owner.render) };
     if admission != 0 {
         return admission;
+    }
+    if owner.external_exposure && !exposure_there(&frame, owner.setup.device) {
+        return INVALID_ARGUMENT;
     }
     if frame.depth.format == D32_S8 {
         // A combined format cannot be relabelled as a float image. Extract

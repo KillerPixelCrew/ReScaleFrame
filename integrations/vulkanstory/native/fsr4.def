@@ -11,6 +11,7 @@ EXPORTS
     VulkanStoryFsr4WaitIdle=rsf_vk_fsr4_wait_idle
     RsfFsr4BridgeCreate
     RsfFsr4BridgeEvaluate
+    RsfFsr4BridgeExposure
     RsfFsr4BridgeInfo
     RsfFsr4BridgePlan
     RsfFsr4BridgeSharpness
