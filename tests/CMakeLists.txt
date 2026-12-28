@@ -487,6 +487,9 @@ add_test(NAME sr12_abi COMMAND rsf_sr12_abi_test)
 add_executable(rsf_rr12_abi_test rr12_abi.c)
 target_link_libraries(rsf_rr12_abi_test PRIVATE rsf_orchestrator rsf_build_options)
 add_test(NAME rr12_abi COMMAND rsf_rr12_abi_test)
+add_executable(rsf_rrvk_abi_test rrvk_abi.c)
+target_link_libraries(rsf_rrvk_abi_test PRIVATE rsf_orchestrator rsf_build_options)
+add_test(NAME rrvk_abi COMMAND rsf_rrvk_abi_test)
 
 
 rsf_add_fixture_test(rsf_fg_provider_test NAME fg_provider ENTRY rsf_test_fg_provider ARGV
@@ -857,6 +860,12 @@ if(RSF_HAVE_VULKAN)
     target_compile_definitions(rsf_sharpening_vulkan_cpu_test PRIVATE RSF_FIXTURE_ENTRY=rsf_sharpening_vulkan_cpu_fixture)
     target_link_libraries(rsf_sharpening_vulkan_cpu_test PRIVATE ReScaleFrame::NativeVulkan rsf_build_options)
     add_test(NAME sharpening_vulkan_cpu COMMAND rsf_sharpening_vulkan_cpu_test)
+    # DLSS Ray Reconstruction on the card, under Khronos' validation layer (RSF_VULKAN_RR_RUNTIME).
+    add_executable(rsf_rr_vulkan_test fixture_main.c)
+    target_compile_definitions(rsf_rr_vulkan_test PRIVATE RSF_FIXTURE_ENTRY=rsf_rr_vulkan_fixture)
+    target_link_libraries(rsf_rr_vulkan_test PRIVATE ReScaleFrame::NativeVulkan rsf_build_options)
+    add_test(NAME ray_reconstruction_vulkan_device COMMAND rsf_rr_vulkan_test)
+    set_tests_properties(ray_reconstruction_vulkan_device PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 endif()
 
 if(TARGET rsf_godot AND TARGET rsf_unity_package)
@@ -887,7 +896,7 @@ foreach(rsf_fixture_target
         rsf_sharpening_settings_test rsf_exposure_normalization_test rsf_native_vulkan_test rsf_dlss_backend
         rsf_dlss_sr_layout rsf_sr_session_test rsf_sr_bridge_test rsf_sr_pipeline_test rsf_sr_backend_switch_device_test
         rsf_shader_patch_test rsf_shader_patch_device_test rsf_native_sr_fsr4_vulkan_test
-        rsf_native_fg_dlss_vulkan_test rsf_native_ffx_vulkan_fixture)
+        rsf_native_fg_dlss_vulkan_test rsf_native_ffx_vulkan_fixture rsf_rr_vulkan_test)
     if(TARGET ${rsf_fixture_target})
         set_target_properties(${rsf_fixture_target} PROPERTIES RSF_ORCHESTRATOR_FIXTURES ON)
         add_dependencies(${rsf_fixture_target} rsf_rust_core_fixtures)

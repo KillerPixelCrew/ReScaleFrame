@@ -1194,7 +1194,7 @@ fn a_promise_that_is_not_kept_ends_the_provider_until_it_is_chosen_again() {
         let result = context.denoise(bench.list.as_raw(), &lent, 0);
         bench.run();
         let after = context.begin(&request(number + 1, FULL)).unwrap();
-        context.set_settings(Settings::default());
+        context.common.set_settings(Settings::default());
         (result, after)
     };
     let flat = rsf_camera_frame {
@@ -1247,7 +1247,7 @@ fn a_provider_switched_off_goes_once_its_lists_have_run() {
         choice: RSF_RR_OFF,
         ..Settings::default()
     };
-    context.set_settings(off);
+    context.common.set_settings(off);
     // The frame that was decided stays decided.
     assert_eq!(
         context.begin(&request(11, FULL)).unwrap().provider,
@@ -1275,15 +1275,15 @@ fn values_are_handed_over_once_and_go_back_to_amds() {
     let context = bench.context(|_| {});
     let mut settings = Settings::default();
     settings.fsr[1] = Some(0.75);
-    context.set_settings(settings);
+    context.common.set_settings(settings);
     two_frames(&bench, &context, 1.0, FULL, 0);
     let bias = FFX_API_CONFIGURE_DENOISER_KEY_STABILITY_BIAS as u64;
     assert_eq!(
         amd_state(|amd| std::mem::take(&mut amd.configured)),
         [(bias, 0.75)]
     );
-    assert_eq!(context.shown().fsr_defaults.unwrap()[1], 0.02);
-    context.set_settings(Settings::default());
+    assert_eq!(context.common.shown().fsr_defaults.unwrap()[1], 0.02);
+    context.common.set_settings(Settings::default());
     let camera = EYES[0].camera(EYES[0], 1.0);
     let frame = Frame::new(&bench, EYES[0], EYES[0], 0, 1.0, 1.0);
     context.begin(&request(12, FULL)).unwrap();
@@ -1306,7 +1306,7 @@ fn settings_are_kept_and_a_wrong_line_in_the_file_is_not_taken() {
         let parts = Parts::bare(bench.device.clone(), EXTENT, [card(), card()]);
         Shared::from(parts.stored(ini.wide(), "Rendering"))
     };
-    assert_eq!(start().settings(), Settings::default());
+    assert_eq!(start().common.settings(), Settings::default());
     let mut settings = Settings {
         choice: RSF_RR_FSR,
         dlss_preset: 6,
@@ -1316,21 +1316,21 @@ fn settings_are_kept_and_a_wrong_line_in_the_file_is_not_taken() {
     settings.fsr[2] = Some(65504.0);
     settings.fsr[5] = Some(0.025);
     // By the overlay, as a player does it, then by the interface.
-    let context = std::sync::Arc::new(start());
-    let panel = Panel::of(vec![context.clone()]);
+    let context = start();
+    let panel = Panel::of(vec![context.common.clone()]);
     panel.apply(&rsf_overlay_intent {
         rr_changed: 1,
         rr_choice: RSF_RR_FSR,
         ..Default::default()
     });
-    assert_eq!(start().settings().choice, RSF_RR_FSR);
-    context.set_settings(settings);
-    assert_eq!(start().settings(), settings);
+    assert_eq!(start().common.settings().choice, RSF_RR_FSR);
+    context.common.set_settings(settings);
+    assert_eq!(start().common.settings(), settings);
     let text = ini.contents().unwrap().unwrap();
     assert!(text.contains("RayReconstruction=3"), "{text}");
     let other = text.replace("RayReconstruction=3", "RayReconstruction=9");
     std::fs::write(ini.path(), other.replace("=25", "=99999")).unwrap();
-    let read = start().settings();
+    let read = start().common.settings();
     assert_eq!((read.choice, read.fsr[5]), (RSF_RR_AUTO, None));
     assert_eq!((read.dlss_preset, read.fsr[2]), (6, Some(65504.0)));
 }
@@ -1340,7 +1340,7 @@ fn the_overlay_offers_what_the_card_can_run_and_says_why_not() {
     let bench = Bench::new();
     let mut parts = Parts::bare(bench.device.clone(), EXTENT, nvidia());
     parts.settings.dlss_preset = 5;
-    let context = std::sync::Arc::new(Shared::from(parts));
+    let context = Shared::from(parts);
     let mut stats = rsf_overlay_stats::default();
     Panel::of(Vec::new()).attach(&mut stats);
     assert_eq!(
@@ -1352,7 +1352,7 @@ fn the_overlay_offers_what_the_card_can_run_and_says_why_not() {
         ..request(1, EVERYTHING)
     };
     context.begin(&asked).unwrap();
-    let panel = Panel::of(vec![context]);
+    let panel = Panel::of(vec![context.common.clone()]);
     panel.attach(&mut stats);
     assert_eq!((stats.rr_choices, stats.rr_offered), (0b1111, 0b0111));
     assert_eq!(

@@ -2,19 +2,19 @@
 //! Ray reconstruction in the shared overlay. Every host's panel gets it here, by way of
 //! `overlay_saved::Frame`, once an engine has made a context: without traced rays there is nothing
 //! to reconstruct, and nothing is shown.
-use super::owner::{Shared, Shown};
+use super::common::{Common, Shown};
 use super::{FSR_VALUES, PROVIDERS, Settings, preset_valid};
 use crate::sync::lock;
 use crate::sys::*;
 use std::sync::{Arc, Mutex, Weak};
 
-static CONTEXTS: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
+static CONTEXTS: Mutex<Vec<Weak<Common>>> = Mutex::new(Vec::new());
 
 /// The row behind AMD's values: the jitter's unit, and back to AMD's defaults.
 const JITTER_ROW: usize = FSR_VALUES.len();
 const DEFAULTS_ROW: usize = JITTER_ROW + 1;
 
-pub(super) fn show(context: &Arc<Shared>) {
+pub(super) fn show(context: &Arc<Common>) {
     let mut contexts = lock(&CONTEXTS);
     contexts.retain(|context| context.strong_count() != 0);
     contexts.push(Arc::downgrade(context));
@@ -22,7 +22,7 @@ pub(super) fn show(context: &Arc<Shared>) {
 
 /// One frame of the panel. Holds what the panel's record points to.
 pub(crate) struct Panel {
-    contexts: Vec<Arc<Shared>>,
+    contexts: Vec<Arc<Common>>,
     shown: Option<Shown>,
     rows: Vec<rsf_overlay_host_option>,
 }
@@ -92,7 +92,7 @@ impl Panel {
         Self::of(contexts)
     }
 
-    pub(super) fn of(contexts: Vec<Arc<Shared>>) -> Self {
+    pub(super) fn of(contexts: Vec<Arc<Common>>) -> Self {
         // The newest one speaks; settings go to all.
         let shown = contexts.last().map(|context| context.shown());
         let rows = shown

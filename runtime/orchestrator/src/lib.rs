@@ -96,6 +96,9 @@ mod diagnostic_output;
 mod dlss_native12;
 #[cfg(windows)]
 #[cfg_attr(test, allow(dead_code))]
+mod dlss_ngx;
+#[cfg(windows)]
+#[cfg_attr(test, allow(dead_code))]
 mod dlss_ngx12;
 #[cfg(windows)]
 mod dlss_pipeline;

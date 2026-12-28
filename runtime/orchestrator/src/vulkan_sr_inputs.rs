@@ -90,6 +90,20 @@ impl EngineInputs {
         })
     }
 
+    /// Tells the host that a provider has no use for its exposure.
+    pub(crate) fn exposure_unused(&self, who: &str) {
+        if self.external_exposure {
+            self.log.say(&format!(
+                "{who} reads no exposure: the engine's is left out, and its pre-exposure counts."
+            ));
+        }
+    }
+
+    /// The host's size, zero for the plan.
+    pub(crate) fn wanted(&self) -> [u32; 2] {
+        self.wanted.unwrap_or_default()
+    }
+
     /// The size to work with: the host's if the range has it, else the plan.
     pub(crate) fn settle(&mut self, who: &str, range: Range) -> Result<[u32; 2], i32> {
         self.range = Some(range);

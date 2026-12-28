@@ -1,23 +1,18 @@
 // SPDX-License-Identifier: MIT
 //! The context of `rescaleframe/ray_reconstruction_d3d12.h`: it asks the vendors' libraries once,
 //! decides every frame as a whole, and runs a separate provider.
+use super::common::{Common, Latch, Store, positive_or_one, within};
 use super::passes::{self, Constants, Passes};
-use super::{
-    Ask, Capabilities, Capability, Decision, PROVIDERS, Settings, decide, fsr, input_names,
-    provider,
-};
+use super::{Capabilities, Capability, Settings, fsr, input_names};
 use crate::d3d12_host::{adapter_desc, borrow, owned_by, software};
 use crate::input_dump::Log;
-use crate::settings_store::{read_saved_number, wide, write_saved_text};
 use crate::sr_session::{checked, has_capacity};
 use crate::sync::lock;
 use crate::sys::*;
-use rsf_game_sys::backend_result::{
-    ABI_MISMATCH, FEATURE_FAILED, INVALID_ARGUMENT, NOT_READY, OK, STALE_RESOURCES,
-};
+use rsf_game_sys::backend_result::{ABI_MISMATCH, FEATURE_FAILED, INVALID_ARGUMENT, NOT_READY, OK};
 use rsf_game_sys::camera_math::inverse_4x4;
 use rsf_game_sys::{RSF_GAME_CAMERA_ABI_VERSION, rsf_camera_frame};
-use std::ffi::{CString, c_void};
+use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
@@ -30,83 +25,6 @@ const SLOTS: u32 = RSF_SR12_COMMAND_SLOTS;
 const NO_FAR_PLANE: f32 = 1.0e7;
 /// How far the exposure may leave that of the history's first frame before the history goes.
 const EXPOSURE_RANGE: f32 = 64.0;
-/// Saved settings of FSR Ray Regeneration are whole thousandths.
-const SAVED_PARTS: f32 = 1000.0;
-const NOT_SAVED: i32 = i32::MIN;
-
-const FSR_KEYS: [&str; RSF_RR_FSR_VALUES as usize] = [
-    "FSRRayRegenerationNormalStrength",
-    "FSRRayRegenerationStabilityBias",
-    "FSRRayRegenerationMaxRadiance",
-    "FSRRayRegenerationRadianceClip",
-    "FSRRayRegenerationKernelRelaxation",
-    "FSRRayRegenerationDisocclusionThreshold",
-];
-const CHOICE_KEY: &str = "RayReconstruction";
-const PRESET_KEY: &str = "DLSSRayReconstructionModel";
-const JITTER_KEY: &str = "FSRRayRegenerationSampleJitter";
-
-/// Where the settings are kept.
-struct Store {
-    path: Vec<u16>,
-    section: Vec<u16>,
-}
-
-impl Store {
-    fn read(&self, key: &str) -> Option<i32> {
-        let value = read_saved_number(&self.path, &self.section, &wide(key), NOT_SAVED);
-        (value != NOT_SAVED).then_some(value)
-    }
-
-    fn load(&self, defaults: Settings) -> Settings {
-        let mut options = defaults.write();
-        let take = |key: &str, to: &mut u32, valid: &dyn Fn(u32) -> bool| {
-            if let Some(value) = self.read(key).and_then(|value| u32::try_from(value).ok())
-                && valid(value)
-            {
-                *to = value;
-            }
-        };
-        take(CHOICE_KEY, &mut options.choice, &|value| {
-            value < RSF_RR_CHOICES
-        });
-        take(PRESET_KEY, &mut options.dlss_preset, &super::preset_valid);
-        take(JITTER_KEY, &mut options.fsr_jitter_as_in_sample, &|value| {
-            value < 2
-        });
-        for ((key, to), value) in FSR_KEYS
-            .iter()
-            .zip(&mut options.fsr)
-            .zip(&super::FSR_VALUES)
-        {
-            if let Some(saved) = self.read(key) {
-                let saved = saved as f32 / SAVED_PARTS;
-                if (value.range[0]..=value.range[1]).contains(&saved) {
-                    *to = saved;
-                }
-            }
-        }
-        Settings::read(&options).unwrap_or(defaults)
-    }
-
-    fn save(&self, settings: &Settings) -> bool {
-        let write = |key: &str, value: Option<i32>| {
-            let text: Option<Vec<u16>> = value.map(|it| it.to_string().encode_utf16().collect());
-            write_saved_text(&self.path, &self.section, &wide(key), text.as_deref()) == OK
-        };
-        let mut whole = write(CHOICE_KEY, Some(settings.choice as i32));
-        whole &= write(PRESET_KEY, Some(settings.dlss_preset as i32));
-        whole &= write(
-            JITTER_KEY,
-            Some(i32::from(settings.fsr_jitter_as_in_sample)),
-        );
-        for (key, value) in FSR_KEYS.iter().zip(settings.fsr) {
-            whole &= write(key, value.map(|it| (it * SAVED_PARTS).round() as i32));
-        }
-        whole
-    }
-}
-
 /// A separate provider at work. Dropped once everything recorded with it has run.
 struct Separate {
     context: fsr::Context,
@@ -132,40 +50,22 @@ struct Retired {
     _what: Separate,
 }
 
-struct Latched {
-    frame: u64,
-    render: [u32; 2],
-    decision: Decision,
-    history_reset: bool,
-    text: CString,
-}
-
 struct State {
     // Contexts go before the library they came from.
     separate: Option<Separate>,
     separate_slots: u32,
     retired: Vec<Retired>,
     library: Option<fsr::Library>,
-    settings: Settings,
-    failed: u32,
-    latched: Option<Latched>,
-    last: u32,
     denoised: Option<u64>,
-    /// AMD's defaults, known once a context was made.
-    fsr_defaults: Option<[f32; RSF_RR_FSR_VALUES as usize]>,
-    said: Option<(u32, u32, u32)>,
 }
 
-/// The context, shared with the overlay.
+/// The context. Its state is locked before what it has in common with the overlay.
 pub(crate) struct Shared {
     device: ID3D12Device,
     max: [u32; 2],
-    sdr: bool,
     validate: bool,
     log: Log,
-    store: Option<Store>,
-    pub(super) capabilities: Capabilities,
-    texts: [CString; PROVIDERS.len()],
+    pub(super) common: Arc<Common>,
     state: Mutex<State>,
 }
 
@@ -174,11 +74,7 @@ unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
 
 /// The opaque `rsf_rr12` of the interface.
-pub(crate) struct Owner(pub(crate) Arc<Shared>);
-
-fn c_text(text: &str) -> CString {
-    CString::new(text.replace('\0', "")).unwrap_or_default()
-}
+struct Owner(Shared);
 
 fn dlss_capability(vendor: u32, rtx: bool, registration: Handle) -> Capability {
     let name = "DLSS Ray Reconstruction";
@@ -206,34 +102,19 @@ fn dlss_capability(vendor: u32, rtx: bool, registration: Handle) -> Capability {
     Capability::there(format!("{name} can run."))
 }
 
-unsafe fn copy_wide(text: *const u16) -> Option<Vec<u16>> {
-    if text.is_null() {
-        return None;
-    }
-    let length = (0..32_768).find(|&at| unsafe { *text.add(at) } == 0)?;
-    (length != 0).then(|| unsafe { std::slice::from_raw_parts(text, length + 1) }.to_vec())
-}
-
 unsafe fn create(setup: *const rsf_rr12_setup) -> Result<Owner, i32> {
     let setup = unsafe { checked(setup) }.ok_or(INVALID_ARGUMENT)?;
     if setup.abi_version != RSF_RR12_ABI_VERSION {
         return Err(ABI_MISMATCH);
     }
-    let paths = [setup.configuration_path, setup.configuration_section];
-    let [path, section] = paths.map(|text| unsafe { copy_wide(text.cast()) });
-    let defaults = if setup.defaults.is_null() {
-        Settings::default()
-    } else {
-        unsafe { checked(setup.defaults) }
-            .and_then(Settings::read)
-            .ok_or(INVALID_ARGUMENT)?
-    };
-    if setup.device.is_null()
-        || setup.max_render_width == 0
-        || setup.max_render_height == 0
-        || path.is_some() != section.is_some()
-        || paths[0].is_null() != path.is_none()
-    {
+    let (store, settings) = unsafe {
+        Store::open(
+            setup.configuration_path.cast(),
+            setup.configuration_section.cast(),
+            setup.defaults,
+        )
+    }?;
+    if setup.device.is_null() || setup.max_render_width == 0 || setup.max_render_height == 0 {
         return Err(INVALID_ARGUMENT);
     }
     let log = Log::new(setup.log, setup.user);
@@ -250,16 +131,7 @@ unsafe fn create(setup: *const rsf_rr12_setup) -> Result<Owner, i32> {
         log,
     );
     let capabilities = [dlss, fsr];
-    for capability in &capabilities {
-        log.say(&capability.text);
-    }
-    let store = path
-        .zip(section)
-        .map(|(path, section)| Store { path, section });
-    let settings = store
-        .as_ref()
-        .map_or(defaults, |store| store.load(defaults));
-    Ok(Owner(Arc::new(Shared::from(Parts {
+    Ok(Owner(Shared::from(Parts {
         device,
         max: [setup.max_render_width, setup.max_render_height],
         sdr: setup.input_sdr != 0,
@@ -269,7 +141,7 @@ unsafe fn create(setup: *const rsf_rr12_setup) -> Result<Owner, i32> {
         capabilities,
         library,
         settings,
-    }))))
+    })))
 }
 
 /// The textures of a frame by the input they are.
@@ -310,14 +182,6 @@ fn textures(frame: &rsf_rr12_frame) -> [(u32, Handle); 12] {
         (RSF_RR_INPUT_SPECULAR_MOTION, frame.specular_motion),
         (RSF_RR_INPUT_TRANSPARENCY, frame.transparency),
     ]
-}
-
-fn positive_or_one(value: f32) -> f32 {
-    if value.is_finite() && value > 0.0 {
-        value
-    } else {
-        1.0
-    }
 }
 
 /// How AMD wants the camera, in metres.
@@ -406,10 +270,7 @@ pub(super) struct Parts {
 impl Parts {
     #[cfg(test)]
     pub(super) fn stored(mut self, path: &[u16], section: &str) -> Self {
-        let store = Store {
-            path: path.to_vec(),
-            section: wide(section),
-        };
+        let store = Store::at(path, section);
         self.settings = store.load(self.settings);
         self.store = Some(store);
         self
@@ -436,24 +297,21 @@ impl From<Parts> for Shared {
         Self {
             device: parts.device,
             max: parts.max,
-            sdr: parts.sdr,
             validate: parts.validate,
             log: parts.log,
-            store: parts.store,
-            texts: parts.capabilities.each_ref().map(|it| c_text(&it.text)),
-            capabilities: parts.capabilities,
+            common: Arc::new(Common::new(
+                parts.sdr,
+                parts.log,
+                parts.store,
+                parts.capabilities,
+                parts.settings,
+            )),
             state: Mutex::new(State {
                 separate: None,
                 separate_slots: 0,
                 retired: Vec::new(),
                 library: parts.library,
-                settings: parts.settings,
-                failed: 0,
-                latched: None,
-                last: RSF_RR_OFF,
                 denoised: None,
-                fsr_defaults: None,
-                said: None,
             }),
         }
     }
@@ -479,23 +337,9 @@ impl State {
             });
         }
     }
-
-    fn fail(&mut self, provider: u32) {
-        self.failed |= 1 << provider;
-    }
 }
 
 impl Shared {
-    fn decide(&self, state: &State, request: &rsf_rr12_request) -> Decision {
-        let ask = Ask {
-            choice: state.settings.choice,
-            sr_backend: request.sr_backend,
-            offered: request.inputs,
-            sdr: self.sdr,
-        };
-        decide(&ask, &self.capabilities, state.failed)
-    }
-
     /// The separate provider for these signals, made if it is not there.
     fn separate(&self, state: &mut State, signals: u32) -> Result<(), String> {
         if state
@@ -515,7 +359,7 @@ impl Shared {
         let device = self.device.as_raw();
         let context = fsr::Context::create(library, device, self.max, signals, self.validate)
             .map_err(|result| format!("AMD's library made no context: {result}"))?;
-        state.fsr_defaults = Some(context.defaults());
+        self.common.set_fsr_defaults(Some(context.defaults()));
         state.separate = Some(Separate {
             context,
             passes,
@@ -527,51 +371,25 @@ impl Shared {
     }
 
     pub(super) fn begin(&self, request: &rsf_rr12_request) -> Result<rsf_rr12_decision, i32> {
-        let render = [request.render_width, request.render_height];
-        if render.contains(&0) {
-            return Err(INVALID_ARGUMENT);
+        within(request, self.max)?;
+        let mut state = lock(&self.state);
+        if let Some(answer) = self.common.decided(request.frame) {
+            return Ok(answer);
         }
-        if render[0] > self.max[0] || render[1] > self.max[1] {
-            return Err(STALE_RESOURCES);
-        }
-        let mut guard = lock(&self.state);
-        let state = &mut *guard;
-        if let Some(latched) = state
-            .latched
-            .as_ref()
-            .filter(|it| it.frame == request.frame)
-        {
-            return Ok(latched.answer());
-        }
-        let mut decision = self.decide(state, request);
+        let mut decision = self.common.decide(request);
         if decision.provider == RSF_RR_FSR
-            && let Err(why) = self.separate(state, decision.raw_signals)
+            && let Err(why) = self.separate(&mut state, decision.raw_signals)
         {
             self.log
                 .say(&format!("FSR Ray Regeneration did not start: {why}."));
-            state.fail(RSF_RR_FSR);
-            decision = self.decide(state, request);
+            self.common.fail(RSF_RR_FSR);
+            decision = self.common.decide(request);
         }
         if decision.kind != RSF_RR_KIND_SEPARATE {
             state.retire();
+            self.common.set_fsr_defaults(None);
         }
-        let history_reset = decision.provider != state.last;
-        state.last = decision.provider;
-        let said = Some((decision.provider, decision.reason, decision.missing));
-        if state.said != said {
-            state.said = said;
-            self.log
-                .say(&format!("Ray reconstruction: {}", decision.text));
-        }
-        let text = c_text(&decision.text);
-        let latched = state.latched.insert(Latched {
-            frame: request.frame,
-            render,
-            decision,
-            history_reset,
-            text,
-        });
-        Ok(latched.answer())
+        Ok(self.common.latch(request, decision))
     }
 
     /// The description of a texture that covers `extent` on this device, or none.
@@ -612,12 +430,11 @@ impl Shared {
     }
 
     /// Whether everything the decision reads is there, and says what is not.
-    fn complete(&self, frame: &rsf_rr12_frame, latched: &Latched) -> bool {
+    fn complete(&self, frame: &rsf_rr12_frame, latched: Latch) -> bool {
         let absent = textures(frame)
             .into_iter()
             .filter(|&(input, texture)| {
-                latched.decision.inputs & input != 0
-                    && self.covering(texture, latched.render).is_none()
+                latched.inputs & input != 0 && self.covering(texture, latched.render).is_none()
             })
             .fold(0, |absent, (input, _)| absent | input);
         if absent != 0 {
@@ -645,26 +462,26 @@ impl Shared {
     pub(super) fn denoise(&self, list: Handle, frame: &rsf_rr12_frame, slot: u32) -> i32 {
         let mut guard = lock(&self.state);
         let state = &mut *guard;
-        let latched = state
-            .latched
-            .as_ref()
-            .filter(|it| it.frame == frame.frame && it.decision.kind == RSF_RR_KIND_SEPARATE);
-        if latched.is_none() || state.denoised == Some(frame.frame) {
+        let latched = self
+            .common
+            .latched(frame.frame)
+            .filter(|it| it.kind == RSF_RR_KIND_SEPARATE);
+        let Some(latched) = latched.filter(|_| state.denoised != Some(frame.frame)) else {
             self.log.say(&format!(
                 "Ray reconstruction of frame {} was asked for without a decision for it, or twice.",
                 frame.frame
             ));
             return NOT_READY;
-        }
+        };
         state.slot_reused(slot);
-        let result = self.denoise_latched(state, list, frame, slot);
+        let result = self.denoise_latched(state, latched, list, frame, slot);
         match result {
             Ok(()) => {
                 state.denoised = Some(frame.frame);
                 OK
             }
             Err(result) => {
-                state.fail(RSF_RR_FSR);
+                self.common.fail(RSF_RR_FSR);
                 self.log.say(&format!(
                     "FSR Ray Regeneration did not take frame {}: {result}. The game's own denoiser \
                      runs from the next frame on.",
@@ -678,11 +495,13 @@ impl Shared {
     fn denoise_latched(
         &self,
         state: &mut State,
+        latched: Latch,
         list: Handle,
         frame: &rsf_rr12_frame,
         slot: u32,
     ) -> Result<(), i32> {
-        let (Some(latched), Some(separate)) = (&state.latched, &mut state.separate) else {
+        let settings = self.common.settings();
+        let Some(separate) = &mut state.separate else {
             return Err(NOT_READY);
         };
         let render = latched.render;
@@ -748,13 +567,13 @@ impl Shared {
             ),
             (frame.roughness.is_null(), passes::ROUGHNESS_IN_NORMALS),
             (
-                latched.decision.inputs & RSF_RR_INPUT_TRANSPARENCY != 0,
+                latched.inputs & RSF_RR_INPUT_TRANSPARENCY != 0,
                 passes::TRANSPARENCY,
             ),
             (frame.motion_camera_included != 0, passes::MOTION_WHOLE),
             (camera.motion_jittered != 0, passes::MOTION_JITTERED),
             (
-                latched.decision.inputs & RSF_RR_INPUT_MOTION_DEPTH != 0,
+                latched.inputs & RSF_RR_INPUT_MOTION_DEPTH != 0,
                 passes::MOTION_DEPTH,
             ),
             (history.is_some(), passes::HISTORY),
@@ -781,7 +600,7 @@ impl Shared {
             flags,
             unused: [0; 3],
         };
-        separate.context.configure(&state.settings);
+        separate.context.configure(&settings);
         // From here on the list uses it.
         state.separate_slots |= 1 << slot;
         separate
@@ -789,7 +608,7 @@ impl Shared {
             .prepare(commands, slot as usize, frame, &constants)
             .ok_or(FEATURE_FAILED)?;
         let [diffuse_albedo, specular_albedo] = separate.passes.albedos();
-        let sample = state.settings.fsr_jitter_as_in_sample;
+        let sample = settings.fsr_jitter_as_in_sample;
         separate.index = separate.index.wrapping_add(1);
         let done = separate.context.dispatch(&fsr::Dispatch {
             list,
@@ -845,19 +664,18 @@ impl Shared {
         slot: u32,
         dlss: bool,
     ) -> Result<Option<(rsf_sr12_rr_guides, u32)>, i32> {
-        let mut state = lock(&self.state);
-        state.slot_reused(slot);
-        let latched = state
-            .latched
-            .as_ref()
-            .filter(|it| it.frame == native_frame && frame.frame == native_frame);
+        lock(&self.state).slot_reused(slot);
+        let latched = self
+            .common
+            .latched(native_frame)
+            .filter(|_| frame.frame == native_frame);
         let Some(latched) = latched else {
             self.log.say(&format!(
                 "Frame {native_frame} reached the upscaler without rsf_rr12_begin_frame."
             ));
             return Err(NOT_READY);
         };
-        match latched.decision.kind {
+        match latched.kind {
             RSF_RR_KIND_JOINT => {}
             RSF_RR_KIND_SEPARATE => {
                 // Its failure was said, and the next frame is the game's own denoiser's.
@@ -873,11 +691,11 @@ impl Shared {
             return Err(INVALID_ARGUMENT);
         }
         if !self.complete(frame, latched) {
-            state.fail(RSF_RR_DLSS);
+            self.common.fail(RSF_RR_DLSS);
             return Err(INVALID_ARGUMENT);
         }
         let optional = |input: u32, texture: Handle| {
-            if latched.decision.inputs & input != 0 {
+            if latched.inputs & input != 0 {
                 texture
             } else {
                 std::ptr::null_mut()
@@ -896,7 +714,7 @@ impl Shared {
             ),
             specular_motion: optional(RSF_RR_INPUT_SPECULAR_MOTION, frame.specular_motion),
         };
-        Ok(Some((guides, state.settings.dlss_preset)))
+        Ok(Some((guides, self.common.settings().dlss_preset)))
     }
 
     /// Whether the joint provider took the frame it was given. One refusal ends it: the frame came
@@ -907,48 +725,8 @@ impl Shared {
                 "DLSS Ray Reconstruction did not take the frame. The game's own denoiser runs from \
                  the next frame on.",
             );
-            lock(&self.state).fail(RSF_RR_DLSS);
+            self.common.fail(RSF_RR_DLSS);
         }
-    }
-
-    pub(crate) fn settings(&self) -> Settings {
-        lock(&self.state).settings
-    }
-
-    pub(crate) fn set_settings(&self, settings: Settings) {
-        let mut state = lock(&self.state);
-        state.failed = 0;
-        state.settings = settings;
-        drop(state);
-        if let Some(store) = &self.store
-            && !store.save(&settings)
-        {
-            self.log.say(
-                "The ray reconstruction settings could not be saved; they hold until the end.",
-            );
-        }
-    }
-
-    /// What the overlay shows: the settings, the last frame's decision and AMD's defaults.
-    pub(super) fn shown(&self) -> Shown {
-        let state = lock(&self.state);
-        Shown {
-            settings: state.settings,
-            provider: state
-                .latched
-                .as_ref()
-                .map_or(RSF_RR_OFF, |it| it.decision.provider),
-            text: state
-                .latched
-                .as_ref()
-                .map(|it| it.text.clone())
-                .unwrap_or_default(),
-            fsr_defaults: state.fsr_defaults.filter(|_| state.separate.is_some()),
-        }
-    }
-
-    pub(super) fn capability_text(&self, index: usize) -> &CString {
-        &self.texts[index]
     }
 
     #[cfg(test)]
@@ -957,35 +735,9 @@ impl Shared {
     }
 }
 
-pub(super) struct Shown {
-    pub(super) settings: Settings,
-    pub(super) provider: u32,
-    pub(super) text: CString,
-    pub(super) fsr_defaults: Option<[f32; RSF_RR_FSR_VALUES as usize]>,
-}
-
-impl Latched {
-    fn answer(&self) -> rsf_rr12_decision {
-        let decision = &self.decision;
-        rsf_rr12_decision {
-            struct_size: size_of::<rsf_rr12_decision>() as u32,
-            provider: decision.provider,
-            kind: decision.kind,
-            reason: decision.reason,
-            raw_signals: decision.raw_signals,
-            denoise: u32::from(decision.kind == RSF_RR_KIND_SEPARATE),
-            sr_backend: decision.sr_backend,
-            inputs: decision.inputs,
-            missing: decision.missing,
-            history_reset: u32::from(self.history_reset),
-            text_utf8: self.text.as_ptr(),
-        }
-    }
-}
-
 /// The context behind the interface's opaque pointer.
 pub(crate) unsafe fn shared<'a>(context: *const rsf_rr12) -> Option<&'a Shared> {
-    unsafe { context.cast::<Owner>().as_ref() }.map(|owner| &*owner.0)
+    unsafe { context.cast::<Owner>().as_ref() }.map(|owner| &owner.0)
 }
 
 #[unsafe(no_mangle)]
@@ -996,7 +748,7 @@ unsafe extern "C" fn rsf_rr12_create(setup: *const rsf_rr12_setup, out: *mut *mu
     *out = std::ptr::null_mut();
     match unsafe { create(setup) } {
         Ok(owner) => {
-            super::panel::show(&owner.0);
+            super::panel::show(&owner.0.common);
             *out = Box::into_raw(Box::new(owner)).cast();
             OK
         }
@@ -1055,7 +807,7 @@ unsafe extern "C" fn rsf_rr12_get_options(
 ) -> i32 {
     match unsafe { shared(context) } {
         Some(context) if unsafe { has_capacity(options) } => {
-            unsafe { options.write(context.settings().write()) };
+            unsafe { options.write(context.common.settings().write()) };
             OK
         }
         _ => INVALID_ARGUMENT,
@@ -1071,7 +823,7 @@ unsafe extern "C" fn rsf_rr12_set_options(
     let (Some(context), Some(settings)) = (unsafe { shared(context) }, settings) else {
         return INVALID_ARGUMENT;
     };
-    context.set_settings(settings);
+    context.common.set_settings(settings);
     OK
 }
 
@@ -1081,24 +833,12 @@ unsafe extern "C" fn rsf_rr12_get_provider(
     id: u32,
     out: *mut rsf_rr12_provider,
 ) -> i32 {
-    let (Some(context), Some(which)) = (unsafe { shared(context) }, provider(id)) else {
-        return INVALID_ARGUMENT;
-    };
-    if !unsafe { has_capacity(out) } {
-        return INVALID_ARGUMENT;
+    let provider = unsafe { shared(context) }.and_then(|context| context.common.provider(id));
+    match provider {
+        Some(provider) if unsafe { has_capacity(out) } => {
+            unsafe { out.write(provider) };
+            OK
+        }
+        _ => INVALID_ARGUMENT,
     }
-    let index = PROVIDERS.iter().position(|it| it.id == id).unwrap_or(0);
-    let (required, optional) = which.contract();
-    unsafe {
-        out.write(rsf_rr12_provider {
-            struct_size: size_of::<rsf_rr12_provider>() as u32,
-            kind: which.kind,
-            reason: context.capabilities[index].reason,
-            required,
-            optional,
-            name_utf8: which.name.as_ptr(),
-            text_utf8: context.texts[index].as_ptr(),
-        });
-    }
-    OK
 }

@@ -1,18 +1,27 @@
 // SPDX-License-Identifier: MIT
-//! Ray reconstruction behind `rescaleframe/ray_reconstruction_d3d12.h`: which provider takes a
-//! frame, what it needs of the engine and why one is not there. The context is in `owner`, FSR Ray
-//! Regeneration in `fsr` and its input and output passes in `passes`. DLSS Ray Reconstruction is
-//! evaluated by the D3D12 upscaling context (sr12.rs), whose place it takes.
+//! Ray reconstruction behind `rescaleframe/ray_reconstruction_d3d12.h` and
+//! `rescaleframe/ray_reconstruction_vulkan.h`: which provider takes a frame, what it needs of the
+//! engine and why one is not there, by one decision for both. `common` holds that decision, the
+//! settings and what the overlay shows.
+//!
+//! On Direct3D 12 the context is in `owner`, FSR Ray Regeneration in `fsr` and its input and output
+//! passes in `passes`; DLSS Ray Reconstruction is evaluated by the upscaling context (sr12.rs), whose
+//! place it takes. On Vulkan the context is in `vulkan` and DLSS Ray Reconstruction in `ngx_vk`.
 use crate::sys::*;
 
+mod common;
 mod fsr;
 #[allow(clippy::useless_transmute)]
 mod fsr_abi;
+mod ngx_vk;
 mod owner;
 mod panel;
 mod passes;
 #[cfg(test)]
 mod tests;
+mod vulkan;
+#[cfg(test)]
+mod vulkan_tests;
 
 pub(crate) use owner::{Shared, shared};
 pub(crate) use panel::Panel;
@@ -300,7 +309,14 @@ pub(crate) fn decide(ask: &Ask, capabilities: &Capabilities, failed: u32) -> Dec
             nearest
                 .filter(|no| nearness(no.reason) != 0)
                 .unwrap_or_else(|| {
-                    let text = NO_PROVIDER.to_owned();
+                    let mut text = NO_PROVIDER.to_owned();
+                    for other in capabilities
+                        .iter()
+                        .filter(|it| it.reason == RSF_RR_REASON_API)
+                    {
+                        text.push(' ');
+                        text.push_str(&other.text);
+                    }
                     Decision::none(ask, RSF_RR_REASON_NO_PROVIDER, 0, text)
                 })
         }
@@ -318,7 +334,7 @@ pub(crate) fn decide(ask: &Ask, capabilities: &Capabilities, failed: u32) -> Dec
     decision
 }
 
-/// The settings of all providers, as `rsf_rr12_options` has them.
+/// The settings of all providers, as `rsf_rr_options` has them.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Settings {
     pub(crate) choice: u32,
@@ -392,7 +408,7 @@ pub(crate) fn preset_valid(preset: u32) -> bool {
 }
 
 impl Settings {
-    pub(crate) fn read(options: &rsf_rr12_options) -> Option<Self> {
+    pub(crate) fn read(options: &rsf_rr_options) -> Option<Self> {
         if options.choice >= RSF_RR_CHOICES || !preset_valid(options.dlss_preset) {
             return None;
         }
@@ -413,9 +429,9 @@ impl Settings {
         Some(settings)
     }
 
-    pub(crate) fn write(&self) -> rsf_rr12_options {
-        rsf_rr12_options {
-            struct_size: size_of::<rsf_rr12_options>() as u32,
+    pub(crate) fn write(&self) -> rsf_rr_options {
+        rsf_rr_options {
+            struct_size: size_of::<rsf_rr_options>() as u32,
             choice: self.choice,
             dlss_preset: self.dlss_preset,
             fsr: self.fsr.map(|value| value.unwrap_or(-1.0)),

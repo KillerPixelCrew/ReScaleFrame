@@ -7,6 +7,11 @@
 //!
 //! NGX is started once for a process and one device, and stays: Streamline's frame generation uses
 //! the same NGX, and shutting it down would take it away there as well.
+use crate::dlss_ngx::{
+    API, AUTO_EXPOSURE, Code, CommonInfo, DEPTH_INVERTED, Description, Handle, IS_HDR,
+    MOTION_LOW_RES, Parameters, QUALITY_VALUES, RAY_RECONSTRUCTION, SUCCESS, SUPER_SAMPLING,
+    entries, load_core, returned, wide,
+};
 use crate::input_dump::Log;
 use crate::sys::rsf_sr12_rr_guides as Guides;
 use crate::sys::{rsf_dlss_setup as Setup, rsf_sr_frame as Frame};
@@ -14,84 +19,9 @@ use rsf_game_sys::backend_result::{
     FEATURE_FAILED, INIT_FAILED, INVALID_ARGUMENT, LOAD_FAILED, MISSING_ENTRY_POINT, NOT_SUPPORTED,
     OK, STALE_RESOURCES, WRONG_API,
 };
-use std::ffi::{CStr, CString, c_char, c_void};
-use std::os::windows::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::ffi::{CStr, c_char, c_void};
 use std::ptr::{null, null_mut};
 use std::sync::{Mutex, MutexGuard};
-
-type Handle = *mut c_void;
-type Code = u32;
-
-const SUCCESS: Code = 1;
-/// The NGX API these calls follow (`NVSDK_NGX_VERSION_API_MACRO`).
-const API: i32 = 0x15;
-const SUPER_SAMPLING: i32 = 1;
-const RAY_RECONSTRUCTION: i32 = 13;
-
-const IS_HDR: i32 = 1;
-const MOTION_LOW_RES: i32 = 1 << 1;
-const DEPTH_INVERTED: i32 = 1 << 3;
-const AUTO_EXPOSURE: i32 = 1 << 6;
-
-/// `NVSDK_NGX_PerfQuality_Value` of `rsf_quality`: DLAA, quality, balanced, performance, ultra
-/// performance.
-const QUALITY_VALUES: [i32; 5] = [5, 2, 1, 0, 3];
-
-/// The preset hints, one for each mode, behind the feature's prefix.
-const MODES: [&str; 6] = [
-    "DLAA",
-    "Quality",
-    "Balanced",
-    "Performance",
-    "UltraPerformance",
-    "UltraQuality",
-];
-
-#[repr(C)]
-struct PathList {
-    paths: *const *const u16,
-    count: u32,
-}
-
-#[repr(C)]
-struct Logging {
-    callback: *const c_void,
-    level: i32,
-    only_callback: bool,
-}
-
-/// `NVSDK_NGX_FeatureCommonInfo`.
-#[repr(C)]
-struct CommonInfo {
-    paths: PathList,
-    internal: *const c_void,
-    logging: Logging,
-}
-
-const _: () = assert!(size_of::<CommonInfo>() == 40);
-
-macro_rules! entries {
-    ($($field:ident: $symbol:literal ($($arg:ty),*);)*) => {
-        #[derive(Clone, Copy)]
-        struct Entries {
-            $($field: unsafe extern "C" fn($($arg),*) -> Code),*
-        }
-
-        impl Entries {
-            /// The driver's own entry points, which the SDK's library wraps.
-            unsafe fn resolve(module: Handle) -> Option<Self> {
-                use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
-                Some(Self {
-                    $($field: unsafe {
-                        let entry = GetProcAddress(module, $symbol.as_ptr().cast())?;
-                        std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "C" fn($($arg),*) -> Code>(entry)
-                    }),*
-                })
-            }
-        }
-    };
-}
 
 entries! {
     init: c"NVSDK_NGX_D3D12_Init_ProjectID"(
@@ -104,89 +34,6 @@ entries! {
     evaluate: c"NVSDK_NGX_D3D12_EvaluateFeature"(Handle, Handle, Handle, *const c_void);
     release: c"NVSDK_NGX_D3D12_ReleaseFeature"(Handle);
 }
-
-/// Keeps each call a call: the driver finds its caller's module by the return address.
-#[inline(always)]
-fn returned(code: Code) -> Code {
-    unsafe { std::ptr::read_volatile(&code) }
-}
-
-// The getters and setters of `NVSDK_NGX_Parameter`, a class without a virtual destructor. MSVC
-// lays overloads out in the reverse of their declaration, within each group of eight.
-const SLOT_FLOAT: usize = 6;
-const SLOT_UINT: usize = 4;
-const SLOT_INT: usize = 3;
-const SLOT_D3D12: usize = 1;
-const SLOT_POINTER: usize = 0;
-const GETTERS: usize = 8;
-
-/// A parameter block of NGX's.
-struct Parameters {
-    raw: Handle,
-    destroy: unsafe extern "C" fn(Handle) -> Code,
-}
-
-impl Drop for Parameters {
-    fn drop(&mut self) {
-        unsafe { (self.destroy)(self.raw) };
-    }
-}
-
-impl Parameters {
-    unsafe fn made(
-        make: unsafe extern "C" fn(*mut Handle) -> Code,
-        destroy: unsafe extern "C" fn(Handle) -> Code,
-    ) -> Result<Self, Code> {
-        let mut raw = null_mut();
-        let code = returned(unsafe { make(&mut raw) });
-        if code != SUCCESS || raw.is_null() {
-            return Err(code);
-        }
-        Ok(Self { raw, destroy })
-    }
-
-    unsafe fn slot(&self, index: usize) -> Handle {
-        unsafe { (*self.raw.cast::<*const Handle>()).add(index).read() }
-    }
-}
-
-macro_rules! accessors {
-    ($($set:ident $($get:ident)?: $value:ty, $slot:expr;)*) => {
-        impl Parameters {
-            $(
-                fn $set(&self, name: &CStr, value: $value) {
-                    unsafe {
-                        let call = std::mem::transmute::<Handle, unsafe extern "C" fn(Handle, *const c_char, $value)>(self.slot($slot));
-                        call(self.raw, name.as_ptr(), value);
-                    }
-                }
-                $(
-                    fn $get(&self, name: &CStr) -> Option<$value> {
-                        let mut value = unsafe { std::mem::zeroed() };
-                        let code = unsafe {
-                            let call = std::mem::transmute::<Handle, unsafe extern "C" fn(Handle, *const c_char, *mut $value) -> Code>(
-                                self.slot(GETTERS + $slot),
-                            );
-                            call(self.raw, name.as_ptr(), &mut value)
-                        };
-                        (returned(code) == SUCCESS).then_some(value)
-                    }
-                )?
-            )*
-        }
-    };
-}
-
-accessors! {
-    set_float: f32, SLOT_FLOAT;
-    set_uint get_uint: u32, SLOT_UINT;
-    set_int get_int: i32, SLOT_INT;
-    set_texture: Texture, SLOT_D3D12;
-    set_pointer get_pointer: Handle, SLOT_POINTER;
-}
-
-/// An `ID3D12Resource*`.
-type Texture = Handle;
 
 struct Started {
     entries: Entries,
@@ -207,79 +54,6 @@ fn ngx() -> MutexGuard<'static, Option<Started>> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn wide(path: &std::path::Path) -> Vec<u16> {
-    path.as_os_str().encode_wide().chain([0]).collect()
-}
-
-/// The driver's `nvngx.dll`: where its service says, else in the driver store.
-fn load_core() -> Option<Handle> {
-    use windows_sys::Win32::System::LibraryLoader::{
-        GetModuleHandleW, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
-    };
-    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
-    for name in ["nvngx.dll", "_nvngx.dll"] {
-        let module = unsafe { GetModuleHandleW(wide(name.as_ref()).as_ptr()) };
-        if !module.is_null() {
-            return Some(module);
-        }
-    }
-    let mut system = [0u16; 260];
-    let length = unsafe { GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) } as usize;
-    let system = PathBuf::from(String::from_utf16_lossy(system.get(..length)?));
-    let store = system.join("DriverStore\\FileRepository");
-    let mut found: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(store)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with("nv"))
-        .flat_map(|entry| ["nvngx.dll", "_nvngx.dll"].map(|name| entry.path().join(name)))
-        .filter_map(|path| Some((path.metadata().ok()?.modified().ok()?, path)))
-        .collect();
-    found.sort();
-    let paths = [
-        core_folder().map(|folder| folder.join("_nvngx.dll")),
-        core_folder().map(|folder| folder.join("nvngx.dll")),
-    ]
-    .into_iter()
-    .flatten()
-    .chain(found.into_iter().rev().map(|(_, path)| path));
-    for path in paths {
-        let module = unsafe {
-            LoadLibraryExW(
-                wide(&path).as_ptr(),
-                null_mut(),
-                LOAD_WITH_ALTERED_SEARCH_PATH,
-            )
-        };
-        if !module.is_null() {
-            return Some(module);
-        }
-    }
-    None
-}
-
-/// `FullPath` of the driver service's `NGXCore` key.
-fn core_folder() -> Option<PathBuf> {
-    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
-    let key = wide("SYSTEM\\CurrentControlSet\\Services\\nvlddmkm\\NGXCore".as_ref());
-    let value = wide("FullPath".as_ref());
-    let mut text = [0u16; 1024];
-    let mut bytes = size_of_val(&text) as u32;
-    let code = unsafe {
-        RegGetValueW(
-            HKEY_LOCAL_MACHINE,
-            key.as_ptr(),
-            value.as_ptr(),
-            RRF_RT_REG_SZ,
-            null_mut(),
-            text.as_mut_ptr().cast(),
-            &mut bytes,
-        )
-    };
-    let length = text.iter().position(|&unit| unit == 0)?;
-    (code == 0 && length != 0).then(|| String::from_utf16_lossy(&text[..length]).into())
-}
-
 unsafe fn start(
     device: Handle,
     setup: &Setup,
@@ -289,18 +63,7 @@ unsafe fn start(
     let module = load_core().ok_or(LOAD_FAILED)?;
     let entries = unsafe { Entries::resolve(module) }.ok_or(MISSING_ENTRY_POINT)?;
     let pointers: Vec<*const u16> = directories.iter().map(|path| path.as_ptr()).collect();
-    let info = Box::new(CommonInfo {
-        paths: PathList {
-            paths: pointers.as_ptr(),
-            count: pointers.len() as u32,
-        },
-        internal: null(),
-        logging: Logging {
-            callback: null(),
-            level: 0,
-            only_callback: false,
-        },
-    });
+    let info = Box::new(CommonInfo::over(&pointers));
     let data = if setup.log_directory_utf8.is_null() {
         wide(&std::env::temp_dir())
     } else {
@@ -371,29 +134,8 @@ pub(super) unsafe fn open(
 pub(super) fn plan(width: u32, height: u32, quality: u32) -> Result<(u32, u32), i32> {
     let held = ngx();
     let parameters = &held.as_ref().ok_or(INIT_FAILED)?.capabilities;
-    let quality = *QUALITY_VALUES
-        .get(quality as usize)
-        .ok_or(INVALID_ARGUMENT)?;
-    let callback = parameters
-        .get_pointer(c"DLSSOptimalSettingsCallback")
-        .filter(|callback| !callback.is_null())
-        .ok_or(MISSING_ENTRY_POINT)?;
-    parameters.set_uint(c"Width", width);
-    parameters.set_uint(c"Height", height);
-    parameters.set_int(c"PerfQualityValue", quality);
-    parameters.set_int(c"RTXValue", 0);
-    let call =
-        unsafe { std::mem::transmute::<Handle, unsafe extern "C" fn(Handle) -> Code>(callback) };
-    if returned(unsafe { call(parameters.raw) }) != SUCCESS {
-        return Err(FEATURE_FAILED);
-    }
-    match (
-        parameters.get_uint(c"OutWidth"),
-        parameters.get_uint(c"OutHeight"),
-    ) {
-        (Some(width), Some(height)) if width != 0 && height != 0 => Ok((width, height)),
-        _ => Err(FEATURE_FAILED),
-    }
+    let range = parameters.plan(c"DLSSOptimalSettingsCallback", width, height, quality)?;
+    Ok(range.planned.into())
 }
 
 /// What a feature was made for: another one of these needs another feature.
@@ -508,29 +250,15 @@ fn create(entries: &Entries, evaluation: &Evaluation<'_>, made: Made) -> Result<
             evaluation.preset,
         ),
     };
-    for mode in MODES {
-        if let Ok(hint) = CString::new(format!("{prefix}.Hint.Render.Preset.{mode}")) {
-            parameters.set_uint(&hint, preset);
-        }
-    }
-    for (name, value) in [
-        (c"CreationNodeMask", 1),
-        (c"VisibilityNodeMask", 1),
-        (c"Width", made.render[0]),
-        (c"Height", made.render[1]),
-        (c"OutWidth", made.output[0]),
-        (c"OutHeight", made.output[1]),
-    ] {
-        parameters.set_uint(name, value);
-    }
-    parameters.set_int(c"PerfQualityValue", quality);
-    parameters.set_int(c"DLSS.Feature.Create.Flags", made.flags);
-    parameters.set_int(c"DLSS.Enable.Output.Subrects", 0);
-    if evaluation.guides.is_some() {
-        parameters.set_int(c"DLSS.Denoise.Mode", 1);
-        parameters.set_uint(c"DLSS.Roughness.Mode", u32::from(made.packed_roughness));
-        parameters.set_uint(c"DLSS.Use.HW.Depth", 1);
-    }
+    parameters.describe(&Description {
+        prefix,
+        preset,
+        render: made.render,
+        output: made.output,
+        quality,
+        flags: made.flags,
+        packed_roughness: evaluation.guides.map(|_| made.packed_roughness),
+    });
     let mut raw = null_mut();
     let code = returned(unsafe { (entries.create)(evaluation.list, id, parameters.raw, &mut raw) });
     log.say(&format!(

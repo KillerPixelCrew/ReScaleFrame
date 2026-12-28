@@ -6,6 +6,7 @@
 #include <rescaleframe/native_streamline_vulkan.h>
 #include <rescaleframe/native_vulkan_host.h>
 #include <rescaleframe/native_xess_vulkan_requirements.h>
+#include <rescaleframe/ray_reconstruction_vulkan.h>
 #include "rust_export.h"
 
 /* vulkan_host.rs */
@@ -109,3 +110,16 @@ RSF_EXPORT(rsf_xessvk_initialize)
 RSF_EXPORT(rsf_xessvk_instance_requirements)
 RSF_EXPORT(rsf_xessvk_device_requirements)
 RSF_EXPORT(rsf_xessvk_shutdown)
+
+/* ray_reconstruction/vulkan.rs */
+RSF_EXPORT(rsf_rrvk_instance_requirements)
+RSF_EXPORT(rsf_rrvk_device_requirements)
+RSF_EXPORT(rsf_rrvk_create)
+RSF_EXPORT(rsf_rrvk_destroy)
+RSF_EXPORT(rsf_rrvk_set_size)
+RSF_EXPORT(rsf_rrvk_begin_frame)
+RSF_EXPORT(rsf_rrvk_denoise)
+RSF_EXPORT(rsf_rrvk_evaluate)
+RSF_EXPORT(rsf_rrvk_get_options)
+RSF_EXPORT(rsf_rrvk_set_options)
+RSF_EXPORT(rsf_rrvk_get_provider)

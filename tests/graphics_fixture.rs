@@ -23,6 +23,8 @@ mod motion_resolve;
 mod native_reinsert;
 #[path = "native_sr_vulkan.rs"]
 mod native_sr_vulkan;
+#[path = "ray_reconstruction_vulkan.rs"]
+mod ray_reconstruction_vulkan;
 #[path = "sampler_bias.rs"]
 mod sampler_bias;
 #[path = "sharpening.rs"]

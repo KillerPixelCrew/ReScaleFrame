@@ -66,6 +66,17 @@ const EXPORTS: &[&CStr] = &[
     c"rsf_fgvk_present",
     c"rsf_fgvk_destroy",
     c"rsf_fgvk_present_source",
+    c"rsf_rrvk_instance_requirements",
+    c"rsf_rrvk_device_requirements",
+    c"rsf_rrvk_create",
+    c"rsf_rrvk_destroy",
+    c"rsf_rrvk_set_size",
+    c"rsf_rrvk_begin_frame",
+    c"rsf_rrvk_denoise",
+    c"rsf_rrvk_evaluate",
+    c"rsf_rrvk_get_options",
+    c"rsf_rrvk_set_options",
+    c"rsf_rrvk_get_provider",
 ];
 
 // No Vulkan handles are needed to check the production DLL's output-clearing rules.
