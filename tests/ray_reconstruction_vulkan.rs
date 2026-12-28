@@ -29,6 +29,16 @@ const GENERAL: vk::ImageLayout = vk::ImageLayout::GENERAL;
 const WAIT_NS: u64 = 15_000_000_000;
 
 static ERRORS: AtomicU32 = AtomicU32::new(0);
+/// Of images NVIDIA's library makes and names itself. With its default model the first evaluation of a
+/// network reads two of them before it gave them a layout (nvngx_dlssd.dll 310.9.1). They hold nothing
+/// of ours, and nothing here can reach them.
+static THEIRS: AtomicU32 = AtomicU32::new(0);
+
+fn is_theirs(message: &str) -> bool {
+    message.contains("expects VkImage")
+        && message.contains("[nv.ngx.dlssd.resource]")
+        && message.contains("VUID-vkCmdDraw-None-09600")
+}
 
 unsafe extern "system" fn heard(
     _: vk::DebugUtilsMessageSeverityFlagsEXT,
@@ -36,9 +46,11 @@ unsafe extern "system" fn heard(
     data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
     _: *mut c_void,
 ) -> vk::Bool32 {
-    ERRORS.fetch_add(1, Ordering::Relaxed);
     let text = unsafe { (*data).message_as_c_str() }.unwrap_or(c"");
-    eprintln!("validation: {}", text.to_string_lossy());
+    let text = text.to_string_lossy();
+    let count = if is_theirs(&text) { &THEIRS } else { &ERRORS };
+    count.fetch_add(1, Ordering::Relaxed);
+    eprintln!("validation: {text}");
     vk::FALSE
 }
 
@@ -639,7 +651,11 @@ extern "C" fn rsf_rr_vulkan_fixture() -> i32 {
         .and_then(|directory| run(&directory))
     {
         Ok(true) => {
-            println!("PASS: DLSS Ray Reconstruction on Vulkan under validation");
+            println!(
+                "PASS: DLSS Ray Reconstruction on Vulkan under validation, {} messages about images \
+                 of NVIDIA's own",
+                THEIRS.load(Ordering::Relaxed)
+            );
             0
         }
         Ok(false) => 77,

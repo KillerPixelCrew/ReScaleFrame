@@ -1,9 +1,12 @@
-# Ray reconstruction (Direct3D 12)
+# Ray reconstruction (Direct3D 12 and Vulkan)
 
 The noise of traced rays is taken out by the graphics card vendor's network in place of the game's own
-denoiser. It is a choice of its own beside the upscaler: off, automatic, or a provider by name. The
-contract is `runtime/orchestrator/include/rescaleframe/ray_reconstruction_d3d12.h`, the owner
-`runtime/orchestrator/src/ray_reconstruction.rs` and the files in the folder of that name.
+denoiser. It is a choice of its own beside the upscaler: off, automatic, or a provider by name. What is the
+same under both graphics interfaces stands in
+`runtime/orchestrator/include/rescaleframe/ray_reconstruction.h`, the calls in
+`ray_reconstruction_d3d12.h` and `ray_reconstruction_vulkan.h` beside it. The owner is
+`runtime/orchestrator/src/ray_reconstruction.rs` with the files in the folder of that name. All that
+follows is of Direct3D 12 until [Vulkan](#vulkan).
 
 | Provider | Kind | Cards | State on 2026-12-22 |
 | --- | --- | --- | --- |
@@ -185,17 +188,96 @@ The interface has room for both: a separate provider with the next number.
 
 ## Vulkan
 
-Not built. What it would take:
+State on 2026-12-28: **runs in its card test, on pictures of one colour. No engine's picture was seen.** On an RTX 5080
+(driver 621.47, `nvngx_dlssd.dll` 310.9.1) a grey of 0.25 came back as 0.248 to 0.250 at 960x540, at 960x544 and with model D, each to
+1920x1080. Nothing measured above says anything about it. `decide`, the settings, their file and the overlay are the
+same code for both.
 
-- **DLSS:** NGX's Vulkan entry points for the same feature and parameters, as `runtime/vulkan/ngx` uses them
-  for super resolution, or Streamline's `kFeatureDLSS_RR`. The decision, the options and the overlay
-  are free of any graphics interface; the context (`owner.rs`) and `rsf_sr12_inputs` are not.
-- **FSR:** the SDK 2.4.0 has no denoiser for Vulkan: `signedbin` holds `_vk` files for the loader, the
-  upscaler and frame generation only. It would go by a shared Direct3D 12 device, as FSR 4 does here.
+The validation layer has nothing against our images. It names two images NVIDIA's library makes for itself
+(`nv.ngx.dlssd.resource`), read before they have a layout when a network of the default model is evaluated for the first time; model D has none. The
+test counts them apart from all others.
+
+| Provider | On Vulkan |
+| --- | --- |
+| DLSS Ray Reconstruction | Runs in the card test: NGX itself, without Streamline (`ray_reconstruction/ngx_vk.rs`) |
+| FSR Ray Regeneration | Refused by name, `RSF_RR_REASON_API`. FidelityFX SDK 2.4.0 has `amd_fidelityfx_denoiser_dx12.dll` in `signedbin` and none for Vulkan, though its loader, upscaler and frame generation have one. AMD's manual asks for DirectX 12 with Shader Model 6.6 and Windows 11 |
+
+### What an engine does
+
+1. **Before `vkCreateInstance`:** `rsf_rrvk_instance_requirements` names the instance extensions.
+2. **Before `vkCreateDevice`:** `rsf_rrvk_device_requirements` asks NVIDIA's library whether card, driver and
+   Windows can run it, and names the device extensions and features: `timelineSemaphore`, and
+   `bufferDeviceAddress`, which NVIDIA's query does not mention and DLSS uses.
+3. `rsf_rrvk_create` with what was enabled and a timeline semaphore. An extension or feature that is missing is
+   a refusal that names it.
+4. **Whenever the size changes:** `rsf_rrvk_set_size` with output, quality and the engine's own input extent.
+   NVIDIA's plan and range come back. An extent outside is refused with both numbers.
+5. **Each frame** the three steps of Direct3D 12: `rsf_rrvk_begin_frame`; `rsf_rrvk_denoise`, which no provider asks
+   for today; `rsf_rrvk_evaluate` in the upscaler's place, if the decision's kind is joint.
+
+A size that was not taken, or a frame of another one, leaves the rays to the engine's denoiser: the check
+comes before anything is traced.
+
+### What each input is
+
+From the "DLSS-RR Integration Guide" of August 2026 (Streamline 2.14.16); section numbers are its own. Inputs are in
+`SHADER_READ_ONLY_OPTIMAL` with `SAMPLED` usage, the picture in `GENERAL` with `STORAGE` ("DLSS Programming
+Guide", 3.4, which says sampled and storage image and does not write the layouts' names). NGX brings them back to that state.
+
+| Input | Needed | Formats taken | Guide |
+| --- | --- | --- | --- |
+| Colour with its noise | yes | RGBA16F, RGBA32F, B10G11R11F | 3.4.5: any with three channels |
+| Depth, device depth | yes | R32F, R16, every depth format, the depth view alone | 3.4.7 |
+| Motion, the camera's included | yes | RG16F, RG32F | 3.4.6 |
+| Normals, world space | yes | RGBA16F (advised), RGBA32F, RGBA16 and RGBA8 SNORM | 3.4.3 |
+| Roughness, linear | yes | first channel of any float or UNORM format, or alpha of the normals | 3.4.4 |
+| Diffuse albedo, half for the sky | yes | three channels, float or UNORM, no sRGB | 3.4.1 |
+| Specular albedo, zero for the sky | yes | the same | 3.4.2, appendix |
+| Length of the reflected ray | one of the two | R16F, R32F; 65504 where it hit nothing | 3.4.9 |
+| Motion of what a mirror shows | one of the two | RG16F, RG32F | 3.4.8 |
+| Mask of glass | not read | | none: the header calls the parameter reserved |
+| Exposure | not read | | 3.7 |
+
+"One of the two" is the guide's wish for good reflections. `decide` leaves both optional, as on Direct3D 12.
+For glass the guide has other ways: guides blended towards the pane (3.4.1), the pane's motion (3.4.8), or an
+overlay of its own (3.4.10) and the colour before transparency (3.4.11). The last two are not in the interface.
+
+### How it works inside
+
+- **A network is for one size, quality, model and depth direction.** Another one is made at the next evaluation; the old one
+  goes once the timeline has reached its last use. The guide has no dynamic resolution for it (3.3).
+- **Model:** default, D, E or F (3.13). NVIDIA advises the default.
+- **History** starts anew with `RSF_RRVK_RESET`, a gap in the frame numbers and a new network.
+- **A failure** ends the provider and lets go of its network; the call's result says it, the log says why, and the next
+  decision has `RSF_RR_REASON_FAILED`.
+- **NGX** starts once for a device and ends with its last context, before the device goes. `ngx_shared` leaves it
+  running where Streamline uses it as well.
+- `rsf_rrvk_destroy` waits for nothing: it says `NOT_READY` while the timeline is behind, and the context stays.
+
+### Open
+
+- The picture of an engine, with noise and movement, against that of Direct3D 12; times.
+- The range NVIDIA names was seen for one case: 960x540 to 1920x1080 for performance at 1920x1080. That it holds
+  1920x1088 for 3840x2160 is likely and was not asked.
+- NGX beside a Streamline that started it on the same device, and `ngx_shared` with it.
+- The Runtime's own Vulkan host (`vulkan_host.rs`) does not hand in guides, so its engines do not have it yet.
+
+### Checks
+
+`ray_reconstruction/vulkan_tests.rs` runs the context against a stand-in for the driver's NGX. `tests/rrvk_abi.c` holds
+layouts and refusals from C. `tests/ray_reconstruction_vulkan.rs` is for a card: DLSS under Khronos' validation layer,
+which it needs, with `RSF_VULKAN_RR_RUNTIME` naming the folder of `nvngx_dlssd.dll`:
+
+```powershell
+cargo test --locked -p rsf-orchestrator ray_reconstruction
+ctest --preset windows-debug -R "rrvk_abi|rr12_abi|ray_reconstruction_vulkan_device"
+```
 
 ## Sources
 
-NVIDIA, "DLSS-RR Integration Guide" and `ProgrammingGuideDLSS_RR.md` in Streamline 2.14.1. AMD, the files
+NVIDIA, "DLSS-RR Integration Guide" and `ProgrammingGuideDLSS_RR.md` in Streamline 2.14.1; for Vulkan the same
+guide, the "DLSS Programming Guide" (2.3, 3.2.2, 3.4, 5.2 to 5.6) and the NGX headers of 2.14.16, for facts
+alone. AMD, the files
 named above in FidelityFX SDK 2.4.0 of 2026-10-28. Intel, `xess_sr_developer_guide_english.md` and the
 headers of XeSS 3.0.2. For the room of `rr-check`: Heitz, "Sampling the GGX Distribution of Visible
 Normals" (JCGT 2018); "Ray Tracing Gems" (2019), chapter 32, for the averaged specular albedo, as both
