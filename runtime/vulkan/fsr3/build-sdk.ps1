@@ -192,9 +192,14 @@ if ($threadAnchors -ne 1) { throw 'The pinned SDK shader scheduling function cha
 $threadReplacement = 'set(SC_ARGS -num-threads=' + $ShaderThreads + ' "-glslangexe=' + $glslang + '" ${BASE_ARGS} ${API_BASE_ARGS} ${PERMUTATION_ARGS})'
 [IO.File]::WriteAllText($shaderCommands, $commandsText.Replace($threadAnchor, $threadReplacement), [Text.UTF8Encoding]::new($false))
 $previousVulkanSdk = $env:VULKAN_SDK
+# Same sources and tools, same bytes: without it the linker writes the time of the build into the DLL.
+$previousCl = $env:_CL_
+$previousLink = $env:_LINK_
 $lineWidthSources = Get-RsfFfxLineWidthSources $source
 try {
     $env:VULKAN_SDK = $vulkanRoot
+    $env:_CL_ = "$previousCl /Brepro".Trim()
+    $env:_LINK_ = "$previousLink /Brepro".Trim()
     & $cmake -S (Join-Path $source 'ffx-api') -B $build -G $generator -A x64 `
         "-DCMAKE_GENERATOR_INSTANCE=$($instance.installationPath)" -DFFX_API_BACKEND=VK_X64 `
         "-DVulkan_INCLUDE_DIR=$(Join-Path $vulkanRoot 'Include')" "-DVulkan_LIBRARY=$(Join-Path $vulkanRoot 'Lib/vulkan-1.lib')"
@@ -202,7 +207,11 @@ try {
     & $cmake --build $build --config $Configuration --target amd_fidelityfx_vk --parallel $Parallel
     if ($LASTEXITCODE -ne 0) { throw "FidelityFX SDK build failed: $LASTEXITCODE" }
     if ((Get-FileHash -LiteralPath $glslang -Algorithm SHA256).Hash -ne $glslangHash) { throw 'Pinned shader compiler changed during the build.' }
-} finally { $env:VULKAN_SDK = $previousVulkanSdk }
+} finally {
+    $env:VULKAN_SDK = $previousVulkanSdk
+    $env:_CL_ = $previousCl
+    $env:_LINK_ = $previousLink
+}
 $binaryName = if ($Configuration -eq 'Release') { 'amd_fidelityfx_vk.dll' } else { 'amd_fidelityfx_vkdrel.dll' }
 $built = Join-Path $source "ffx-api/bin/$binaryName"
 if (-not (Test-Path -LiteralPath $built -PathType Leaf)) { throw "The SDK build did not produce $built" }

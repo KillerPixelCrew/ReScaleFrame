@@ -29,6 +29,18 @@ correction identities. Both correction files enter the Godot runtime build key.
 Consumers that require schema 1 must adopt the schema 2 identity checks before
 accepting the new runtime. [Build and device evidence](../../../../docs/research/fidelityfx-vulkan-line-width.md).
 
+`fsr2-storage-formats.json` does for two images of FSR 2 what the luma history correction does for FSR 3:
+`rw_dilatedDepth` is R32F and was declared `r16f`, `rw_prepared_input_color` is RGBA16F and was declared
+`rgba16`. `descriptor-pool-size.json` hands Vulkan every entry of the SDK's list of descriptor pool sizes;
+the count said five and left storage buffers out. `presenter-cpu-drain.json` has frame generation wait for
+its presenting thread's last queue call, not only for the card, before the device may be told to go idle.
+
+What each means for a host: upscaling needs the formats and the pool. Line width, swapchain lifetime
+and presenter drain are in frame generation's swapchain alone, which a host that only upscales never makes.
+
+AMD's own Vulkan files, ready made 1.1.4 and 2.4.0, were held against this build in
+[this note](../../../../docs/research/fidelityfx-2.4-vulkan.md).
+
 Build from the ReScaleFrame repository root, passing the VulkanStory host checkout:
 
 ```powershell
@@ -42,7 +54,8 @@ guards the original shader declaration and RGBA16F resource descriptions, and
 rebuilds the SDK API target and its shader permutations. MSBuild concurrency is
 limited to four jobs and each shader compiler to one worker by default. Only
 staged build scheduling is adjusted; shader flags/permutations remain unchanged.
-It does not edit the
+The compiler and linker run with `/Brepro`, so the same sources and tools give the same bytes in any folder
+(two clean builds in two folders, compared). It does not edit the
 vendor submodule or launch the game. A failed build produces no runtime receipt.
 The VulkanStory host repository's ordinary Windows `scripts/build-runtime.ps1` invokes this build. A cached
 runtime is reused only when its pinned source, correction, build recipe and binary
