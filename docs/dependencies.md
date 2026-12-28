@@ -260,6 +260,18 @@ No package carries them yet, because no integration hands in traced rays yet: th
 `eng/package-rr-check.ps1` packs AMD's loader, denoiser and upscaler with `tools/rr-check` and AMD's licence
 and notices, for a check on a card that is not at hand.
 
+## Streamline on Vulkan
+
+The Vulkan providers that go through Streamline (DLSS, DLSS-G, Reflex) admit one `sl.interposer.dll`, by its SHA-256:
+
+- the corrected build, where `RSF_STREAMLINE_VK_RUNTIME` names one whose receipt holds
+  (`runtime/vulkan/streamline/verify-receipt.cmake`). It is unsigned.
+- or NVIDIA's own signed one, with `-DRSF_STREAMLINE_VK_SIGNED_SHA256=<sum>`, or `PINNED` for the one in
+  `eng/dependencies.json`. It goes before the corrected build, has to carry its Authenticode signature, and lacks the
+  corrections `runtime/vulkan/streamline/sdk-fixes` lists. A sum that is not one stops the configuration.
+
+DLSS Ray Reconstruction on Vulkan needs neither: it calls NGX in NVIDIA's driver and `nvngx_dlssd.dll`.
+
 ## AMD Anti-Lag 2
 
 The Direct3D Anti-Lag 2 calls follow the MIT-licensed inline DX11 and DX12 headers of

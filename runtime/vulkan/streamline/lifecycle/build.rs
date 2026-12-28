@@ -18,6 +18,8 @@ fn main() {
 
     // The corrected interposer digest verify-receipt.cmake hands the build (admission.rs).
     println!("cargo:rerun-if-env-changed=RSF_CORRECTED_STREAMLINE_SHA256");
+    // NVIDIA's signed one in its place, by RSF_STREAMLINE_VK_SIGNED_SHA256 of CMake.
+    println!("cargo:rerun-if-env-changed=RSF_SIGNED_STREAMLINE_SHA256");
     println!("cargo:rerun-if-changed=../sdk_guard.c");
     println!("cargo:rerun-if-changed=../../../../sdk/game/include/rescaleframe/foreign_guard.h");
     let mut build = cc::Build::new();

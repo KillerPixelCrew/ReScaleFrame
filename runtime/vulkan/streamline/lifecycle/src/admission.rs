@@ -83,7 +83,7 @@ const NVIDIA_STREAMLINE_KEY: [u8; 411] = [
     0x0a, 0x1e, 0xce, 0x98, 0x5b, 0x7b, 0x64, 0x42, 0x09, 0xb0, 0x1d,
 ];
 
-/// SHA-256 of the pinned retail sl.interposer.dll, admitted with its Authenticode signature.
+/// SHA-256 of the retail sl.interposer.dll pinned in eng/dependencies.json.
 const RETAIL: [u8; 32] = [
     0x8c, 0x87, 0xc9, 0x49, 0x94, 0x61, 0xda, 0x56, 0x1e, 0xdd, 0x52, 0x9a, 0xa9, 0xbf, 0x78, 0x31,
     0xd6, 0x7d, 0x7b, 0x94, 0xeb, 0xb1, 0xc1, 0xa5, 0xed, 0x54, 0xef, 0x49, 0x34, 0xe1, 0xea, 0x4c,
@@ -96,6 +96,13 @@ const CORRECTED: Option<[u8; 32]> = match option_env!("RSF_CORRECTED_STREAMLINE_
     None => None,
 };
 
+/// NVIDIA's signed interposer for Vulkan, admitted by this digest and its Authenticode signature:
+/// the one the build names (RSF_STREAMLINE_VK_SIGNED_SHA256 of CMake), else the pinned one.
+const SIGNED: [u8; 32] = match option_env!("RSF_SIGNED_STREAMLINE_SHA256") {
+    Some(hex) => digest(hex),
+    None => RETAIL,
+};
+
 /// Parses 64 hex digits at compile time; anything else fails the build.
 const fn digest(hex: &str) -> [u8; 32] {
     const fn nibble(digit: u8) -> u8 {
@@ -103,13 +110,13 @@ const fn digest(hex: &str) -> [u8; 32] {
             b'0'..=b'9' => digit - b'0',
             b'a'..=b'f' => digit - b'a' + 10,
             b'A'..=b'F' => digit - b'A' + 10,
-            _ => panic!("RSF_CORRECTED_STREAMLINE_SHA256 must be hexadecimal"),
+            _ => panic!("a Streamline digest of the build must be hexadecimal"),
         }
     }
     let hex = hex.as_bytes();
     assert!(
         hex.len() == 64,
-        "RSF_CORRECTED_STREAMLINE_SHA256 must be a SHA-256"
+        "a Streamline digest of the build must be a SHA-256"
     );
     let mut out = [0; 32];
     let mut index = 0;
@@ -559,14 +566,14 @@ unsafe fn open_verified(path: *const u16, expected: &[u8; 32], require_signature
     handle.into_raw_handle()
 }
 
-/// Opens the interposer the build admits: the corrected build by digest, otherwise the pinned
-/// retail build by digest and signature. Returns the verified handle or INVALID_HANDLE_VALUE.
+/// Opens the interposer the build admits: the corrected build by digest, otherwise NVIDIA's
+/// signed one by digest and signature. Returns the verified handle or INVALID_HANDLE_VALUE.
 /// Unit tests reach the lifecycle through a fake leaf instead.
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) unsafe fn open_by_digest(path: *const u16) -> HANDLE {
     match CORRECTED {
         Some(expected) => unsafe { open_verified(path, &expected, false) },
-        None => unsafe { open_verified(path, &RETAIL, true) },
+        None => unsafe { open_verified(path, &SIGNED, true) },
     }
 }
 
@@ -579,6 +586,18 @@ mod tests {
         let directory = std::env::var_os("RSF_STREAMLINE_BIN")?;
         let path = std::path::Path::new(&directory).join("sl.interposer.dll");
         path.is_file().then_some(path)
+    }
+
+    #[test]
+    fn the_signed_interposer_is_the_pinned_one_unless_the_build_names_another() {
+        let pins = include_str!("../../../../../eng/dependencies.json");
+        let hex: String = RETAIL.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert!(pins.contains(&format!("\"sl.interposer.dll\": \"{hex}\"")));
+        assert_eq!(digest(&hex), RETAIL);
+        assert_eq!(digest(&hex.to_uppercase()), RETAIL);
+        if option_env!("RSF_SIGNED_STREAMLINE_SHA256").is_none() {
+            assert_eq!(SIGNED, RETAIL);
+        }
     }
 
     #[test]
