@@ -105,6 +105,35 @@ Seen on the way: the crate's unit tests crash now and then when they run in para
 before this as well (one run in 3, 12 and 25). With `--test-threads=1` they do not. The cause is open.
 `tests/sr12_abi.c` had not followed the two fields appended to `rsf_sr12_setup`; it does now.
 
+## Ray reconstruction and engine inputs on Vulkan, 28 December 2026
+
+Built and unit-tested (558 tests of the orchestrator pass). On an RTX 5080 under the validation layer
+`rsf_rr_vulkan_test` passes, and so does `rsf_native_vulkan_test --device` for FSR 2 and 3. No engine's picture was seen.
+[The note](ray-reconstruction.md#vulkan) has the interface, the formats with the guide's sections and what is open.
+
+- **`rsf_rrvk_*`** (`ray_reconstruction_vulkan.h`): DLSS Ray Reconstruction through NGX in the steps of the D3D12 one, with
+  the same `decide`, settings and overlay. What both share moved to `ray_reconstruction.h`,
+  `ray_reconstruction/common.rs` and `dlss_ngx.rs`; the `rsf_rr12_*` names and layouts are as before. FSR Ray
+  Regeneration is refused with `RSF_RR_REASON_API`.
+- **`rsf_srvk_create_inputs`, `rsf_srvk_fsr4_create_inputs`** take `rsf_srvk_engine_inputs`: the engine's own input extent, held
+  against the maker's range and refused with both numbers, and `external_exposure`. `rsf_srvk_setup` keeps its size and
+  the old entries what they did.
+- **The engine's exposure** then reaches DLSS (tag 13), XeSS (exposure scale texture), FSR 2 and 3, and FSR 4 through a fifth
+  shared image (`RsfFsr4BridgeExposure`). DLSS Ray Reconstruction reads none and says so.
+- **STUAA's kept frames** needed no field: `rsf_stuaa_set_options` is one setting for both interfaces. A test holds it.
+- **`RSF_STREAMLINE_VK_SIGNED_SHA256`** admits NVIDIA's signed interposer ([dependencies](dependencies.md#streamline-on-vulkan)).
+
+Open: the Runtime's Vulkan host uses the old entries, so its engines have neither the extent nor the exposure yet.
+FSR 4 with an engine's exposure has run in no test on a card.
+
+**AMD's file for FSR on Vulkan** stays the corrected build of SDK 1.1.4: the shaders of 2.4.0's own file declare
+18 images in another format than they have ([measured](research/fidelityfx-2.4-vulkan.md)). The recipe gives the same bytes each
+time now. `eng/package-vulkan-runtime.ps1` collects a release of both files with their notices.
+
+Seen on the way: `sr12_abi` crashed since STUAA took the number behind Auto, which the test held for one that nobody has.
+Clippy names two older places it did not come to before: `rsf_d3d11_present_create_for_hwnd` is declared in two ways
+(`fg12/native.rs`, `gl_pipeline/dxgi.rs`), and `native_cpu.rs` has items behind its test module.
+
 ## SR backends prepared off the render thread, D3D11 pipeline ABI 6, 28 November 2026
 
 Built and unit-tested (orchestrator and Anomaly), not game-run. The D3D12 and Vulkan hosts are not
