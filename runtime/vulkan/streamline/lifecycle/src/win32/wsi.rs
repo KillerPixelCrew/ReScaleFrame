@@ -336,10 +336,7 @@ mod tests {
             called = true;
             0
         });
-        assert_eq!(
-            refused,
-            vk::Result::ERROR_EXTENSION_NOT_PRESENT.as_raw()
-        );
+        assert_eq!(refused, vk::Result::ERROR_EXTENSION_NOT_PRESENT.as_raw());
         assert!(!called);
     }
 
