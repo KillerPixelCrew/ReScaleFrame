@@ -35,6 +35,7 @@ const EXPORTS: &[&CStr] = &[
     c"rsf_vkhost_render",
     c"rsf_vkhost_render_handoff",
     c"rsf_slvk_initialize",
+    c"rsf_slvk_generation_support",
     c"rsf_latencyvk_instance_proc",
     c"rsf_latencyvk_options",
     c"rsf_latencyvk_cpu",

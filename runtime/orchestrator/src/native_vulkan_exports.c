@@ -61,6 +61,7 @@ RSF_EXPORT(rsf_latencyvk_device_destroyed)
 RSF_EXPORT(rsf_slvk_initialize)
 RSF_EXPORT(rsf_slvk_invoke)
 RSF_EXPORT(rsf_slvk_without_dlssg)
+RSF_EXPORT(rsf_slvk_generation_support)
 
 /* vulkan_fg.rs. rsf_fgvk_create is not exported (decision D23); tests/native_sr_vulkan_main.c,
    its only caller, links the archive. */

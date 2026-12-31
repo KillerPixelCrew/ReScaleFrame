@@ -4,12 +4,20 @@ Collects a release of the Runtime for engines that draw with Vulkan.
 .DESCRIPTION
 Copies ReScaleFrame.Runtime.dll of a Release build and the corrected FidelityFX Vulkan runtime of
 runtime/vulkan/fsr3/build-sdk.ps1 into a new folder, with the notices of what is linked into them and
-SHA256SUMS.txt. No file of NVIDIA or Intel is taken. Refuses a tree with changes, a FidelityFX build without its
+SHA256SUMS.txt. With StreamlineDirectory also the corrected Streamline files. No closed file of NVIDIA's or
+Intel's is taken. Refuses a tree with changes, a FidelityFX build without its
 receipt, and a file that holds the path of a user's folder.
 .PARAMETER RuntimeDirectory
 Folder with ReScaleFrame.Runtime.dll, such as build/windows-x64/bin/Release.
 .PARAMETER FidelityFxDirectory
 The runtime folder build-sdk.ps1 wrote, with fsr3-sdk-build.json.
+.PARAMETER StreamlineDirectory
+The runtime folder of runtime/vulkan/streamline/build-sdk.ps1, with streamline-sdk-build.json. Its
+sl.common.dll and sl.interposer.dll go into the release. DLSS frame generation on an engine's Vulkan device
+needs these two: NVIDIA's signed files cannot keep its hooks from swapchains of the engine's own. The Runtime
+has to be built with RSF_STREAMLINE_VK_RUNTIME naming the same folder and without
+RSF_STREAMLINE_VK_SIGNED_SHA256, and then admits that interposer alone. Left out, the release has no DLSS
+frame generation on Vulkan.
 .PARAMETER Output
 A folder that does not exist yet.
 #>
@@ -17,6 +25,7 @@ A folder that does not exist yet.
 param(
     [Parameter(Mandatory)][string]$RuntimeDirectory,
     [Parameter(Mandatory)][string]$FidelityFxDirectory,
+    [string]$StreamlineDirectory,
     [Parameter(Mandatory)][string]$Output
 )
 $ErrorActionPreference = 'Stop'
@@ -32,7 +41,33 @@ $receipt = Get-Content -LiteralPath (Join-Path $FidelityFxDirectory 'fsr3-sdk-bu
 if ($receipt.runtimeSha256 -ne (Get-FileHash -LiteralPath $fidelity).Hash) { throw 'The FidelityFX file is not that of its receipt.' }
 $recipe = (Get-FileHash -LiteralPath (Join-Path $root 'runtime/vulkan/fsr3/build-sdk.ps1')).Hash
 if ($receipt.buildRecipeSha256 -ne $recipe) { throw 'The FidelityFX file was built by another recipe than this one.' }
-foreach ($file in $runtime, $fidelity) {
+$streamline = @()
+if ($StreamlineDirectory) {
+    $built = Get-Content -LiteralPath (Join-Path $StreamlineDirectory 'streamline-sdk-build.json') -Raw | ConvertFrom-Json
+    $sources = [ordered]@{
+        recipeSha256 = 'build-sdk.ps1'; patchSha256 = 'sdk-fixes/prepare.py'; dispatchSha256 = 'sdk-fixes/ngx-vulkan-dispatch.h'
+        selectedDevicePatchSha256 = 'sdk-fixes/selected_device.py'; selectedDeviceConfigSha256 = 'sdk-fixes/selected-device-config.h'
+        presentCaptureSha256 = 'present-capture.h'
+    }
+    foreach ($name in $sources.Keys) {
+        $now = (Get-FileHash -LiteralPath (Join-Path $root "runtime/vulkan/streamline/$($sources[$name])")).Hash
+        if ($built.$name -ne $now) { throw "The Streamline files were built with another $($sources[$name]) than this one." }
+    }
+    $streamline = foreach ($name in 'sl.common.dll', 'sl.interposer.dll') {
+        $file = Join-Path $StreamlineDirectory $name
+        if ($built.binaries.$name -ne (Get-FileHash -LiteralPath $file).Hash) { throw "$name is not that of its receipt." }
+        $file
+    }
+    # The Runtime holds the digest of the one interposer it admits. (The compiler may cut it up, but not below
+    # eight bytes.)
+    $digest = [Text.Encoding]::Latin1.GetString([Convert]::FromHexString($built.binaries.'sl.interposer.dll'))
+    $image = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($runtime))
+    $missing = 0, 8, 16, 24 | Where-Object { -not $image.Contains($digest.Substring($_, 8), [StringComparison]::Ordinal) }
+    if ($null -ne $missing) {
+        throw 'The Runtime was built for another sl.interposer.dll. Name this folder in RSF_STREAMLINE_VK_RUNTIME and build it again.'
+    }
+}
+foreach ($file in @($runtime, $fidelity) + $streamline) {
     $bytes = [IO.File]::ReadAllBytes($file)
     foreach ($encoding in [Text.Encoding]::Latin1, [Text.Encoding]::Unicode) {
         if ($encoding.GetString($bytes) -match '[A-Za-z]:[\\/]Users[\\/]') { throw "$file holds the path of a user's folder. Build it with --remap-path-prefix." }
@@ -80,7 +115,7 @@ Add-Notice 'The Rust standard library, Copyright (c) The Rust Project Contributo
 foreach ($group in $crates | Group-Object Text) { Add-Notice ($group.Group.Name -join ', ') $group.Name }
 
 New-Item -ItemType Directory -Path $Output | Out-Null
-Copy-Item -LiteralPath $runtime, $fidelity -Destination $Output
+Copy-Item -LiteralPath (@($runtime, $fidelity) + $streamline) -Destination $Output
 $utf8 = [Text.UTF8Encoding]::new($false)
 function Write-Text([string]$Name, [string]$Text) { [IO.File]::WriteAllText((Join-Path $Output $Name), $Text.Replace("`r`n", "`n").TrimEnd() + "`n", $utf8) }
 Write-Text 'ReScaleFrame.Runtime.notices.txt' ($notices -join "`n")
@@ -95,6 +130,19 @@ runtime/vulkan/fsr3.
 
 $(Read-Notice 'vendor/fidelityfx-vulkan/LICENSE.txt')
 "@
+if ($streamline) {
+    Write-Text 'streamline-vulkan.license.txt' @"
+sl.common.dll, sl.interposer.dll
+
+Built from NVIDIA's Streamline SDK 2.14.1, https://github.com/NVIDIA-RTX/Streamline,
+commit $($built.sdkCommit), with corrections of ReScaleFrame's.
+They are not NVIDIA's own files and do not carry NVIDIA's signature. The corrections and the recipe are in
+https://github.com/KillerPixelCrew/ReScaleFrame, commit $commit,
+runtime/vulkan/streamline.
+
+$(Read-Notice 'vendor/streamline/license.txt')
+"@
+}
 $sums = Get-ChildItem -LiteralPath $Output -File | Sort-Object Name | ForEach-Object { "$((Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant())  $($_.Name)" }
 Write-Text 'SHA256SUMS.txt' ($sums -join "`n")
 Get-ChildItem -LiteralPath $Output -File | Select-Object Length, Name

@@ -270,6 +270,15 @@ The Vulkan providers that go through Streamline (DLSS, DLSS-G, Reflex) admit one
   `eng/dependencies.json`. It goes before the corrected build, has to carry its Authenticode signature, and lacks the
   corrections `runtime/vulkan/streamline/sdk-fixes` lists. A sum that is not one stops the configuration.
 
+| | Corrected | Signed |
+|---|---|---|
+| DLSS upscaling | yes | yes |
+| `rsf_slvk_without_dlssg`, `rsf_latencyvk_wsi_call`, `rsf_latencyvk_queue_present` in a session without DLSS-G | the SDK's lease and lock | the callback runs, the host's calls in order among themselves; the SDK's own Reflex calls are not in that order |
+| the same in a session with DLSS-G | the SDK's lease and lock | refused, `VK_ERROR_EXTENSION_NOT_PRESENT` |
+
+A release for engines that draw with Vulkan needs the corrected build for DLSS-G:
+`eng/package-vulkan-runtime.ps1 -StreamlineDirectory`. `rsf_slvk_generation_support` says why a card has none.
+
 DLSS Ray Reconstruction on Vulkan needs neither: it calls NGX in NVIDIA's driver and `nvngx_dlssd.dll`.
 
 ## AMD Anti-Lag 2

@@ -786,6 +786,7 @@ mod streamline_bridge {
         ) -> i32;
         fn rsf_vk_sl_vulkan_wsi_call(callback: rsf_vk_wsi_call, user: *mut c_void) -> i32;
         fn rsf_vk_sl_without_dlss_g(callback: rsf_vk_wsi_call, user: *mut c_void) -> i32;
+        fn rsf_vk_sl_is_frame_generation_supported(physical: *mut c_void) -> i32;
     }
 
     /// A borrowed callback can enter foreign C++ code; a C++ exception becomes FEATURE_FAILED.
@@ -834,6 +835,111 @@ mod streamline_bridge {
     pub(super) const PRESENT: SynchronizedPresent = Some(rsf_vk_sl_queue_present_synchronized);
     pub(super) const WSI: WsiScope = Some(rsf_vk_sl_vulkan_wsi_call);
     pub(super) const WITHOUT_DLSS_G: WsiScope = Some(rsf_vk_sl_without_dlss_g);
+    pub(super) const SUPPORT: super::Support = Some(rsf_vk_sl_is_frame_generation_supported);
+}
+
+/// slIsFeatureSupported of DLSS-G for one VkPhysicalDevice; negative without a session.
+type Support = Option<unsafe extern "C" fn(*mut c_void) -> i32>;
+
+/// The RSF_SLVK_GENERATION_* of an `sl::Result` (sl_result.h).
+fn generation_reason(result: i32) -> u32 {
+    match result {
+        0 => RSF_SLVK_GENERATION_OK,
+        // eErrorDriverOutOfDate, eErrorOSOutOfDate, eErrorOSDisabledHWS
+        2 => RSF_SLVK_GENERATION_DRIVER,
+        3 => RSF_SLVK_GENERATION_SYSTEM,
+        4 => RSF_SLVK_GENERATION_SCHEDULING,
+        // eErrorNoSupportedAdapterFound, eErrorAdapterNotSupported
+        6 | 7 => RSF_SLVK_GENERATION_CARD,
+        // eErrorNoPlugins, eErrorFeatureMissing, eErrorFeatureFailedToLoad
+        8 | 31 | 34 => RSF_SLVK_GENERATION_FILES,
+        _ => RSF_SLVK_GENERATION_OTHER,
+    }
+}
+
+/// # Safety
+///
+/// `physical` is a live VkPhysicalDevice of the session's instance; the outputs are writable or null.
+unsafe fn generation_support(
+    support: Support,
+    physical: *mut c_void,
+    reason: *mut u32,
+    sdk_result: *mut i32,
+) -> i32 {
+    if physical.is_null() || reason.is_null() {
+        return INVALID_ARGUMENT;
+    }
+    let Some(support) = support else {
+        return NOT_SUPPORTED;
+    };
+    let result = unsafe { support(physical) };
+    // (The bridge's own: no session, or one that is in another call.)
+    if result < 0 {
+        return NOT_READY;
+    }
+    unsafe { reason.write(generation_reason(result)) };
+    if !sdk_result.is_null() {
+        unsafe { sdk_result.write(result) };
+    }
+    OK
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rsf_slvk_generation_support(
+    physical: *mut c_void,
+    reason: *mut u32,
+    sdk_result: *mut i32,
+) -> i32 {
+    unsafe { generation_support(streamline_bridge::SUPPORT, physical, reason, sdk_result) }
+}
+
+#[cfg(test)]
+mod generation_support_tests {
+    use super::*;
+
+    unsafe extern "C" fn answers(physical: *mut c_void) -> i32 {
+        physical.addr() as i32 - 100
+    }
+
+    fn asked(result: i32) -> (i32, u32, i32) {
+        let physical = ptr::without_provenance_mut((result + 100) as usize);
+        let (mut reason, mut sdk) = (99, 99);
+        let code = unsafe { generation_support(Some(answers), physical, &mut reason, &mut sdk) };
+        (code, reason, sdk)
+    }
+
+    #[test]
+    fn each_refusal_of_the_sdk_has_its_reason() {
+        for (result, reason) in [
+            (0, RSF_SLVK_GENERATION_OK),
+            (2, RSF_SLVK_GENERATION_DRIVER),
+            (3, RSF_SLVK_GENERATION_SYSTEM),
+            (4, RSF_SLVK_GENERATION_SCHEDULING),
+            (6, RSF_SLVK_GENERATION_CARD),
+            (7, RSF_SLVK_GENERATION_CARD),
+            (31, RSF_SLVK_GENERATION_FILES),
+            (15, RSF_SLVK_GENERATION_OTHER),
+        ] {
+            assert_eq!(asked(result), (OK, reason, result));
+        }
+    }
+
+    #[test]
+    fn nobody_is_blamed_without_a_session_to_ask() {
+        assert_eq!(asked(-1), (NOT_READY, 99, 99));
+        let mut reason = 99;
+        let card = ptr::without_provenance_mut(8);
+        let none = ptr::null_mut();
+        assert_eq!(
+            unsafe { generation_support(None, card, &mut reason, none) },
+            NOT_SUPPORTED
+        );
+        assert_eq!(
+            unsafe { generation_support(Some(answers), none, &mut reason, none) },
+            INVALID_ARGUMENT
+        );
+        assert_eq!(reason, 99);
+    }
 }
 
 #[cfg(not(feature = "streamline-vk"))]
@@ -844,6 +950,7 @@ mod streamline_bridge {
     pub(super) const PRESENT: SynchronizedPresent = None;
     pub(super) const WSI: WsiScope = None;
     pub(super) const WITHOUT_DLSS_G: WsiScope = None;
+    pub(super) const SUPPORT: super::Support = None;
 }
 
 static PLATFORM: Platform = Platform {

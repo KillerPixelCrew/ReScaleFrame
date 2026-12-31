@@ -94,6 +94,8 @@ unsafe impl Send for Session {}
 struct Published {
     module: AtomicPtr<c_void>,
     initialized: AtomicBool,
+    // The session loaded DLSS-G, whose hooks own every swapchain unless they are suppressed.
+    generates: AtomicBool,
     instance: AtomicPtr<c_void>,
     device: AtomicPtr<c_void>,
 }
@@ -155,6 +157,7 @@ impl Lifecycle {
             published: Published {
                 module: AtomicPtr::new(null_mut()),
                 initialized: AtomicBool::new(false),
+                generates: AtomicBool::new(false),
                 instance: AtomicPtr::new(null_mut()),
                 device: AtomicPtr::new(null_mut()),
             },
@@ -292,6 +295,9 @@ impl Lifecycle {
         session.shutdown_result = None;
         #[cfg(windows)]
         self.frame_token.open();
+        self.published
+            .generates
+            .store(features & FEATURE_DLSS_G != 0, Ordering::Release);
         self.published.initialized.store(true, Ordering::Release);
         0
     }
@@ -391,6 +397,12 @@ impl Lifecycle {
 
     pub(crate) fn initialized(&self) -> bool {
         self.published.initialized.load(Ordering::Acquire)
+    }
+
+    /// Whether the initialized session asked for DLSS-G. Without it no DLSS-G hook stands before a
+    /// swapchain, so there is none to suppress.
+    pub(crate) fn generates(&self) -> bool {
+        self.initialized() && self.published.generates.load(Ordering::Acquire)
     }
 
     pub(crate) fn instance_proc(&self) -> *mut c_void {

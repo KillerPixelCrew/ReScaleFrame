@@ -3,6 +3,7 @@
 use super::LIFECYCLE;
 use ash::vk::{self, Handle as _};
 use std::ffi::{c_char, c_void};
+use std::sync::{Mutex, PoisonError};
 use std::{mem, ptr};
 
 const UNAVAILABLE: vk::Result = vk::Result::ERROR_INITIALIZATION_FAILED;
@@ -219,6 +220,26 @@ unsafe extern "C" fn wait_idle(device: vk::Device) -> vk::Result {
     .map_or(UNAVAILABLE, |call| unsafe { call(device) })
 }
 
+/// Serializes the host's own calls on its swapchain where the loaded SDK has no lease for them.
+static HOST_WSI: Mutex<()> = Mutex::new(());
+
+/// What a scope does whose export the loaded SDK lacks. NVIDIA's signed files have none of the three.
+/// With DLSS-G in the session its hooks and its presenter thread touch the chain, and only the corrected
+/// SDK can keep a foreign owner apart from them: refused. Without DLSS-G there is nothing to suppress, and
+/// the host's calls need an order among themselves alone. The SDK's Reflex calls keep the SDK's own lock,
+/// as in every program that runs the signed files.
+fn without_lease(generates: bool, call: impl FnOnce() -> i32) -> i32 {
+    if generates {
+        return vk::Result::ERROR_EXTENSION_NOT_PRESENT.as_raw();
+    }
+    call()
+}
+
+fn in_order(call: impl FnOnce() -> i32) -> i32 {
+    let _order = HOST_WSI.lock().unwrap_or_else(PoisonError::into_inner);
+    call()
+}
+
 #[unsafe(export_name = "rsf_vk_sl_queue_present_synchronized")]
 unsafe extern "C" fn synchronized_present(
     address: usize,
@@ -239,7 +260,9 @@ unsafe extern "C" fn synchronized_present(
     }
     let lease = unsafe { LIFECYCLE.common_symbol(c"rsfSlVulkanQueuePresent".as_ptr()) };
     if lease.is_null() {
-        return vk::Result::ERROR_EXTENSION_NOT_PRESENT;
+        return vk::Result::from_raw(without_lease(LIFECYCLE.generates(), || {
+            in_order(|| unsafe { present(queue, info) }.as_raw())
+        }));
     }
     let lease: Lease = unsafe { mem::transmute(lease) };
     unsafe { lease(present, queue, info) }
@@ -258,7 +281,9 @@ unsafe extern "C" fn synchronized_wsi(callback: Option<Callback>, user: *mut c_v
     }
     let lease = unsafe { LIFECYCLE.common_symbol(c"rsfSlVulkanWsiCall".as_ptr()) };
     if lease.is_null() {
-        return vk::Result::ERROR_EXTENSION_NOT_PRESENT.as_raw();
+        return without_lease(LIFECYCLE.generates(), || {
+            in_order(|| unsafe { callback(user) })
+        });
     }
     let lease: Lease = unsafe { mem::transmute(lease) };
     unsafe { lease(callback, user) }
@@ -274,7 +299,7 @@ unsafe extern "C" fn without_dlss_g(callback: Option<Callback>, user: *mut c_voi
     }
     let lease = unsafe { LIFECYCLE.interposer_symbol(c"rsfSlVulkanWithoutDlssGCall".as_ptr()) };
     if lease.is_null() {
-        return vk::Result::ERROR_EXTENSION_NOT_PRESENT.as_raw();
+        return without_lease(LIFECYCLE.generates(), || unsafe { callback(user) });
     }
     let lease: Lease = unsafe { mem::transmute(lease) };
     unsafe { lease(callback, user) }
@@ -301,6 +326,21 @@ mod tests {
         };
         assert_eq!(result.as_raw(), UNAVAILABLE.as_raw());
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn a_signed_sdk_without_leases_serves_a_session_without_dlss_g_alone() {
+        assert_eq!(without_lease(false, || in_order(|| 8)), 8);
+        let mut called = false;
+        let refused = without_lease(true, || {
+            called = true;
+            0
+        });
+        assert_eq!(
+            refused,
+            vk::Result::ERROR_EXTENSION_NOT_PRESENT.as_raw()
+        );
+        assert!(!called);
     }
 
     #[test]

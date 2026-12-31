@@ -163,6 +163,24 @@ fn verified_handle_spans_the_load_and_keeps_the_plugin_path() {
 }
 
 #[test]
+fn a_session_generates_only_while_it_has_dlss_g() {
+    let lifecycle = Lifecycle::new();
+    let directory = wide("C:\\sl");
+    assert!(!lifecycle.generates());
+    for (features, generates) in [
+        (feature_mask(true, true, true), true),
+        (feature_mask(true, false, true), false),
+    ] {
+        let result =
+            unsafe { lifecycle.initialize(directory.as_ptr(), c"project".as_ptr(), features) };
+        assert_eq!(result, 0);
+        assert_eq!(lifecycle.generates(), generates);
+        assert_eq!(unsafe { lifecycle.shutdown() }, 0);
+        assert!(!lifecycle.generates());
+    }
+}
+
+#[test]
 fn unverified_or_overlong_interposer_is_never_loaded() {
     let lifecycle = Lifecycle::new();
     configure(|state| state.verified = false);
