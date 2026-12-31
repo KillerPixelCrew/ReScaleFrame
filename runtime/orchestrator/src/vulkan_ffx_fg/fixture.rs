@@ -7,8 +7,9 @@ mod fake_sdk;
 use self::fake_gpu::{route, state};
 use self::fake_sdk::*;
 use super::{
-    Owner, rsf_ffxgvk_destroy, rsf_ffxgvk_drain, rsf_ffxgvk_enable, rsf_ffxgvk_get_status,
-    rsf_ffxgvk_hudless, rsf_ffxgvk_images, rsf_ffxgvk_prepare, rsf_ffxgvk_present,
+    Owner, rsf_ffxgvk_acquire, rsf_ffxgvk_copy_generated, rsf_ffxgvk_destroy, rsf_ffxgvk_drain,
+    rsf_ffxgvk_enable, rsf_ffxgvk_get_status, rsf_ffxgvk_hudless, rsf_ffxgvk_images,
+    rsf_ffxgvk_interpolate, rsf_ffxgvk_prepare, rsf_ffxgvk_present,
     rsf_ffxgvk_present_source, rsf_ffxgvk_submitted,
 };
 use crate::sys::{RSF_FGVK_ABI_VERSION, rsf_fgvk_frame, rsf_fgvk_status, rsf_srvk_image};
@@ -153,9 +154,121 @@ unsafe extern "C" fn rsf_fixture_ffx_run(argc: c_int, argv: *const *const c_char
             wsi_route();
             creation();
         }
+        b"3" => direct(),
         _ => return 1,
     }
     0
+}
+
+/// One queue and no SDK swapchain: the host interpolates on its own list and presents by itself.
+fn direct() {
+    unsafe {
+        f!(direct) = true;
+        f!(check_reset) = true;
+        let mut owner = ptr::null_mut();
+        assert_eq!(rsf_fixture_ffx_start_direct(&mut owner), FIXTURE_OK);
+        let (mut count, mut index) = (0, 0);
+        assert!(
+            rsf_ffxgvk_images(owner, &mut count, ptr::null_mut()) == VK_ERROR_INITIALIZATION_FAILED
+                && rsf_ffxgvk_acquire(owner, 0, 4, 0, &mut index) == VK_ERROR_INITIALIZATION_FAILED
+                && implicit(owner, 3) == VK_ERROR_INITIALIZATION_FAILED,
+            "no presentation call reaches an owner without a swapchain"
+        );
+        assert_eq!(rsf_ffxgvk_enable(owner, 1), FIXTURE_OK);
+        let [a, b] = [cmd(10), cmd(11)];
+        let shown = |format, layout| rsf_srvk_image {
+            device: cmd(1),
+            image: 70,
+            format,
+            width: 640,
+            height: 360,
+            layout,
+            copy_source: 1,
+        };
+        const BGRA8: u32 = 44;
+        const PRESENT: u32 = 1_000_001_002;
+        let finished = shown(BGRA8, PRESENT);
+
+        let one = record(7, 1, 0, 1, 0);
+        assert!(
+            rsf_ffxgvk_interpolate(owner, b, &one, &finished) == FIXTURE_NOT_READY
+                && rsf_ffxgvk_interpolate(owner, b, ptr::null(), &finished) == FIXTURE_NOT_READY
+                && f!(blits) == 0,
+            "a page or an unknown source records nothing"
+        );
+        for (frame, reset) in [(1, true), (2, false), (3, false)] {
+            let source = record(7, frame, 0, 1, 0);
+            complete(owner, &source, a, a);
+            assert!(
+                rsf_ffxgvk_interpolate(owner, b, &source, &finished) == FIXTURE_NOT_READY,
+                "inputs that were not submitted are not read"
+            );
+            rsf_ffxgvk_submitted(owner, &a, 1);
+            f!(expected_reset) = reset;
+            let blits = f!(blits);
+            assert!(
+                rsf_ffxgvk_interpolate(owner, b, &source, &finished) == FIXTURE_OK
+                    && f!(generated_frame) == frame
+                    && f!(blits) == blits + 1,
+                "the submitted source is interpolated on the host's list"
+            );
+            assert!(
+                rsf_ffxgvk_copy_generated(owner, a, &finished) == FIXTURE_NOT_READY
+                    && rsf_ffxgvk_copy_generated(owner, b, &finished) == FIXTURE_OK
+                    && f!(blits) == blits + 2,
+                "the picture is copied on the list that made it"
+            );
+            assert!(
+                rsf_ffxgvk_drain(owner) == FIXTURE_NOT_READY,
+                "a list on its way to the queue keeps the owner"
+            );
+            let submits = f!(submits);
+            rsf_ffxgvk_submitted(owner, &b, 1);
+            assert!(
+                f!(submits) == submits + 1
+                    && rsf_ffxgvk_interpolate(owner, b, &source, &finished) == FIXTURE_NOT_READY,
+                "its consumer has a fence, and a source is interpolated once"
+            );
+        }
+
+        // One that was shown alone leaves nothing to go on from.
+        let five = record(7, 5, 0, 1, 0);
+        complete(owner, &record(7, 4, 0, 1, 0), a, a);
+        rsf_ffxgvk_submitted(owner, &a, 1);
+        complete(owner, &five, a, a);
+        rsf_ffxgvk_submitted(owner, &a, 1);
+        f!(expected_reset) = true;
+        f!(reject_generate) = true;
+        assert!(
+            rsf_ffxgvk_interpolate(owner, b, &five, &finished) == FIXTURE_FEATURE_FAILED
+                && rsf_ffxgvk_copy_generated(owner, b, &finished) == FIXTURE_NOT_READY
+                && rsf_ffxgvk_destroy(owner) == FIXTURE_NOT_READY,
+            "a refused dispatch gives no picture, and its list still has to be reported"
+        );
+        rsf_ffxgvk_submitted(owner, &b, 1);
+        let mut small = finished;
+        small.width = 320;
+        assert_eq!(
+            rsf_ffxgvk_interpolate(owner, b, &five, &small),
+            FIXTURE_INVALID_ARGUMENT
+        );
+        let mut status = status_record();
+        assert!(
+            rsf_ffxgvk_get_status(owner, &mut status) == FIXTURE_OK
+                && status.generated_callbacks == 3,
+            "only pictures that were made are counted"
+        );
+        let (images, idles) = (f!(destroyed_images), f!(idles));
+        assert!(
+            rsf_ffxgvk_destroy(owner) == FIXTURE_OK
+                && f!(idles) == idles + 1
+                && f!(drains) == 0
+                && f!(swapchains_destroyed) == 0
+                && f!(destroyed_images) >= images + 2
+                && routed().is_null(),
+            "retirement waits for the card and frees the private pictures"
+        );
+    }
 }
 fn reset() {
     unsafe {

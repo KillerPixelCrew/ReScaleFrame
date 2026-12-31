@@ -60,6 +60,15 @@ struct Provider {
     latency_sleep: Option<unsafe fn(Handle, u32) -> i32>,
     latency_marker: Option<unsafe fn(Handle, u32, u32) -> i32>,
     latency_status: Option<unsafe fn(Handle, *mut rsf_fgvk_latency_status) -> i32>,
+    /// Interpolation for a host that presents by itself.
+    direct: Option<Direct>,
+}
+
+#[derive(Clone, Copy)]
+struct Direct {
+    interpolate:
+        unsafe fn(Handle, Handle, *const rsf_frame_record, *const rsf_srvk_image) -> i32,
+    copy_generated: unsafe fn(Handle, Handle, *const rsf_srvk_image) -> i32,
 }
 
 /// The providers of a build; None reports NOT_COMPILED.
@@ -145,6 +154,7 @@ static DLSS_PROVIDER: Provider = Provider {
     latency_sleep: None,
     latency_marker: None,
     latency_status: None,
+    direct: None,
 };
 
 static FFX_PROVIDER: Provider = Provider {
@@ -181,6 +191,25 @@ static FFX_PROVIDER: Provider = Provider {
     latency_sleep: None,
     latency_marker: None,
     latency_status: None,
+    direct: None,
+};
+
+/// The same owner without the SDK's swapchain: the host presents.
+static FFX_DIRECT_PROVIDER: Provider = Provider {
+    create: |setup, _, _, out, _| {
+        created!(out, |owner| unsafe {
+            ffx::rsf_ffxgvk_create_direct(setup, &mut owner)
+        })
+    },
+    direct: Some(Direct {
+        interpolate: |owner, commands, source, finished| unsafe {
+            ffx::rsf_ffxgvk_interpolate(owner.cast(), commands, source, finished)
+        },
+        copy_generated: |owner, commands, target| unsafe {
+            ffx::rsf_ffxgvk_copy_generated(owner.cast(), commands, target)
+        },
+    }),
+    ..FFX_PROVIDER
 };
 
 static FSR4_PROVIDER: Provider = Provider {
@@ -231,6 +260,7 @@ static FSR4_PROVIDER: Provider = Provider {
     latency_sleep: None,
     latency_marker: None,
     latency_status: None,
+    direct: None,
 };
 
 #[cfg(any(test, feature = "xess-fg-vk"))]
@@ -289,6 +319,7 @@ static XESS_PROVIDER: Provider = Provider {
     latency_status: Some(|owner, status| unsafe {
         xess::rsf_xessgvk_latency_status(owner.cast(), status)
     }),
+    direct: None,
 };
 
 /// The production providers. CMake's header detection selects FSR4 (`fsr4-fg-vk`, the former
@@ -479,10 +510,52 @@ unsafe fn create(
         return INVALID;
     }
 
-    let provider = match unsafe { admit(platform, setup, backend, count, host) } {
-        Ok(provider) => provider,
-        Err(error) => return error,
-    };
+    match unsafe { admit(platform, setup, backend, count, host) } {
+        Ok(provider) => unsafe {
+            create_admitted(provider, setup, (backend, count), host, out, chain)
+        },
+        Err(error) => error,
+    }
+}
+
+/// An owner of a host that presents by itself. Only FidelityFX 3 interpolates without its swapchain.
+unsafe fn create_direct(
+    platform: &Platform,
+    setup: *const rsf_fgvk_setup,
+    backend: u32,
+    out: *mut *mut rsf_fgvk,
+) -> i32 {
+    if out.is_null() {
+        return INVALID;
+    }
+    unsafe { out.write(ptr::null_mut()) };
+    if let Err(error) = unsafe { admit(platform, setup, backend, 1, ptr::null()) } {
+        return error;
+    }
+    if backend != FFX {
+        return NOT_SUPPORTED;
+    }
+    let mut chain = 0;
+    unsafe {
+        create_admitted(
+            &FFX_DIRECT_PROVIDER,
+            setup,
+            (backend, 1),
+            ptr::null(),
+            out,
+            &mut chain,
+        )
+    }
+}
+
+unsafe fn create_admitted(
+    provider: &'static Provider,
+    setup: *const rsf_fgvk_setup,
+    (backend, count): (u32, u32),
+    host: *const rsf_fgvk_host_options,
+    out: *mut *mut rsf_fgvk,
+    chain: *mut u64,
+) -> i32 {
     let Some(claim) = Claim::acquire(&OCCUPIED) else {
         return NOT_READY;
     };
@@ -545,6 +618,52 @@ unsafe fn create(
         out.write(handle);
     }
     result
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rsf_fgvk_create_direct(
+    setup: *const rsf_fgvk_setup,
+    backend: u32,
+    out: *mut *mut rsf_fgvk,
+) -> i32 {
+    unsafe { create_direct(&NATIVE, setup, backend, out) }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rsf_fgvk_interpolate(
+    handle: *mut rsf_fgvk,
+    commands: *mut c_void,
+    source: *const rsf_frame_record,
+    finished: *const rsf_srvk_image,
+) -> i32 {
+    let owner = match unsafe { work_owner(handle) } {
+        Ok(owner) => owner,
+        Err(result) => return result,
+    };
+    if commands.is_null() || finished.is_null() || !unsafe { PresentSource::valid_prefix(source) } {
+        return INVALID;
+    }
+    owner.provider.direct.map_or(NOT_SUPPORTED, |direct| {
+        owner.result(unsafe { (direct.interpolate)(owner.context, commands, source, finished) })
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rsf_fgvk_copy_generated(
+    handle: *mut rsf_fgvk,
+    commands: *mut c_void,
+    target: *const rsf_srvk_image,
+) -> i32 {
+    let owner = match unsafe { work_owner(handle) } {
+        Ok(owner) => owner,
+        Err(result) => return result,
+    };
+    if commands.is_null() || target.is_null() {
+        return INVALID;
+    }
+    owner.provider.direct.map_or(NOT_SUPPORTED, |direct| {
+        owner.result(unsafe { (direct.copy_generated)(owner.context, commands, target) })
+    })
 }
 
 #[unsafe(no_mangle)]

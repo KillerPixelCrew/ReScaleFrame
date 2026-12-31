@@ -69,6 +69,24 @@ RSF_RUNTIME_API rsf_backend_result rsf_fgvk_create(const rsf_fgvk_setup*, rsf_fg
    retry even though this call fails. Never discard those retained outputs. */
 RSF_RUNTIME_API rsf_backend_result rsf_fgvk_create_with_host(const rsf_fgvk_setup*, uint32_t backend,
     uint32_t generated_count, const rsf_fgvk_host_options*, rsf_fgvk**, uint64_t* chain);
+/* Interpolation without a presentation owner: the host keeps its own swapchain and presents both
+   pictures itself. One queue is enough, queues[1..3] are not read, so this runs on a card whose
+   graphics family has a single queue. create_info supplies extent and format alone. Backend 3
+   (FFX3) is the only one; it makes one picture between two. images, acquire, image_layout and the
+   present calls do not belong to such an owner and refuse. prepare, hudless, submitted, enable,
+   get_status, drain and destroy are the same. */
+RSF_RUNTIME_API rsf_backend_result rsf_fgvk_create_direct(const rsf_fgvk_setup*, uint32_t backend, rsf_fgvk**);
+/* Records the interpolated picture of the source named by identity into a private RGBA8 image, on the
+   host's open graphics command buffer. finished is the complete picture with its UI, in the extent of
+   create_info, RGBA8 or BGRA8 and with transfer-source usage; it is read, and left in its layout.
+   NOT_READY: this source cannot be interpolated and nothing was recorded; present finished alone.
+   Any other failure may have recorded commands: submit them and report them all the same.
+   Report the command buffer with rsf_fgvk_submitted before the next call. */
+RSF_RUNTIME_API rsf_backend_result rsf_fgvk_interpolate(rsf_fgvk*, void* commands,
+    const rsf_frame_record* identity, const rsf_srvk_image* finished);
+/* Behind a successful interpolate on the same command buffer: copies its picture into target, whose
+   contents are discarded and which is left in target->layout (such as present-source). */
+RSF_RUNTIME_API rsf_backend_result rsf_fgvk_copy_generated(rsf_fgvk*, void* commands, const rsf_srvk_image* target);
 RSF_RUNTIME_API int32_t rsf_fgvk_images(rsf_fgvk*, uint32_t* count, uint64_t* images);
 RSF_RUNTIME_API int32_t rsf_fgvk_acquire(rsf_fgvk*, uint64_t timeout, uint64_t semaphore, uint64_t fence, uint32_t* index);
 RSF_RUNTIME_API rsf_backend_result rsf_fgvk_enable(rsf_fgvk*, uint32_t enabled);

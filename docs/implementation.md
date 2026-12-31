@@ -1,5 +1,18 @@
 # Implementation tracker
 
+## FSR 3 frame generation on one Vulkan queue, 31 December 2026
+
+`rsf_fgvk_create` for FFX3 takes four queues of one family, as AMD's swapchain does, and many cards have one.
+VulkanStory never needed them: it lets FidelityFX record the interpolation into its own command buffer
+(`rsf_vk_fsr3_fg_evaluate_direct`) and presents both pictures itself. The Runtime offers the same to an engine's
+Vulkan device now: `rsf_fgvk_create_direct`, `rsf_fgvk_interpolate` and `rsf_fgvk_copy_generated` beside the
+`prepare`, `hudless` and `submitted` there were. The owner has no swapchain, sets
+`FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY`, copies the finished picture into an RGBA8 image of its own
+(a window is often BGRA8, which need not be a storage format) and finds the UI by the HUD-less copy. A source that
+cannot be interpolated is `RSF_ERROR_NOT_READY` before the first command. Contracts:
+`native_ffx_vulkan_direct_contract` and the dispatch test. Written and read, not compiled or run when this entry was
+made.
+
 ## Every source gives its latency token back, 25 December 2026
 
 A D3D12 host whose ticks run ahead of its render thread had `missing=cpu-unpaced` on every Present, with

@@ -66,6 +66,9 @@ RSF_EXPORT(rsf_slvk_generation_support)
 /* vulkan_fg.rs. rsf_fgvk_create is not exported (decision D23); tests/native_sr_vulkan_main.c,
    its only caller, links the archive. */
 RSF_EXPORT(rsf_fgvk_create_with_host)
+RSF_EXPORT(rsf_fgvk_create_direct)
+RSF_EXPORT(rsf_fgvk_interpolate)
+RSF_EXPORT(rsf_fgvk_copy_generated)
 RSF_EXPORT(rsf_fgvk_images)
 RSF_EXPORT(rsf_fgvk_acquire)
 RSF_EXPORT(rsf_fgvk_enable)

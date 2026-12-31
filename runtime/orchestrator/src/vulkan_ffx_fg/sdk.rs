@@ -22,7 +22,9 @@ use crate::sdk_module::Loader;
 use crate::sys::{rsf_vk_function, rsf_vk_get_proc};
 use crate::vulkan_dispatch::succeeded;
 use crate::vulkan_fg_copy::ImageCopy;
-use crate::vulkan_fg_copy::{Barrier, rsf_core_vkfg_record_barrier, rsf_core_vkfg_record_copy};
+use crate::vulkan_fg_copy::{
+    Barrier, rsf_core_vkfg_record_barrier, rsf_core_vkfg_record_blit, rsf_core_vkfg_record_copy,
+};
 use crate::vulkan_fg_resources::device::{
     Device, rsf_core_vkfg_device_destroy, rsf_core_vkfg_device_memory,
     rsf_core_vkfg_device_wait_timing, rsf_core_vkfg_load_device,
@@ -41,21 +43,24 @@ use std::ptr;
 
 use crate::ffx_vk_abi as abi;
 use abi::{
-    FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION, FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK,
+    FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB, FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION, FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK,
     FFX_API_CREATE_CONTEXT_DESC_TYPE_FGSWAPCHAIN_VK,
     FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION,
     FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_HUDLESS,
     FFX_API_DISPATCH_DESC_TYPE_FGSWAPCHAIN_WAIT_FOR_PRESENTS_VK,
     FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE,
     FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_CAMERAINFO,
+    FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION,
     FFX_API_QUERY_DESC_TYPE_FGSWAPCHAIN_FUNCTIONS_VK, FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION,
-    FFX_API_RESOURCE_STATE_COMPUTE_READ, FFX_API_RESOURCE_TYPE_TEXTURE2D,
-    FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RETURN_ERROR_PARAMETER, FFX_API_RETURN_OK,
+    FFX_API_RESOURCE_STATE_COMPUTE_READ, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS,
+    FFX_API_RESOURCE_TYPE_TEXTURE2D, FFX_API_RESOURCE_USAGE_READ_ONLY, FFX_API_RESOURCE_USAGE_UAV,
+    FFX_API_RETURN_ERROR_PARAMETER, FFX_API_RETURN_OK,
     FFX_API_SURFACE_FORMAT_B8G8R8A8_UNORM, FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM,
     FFX_API_SURFACE_FORMAT_R16G16_FLOAT, FFX_API_SURFACE_FORMAT_R32_FLOAT,
     FFX_API_SURFACE_FORMAT_UNKNOWN, FFX_FRAMEGENERATION_ENABLE_DEPTH_INFINITE,
     FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED,
-    FFX_FRAMEGENERATION_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION, FfxApiDimensions2D,
+    FFX_FRAMEGENERATION_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION,
+    FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY, FfxApiDimensions2D,
     FfxApiFloatCoords2D, FfxApiRect2D, FfxApiResource, FfxApiResourceDescription,
     FfxApiResourceDescription__bindgen_ty_1, FfxApiResourceDescription__bindgen_ty_2,
     FfxApiResourceDescription__bindgen_ty_3, PFN_vkQueueSubmitFFXAPI, PFN_vkVoidFunction,
@@ -213,6 +218,7 @@ struct Native {
     gpu: *mut Device,
     barrier: Option<vk::PFN_vkCmdPipelineBarrier>,
     copy: Option<vk::PFN_vkCmdCopyImage>,
+    blit: Option<vk::PFN_vkCmdBlitImage>,
     idle: Option<vk::PFN_vkDeviceWaitIdle>,
     memory_properties: vk::PhysicalDeviceMemoryProperties,
     allocator: *mut VkAllocationCallbacks,
@@ -610,6 +616,7 @@ impl Native {
                 self.lookup_device(c"vkCmdPipelineBarrier", true)?,
             )?);
             self.copy = Some(required(self.lookup_device(c"vkCmdCopyImage", true)?)?);
+            self.blit = Some(required(self.lookup_device(c"vkCmdBlitImage", true)?)?);
             self.idle = Some(required(self.lookup_device(c"vkDeviceWaitIdle", true)?)?);
         }
         let graphics = &self.setup.graphics;
@@ -707,6 +714,7 @@ pub(super) unsafe extern "C" fn open(
         gpu: ptr::null_mut(),
         barrier: None,
         copy: None,
+        blit: None,
         idle: None,
         memory_properties: vk::PhysicalDeviceMemoryProperties::default(),
         allocator,
@@ -850,7 +858,12 @@ pub(super) unsafe extern "C" fn create_effect(native: Handle, has_context: *mut 
         ),
         displaySize: size,
         maxRenderSize: size,
-        backBufferFormat: surface_format(info.image_format.as_raw() as u32),
+        // Without the SDK's swapchain the present colour is this owner's own RGBA8 copy.
+        backBufferFormat: if leaf.chain().is_null() {
+            surface_format(RGBA8)
+        } else {
+            surface_format(info.image_format.as_raw() as u32)
+        },
     };
     let created =
         unsafe { bound!(leaf.sdk.create)(leaf.effect.get(), &mut create.header, ptr::null()) };
@@ -1013,6 +1026,59 @@ pub(super) unsafe extern "C" fn copy(native: Handle, commands: Handle, plan: *co
     unsafe { rsf_core_vkfg_record_copy(bound!(leaf.copy), command_buffer(commands), &*plan) };
 }
 
+pub(super) unsafe extern "C" fn blit(native: Handle, commands: Handle, plan: *const ImageCopy) {
+    let leaf = unsafe { leaf(native) };
+    unsafe { rsf_core_vkfg_record_blit(bound!(leaf.blit), command_buffer(commands), &*plan) };
+}
+
+/// Records optical flow and interpolation between the last present colour and this one. `present` is
+/// in shader-read layout and `output` in general; both are RGBA8 of the display's extent.
+pub(super) unsafe fn interpolate(
+    native: Handle,
+    commands: Handle,
+    [present, output]: [u64; 2],
+    record: &Record,
+    reset: bool,
+) -> i32 {
+    let leaf = unsafe { leaf(native) };
+    let image = |image| {
+        resource(&Image {
+            device: leaf.setup.graphics.device,
+            image,
+            format: RGBA8,
+            width: leaf.width,
+            height: leaf.height,
+            layout: SHADER_READ,
+            copy_source: 1,
+        })
+    };
+    let mut target = image(output);
+    target.description.usage = FFX_API_RESOURCE_USAGE_UAV as u32;
+    target.state = FFX_API_RESOURCE_STATE_UNORDERED_ACCESS as u32;
+    let mut data = ffxDispatchDescFrameGeneration {
+        header: header(FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION, ptr::null_mut()),
+        commandList: commands,
+        presentColor: image(present),
+        outputs: unsafe { std::mem::zeroed() },
+        numGeneratedFrames: 1,
+        reset,
+        backbufferTransferFunction: FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB as u32,
+        minMaxLuminance: [0.0, 1.0],
+        generationRect: FfxApiRect2D {
+            left: 0,
+            top: 0,
+            width: leaf.width as i32,
+            height: leaf.height as i32,
+        },
+        frameID: record.frame_id,
+    };
+    data.outputs[0] = target;
+    let start = timing_begin();
+    let dispatched = unsafe { bound!(leaf.sdk.dispatch)(leaf.effect.get(), &mut data.header) };
+    timing_end("ffx_interpolate_sdk", record.frame_id, start);
+    result(dispatched, FEATURE_FAILED)
+}
+
 pub(super) unsafe fn configure(
     native: Handle,
     enabled: u32,
@@ -1031,13 +1097,15 @@ pub(super) unsafe fn configure(
         layout: SHADER_READ,
         copy_source: 1,
     };
+    // A host that presents by itself has no SDK swapchain to notify or to call back from.
+    let direct = leaf.chain().is_null();
     let mut config = ffxConfigureDescFrameGeneration {
         header: header(FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION, ptr::null_mut()),
         swapChain: leaf.chain().cast(),
         presentCallback: None,
         presentCallbackUserContext: ptr::null_mut(),
-        frameGenerationCallback: Some(generate),
-        frameGenerationCallbackUserContext: native,
+        frameGenerationCallback: if direct { None } else { Some(generate) },
+        frameGenerationCallbackUserContext: if direct { ptr::null_mut() } else { native },
         frameGenerationEnabled: enabled,
         allowAsyncWorkloads: false,
         HUDLessColor: if enabled {
@@ -1045,7 +1113,11 @@ pub(super) unsafe fn configure(
         } else {
             unsafe { std::mem::zeroed() }
         },
-        flags: 0,
+        flags: if direct {
+            FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY as u32
+        } else {
+            0
+        },
         onlyPresentGenerated: false,
         generationRect: FfxApiRect2D {
             left: 0,
@@ -1082,6 +1154,9 @@ pub(super) unsafe extern "C" fn present(
 
 unsafe extern "C" fn wait_for_presents(native: *mut c_void) -> i32 {
     let leaf = unsafe { leaf(native) };
+    if unsafe { (*leaf.swapchain.get()).is_null() } {
+        return 0;
+    }
     let mut wait = ffxDispatchDescFrameGenerationSwapChainWaitForPresentsVK {
         header: header(
             FFX_API_DISPATCH_DESC_TYPE_FGSWAPCHAIN_WAIT_FOR_PRESENTS_VK,
@@ -1145,9 +1220,9 @@ pub(super) unsafe extern "C" fn fence_timing(native: Handle, frame: u64) {
 /// The SDK leaf's steps the owner calls.
 pub(super) mod leaf {
     pub(in crate::vulkan_ffx_fg) use super::{
-        acquire, barrier, capture_flush, capture_record, capture_wants, close, configure, copy,
+        acquire, barrier, blit, capture_flush, capture_record, capture_wants, close, configure, copy,
         create_effect, create_swapchain, destroy_chain, destroy_effect, destroy_swapchain, drain,
-        fence_timing, images, open, prepare, present, query_provider, query_swapchain, set_wsi,
+        fence_timing, images, interpolate, open, prepare, present, query_provider, query_swapchain, set_wsi,
     };
     use crate::vulkan_fg_resources::{Platform as Resources, device::DEVICE_PLATFORM};
     pub(in crate::vulkan_ffx_fg) use crate::vulkan_timing::{timing_begin, timing_end};

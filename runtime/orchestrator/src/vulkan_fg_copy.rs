@@ -99,10 +99,46 @@ pub(super) unsafe fn rsf_core_vkfg_record_copy(
     }
 }
 
+/// The same extent on both sides, for images whose channel orders differ.
+pub(super) unsafe fn rsf_core_vkfg_record_blit(
+    blit: vk::PFN_vkCmdBlitImage,
+    commands: vk::CommandBuffer,
+    plan: &ImageCopy,
+) {
+    let layers = vk::ImageSubresourceLayers::default()
+        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .layer_count(1);
+    let corners = [
+        vk::Offset3D::default(),
+        vk::Offset3D {
+            x: plan.width as i32,
+            y: plan.height as i32,
+            z: 1,
+        },
+    ];
+    let region = vk::ImageBlit::default()
+        .src_subresource(layers)
+        .src_offsets(corners)
+        .dst_subresource(layers)
+        .dst_offsets(corners);
+    unsafe {
+        blit(
+            commands,
+            vk::Image::from_raw(plan.source),
+            vk::ImageLayout::from_raw(plan.source_layout as i32),
+            vk::Image::from_raw(plan.target),
+            vk::ImageLayout::from_raw(plan.target_layout as i32),
+            1,
+            &region,
+            vk::Filter::NEAREST,
+        );
+    }
+}
+
 pub(super) const UNDEFINED: u32 = vk::ImageLayout::UNDEFINED.as_raw() as u32;
 pub(super) const SHADER_READ: u32 = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL.as_raw() as u32;
 pub(super) const TRANSFER_SRC: u32 = vk::ImageLayout::TRANSFER_SRC_OPTIMAL.as_raw() as u32;
-const TRANSFER_DST: u32 = vk::ImageLayout::TRANSFER_DST_OPTIMAL.as_raw() as u32;
+pub(super) const TRANSFER_DST: u32 = vk::ImageLayout::TRANSFER_DST_OPTIMAL.as_raw() as u32;
 pub(super) const FAMILY_IGNORED: u32 = vk::QUEUE_FAMILY_IGNORED;
 pub(super) const FAMILY_EXTERNAL: u32 = vk::QUEUE_FAMILY_EXTERNAL;
 // VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT.

@@ -254,6 +254,16 @@ unsafe extern "C" fn dispatch(
                         "camera reset reaches SDK dispatch without changing activation",
                     );
                 }
+                if (*fixture).direct {
+                    require(
+                        request.numGeneratedFrames == 1
+                            && !request.presentColor.resource.is_null()
+                            && request.outputs[0].state
+                                == sdk::FFX_API_RESOURCE_STATE_UNORDERED_ACCESS as u32
+                            && request.frameID == (*fixture).configured_frame,
+                        "direct generation names its colour, its output and the configured frame",
+                    );
+                }
                 if (*fixture).reject_generate {
                     return SDK_ERROR;
                 }
@@ -294,12 +304,21 @@ unsafe extern "C" fn configure(
             context == (*sdk_state).effect_slot
                 && request.header.type_
                     == u64::from(sdk::FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION)
-                && request.swapChain.addr() == CHAIN
+                && request.swapChain.addr() == if (*fixture).direct { 0 } else { CHAIN }
+                && (request.flags
+                    == sdk::FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY as u32)
+                    == (*fixture).direct
                 && !request.allowAsyncWorkloads,
-            "configure targets the owned presenter",
+            "configure targets the owned presenter, or nobody's",
         );
         let enabled = request.frameGenerationEnabled;
-        if enabled {
+        if enabled && (*fixture).direct {
+            require(
+                request.frameGenerationCallback.is_none()
+                    && !request.HUDLessColor.resource.is_null(),
+                "a host that presents by itself gets no callback, and its HUD-less input",
+            );
+        } else if enabled {
             require(
                 request.frameGenerationCallback.is_some()
                     && request.frameGenerationCallbackUserContext == (*sdk_state).native
@@ -603,10 +622,22 @@ pub(super) unsafe fn rsf_fixture_ffx_start(
     chain: *mut u64,
 ) -> i32 {
     let setup = Setup::new();
-    let result = unsafe { create(Some(&HOST), &setup.value, out, chain) };
+    let result = unsafe { create(Some(&HOST), &setup.value, false, out, chain) };
     if route && result == FIXTURE_OK {
         unsafe { (*route_state()).owner = *out };
     }
+    result
+}
+
+/// An owner for a host that presents by itself and has one queue.
+pub(super) unsafe fn rsf_fixture_ffx_start_direct(out: *mut *mut Owner) -> i32 {
+    let mut setup = Setup::new();
+    for queue in &mut setup.value.queues[1..] {
+        *queue = ptr::null_mut();
+    }
+    let mut chain = 0;
+    let result = unsafe { create(Some(&HOST), &setup.value, true, out, &mut chain) };
+    require(chain == 0, "no swapchain is made for such a host");
     result
 }
 
@@ -621,7 +652,7 @@ pub(super) unsafe fn rsf_fixture_ffx_create(
 ) -> i32 {
     let mut setup = Setup::new();
     edit(&mut setup.value, &mut setup.info);
-    unsafe { create(host.then_some(&HOST), &setup.value, out, chain) }
+    unsafe { create(host.then_some(&HOST), &setup.value, false, out, chain) }
 }
 
 pub(super) extern "C" fn rsf_fixture_ffx_native() -> *mut c_void {

@@ -19,7 +19,10 @@ use crate::sys::{
     rsf_fgvk_status as Status,
 };
 use crate::sys::{RSF_SRVK_ABI_VERSION, rsf_srvk_image as Image};
-use crate::vulkan_fg_copy::{SHADER_READ, record_shader_read_copy};
+use crate::vulkan_fg_copy::{
+    Barrier, ImageCopy, SHADER_READ, TRANSFER_DST, TRANSFER_SRC, UNDEFINED,
+    record_shader_read_copy,
+};
 use crate::vulkan_fg_frames::FRAME_SLOTS as RSF_FGVK_FRAME_SLOTS;
 use crate::vulkan_fg_frames::FrameSlot as Recording;
 use crate::vulkan_fg_frames::Timeline as RecordingTimeline;
@@ -30,7 +33,7 @@ use crate::vulkan_fg_resources::{
     SAMPLED_TRANSFER, ensure_image, fence_submission, prepare_fences, release_fences, release_image,
 };
 use ash::vk::{self, Handle as _};
-use rsf_game_sys::rsf_frame_record as Record;
+use rsf_game_sys::{RSF_FRAME_FLAG_RESET, rsf_frame_record as Record};
 use sdk::Host;
 use std::ffi::{CStr, c_void};
 use std::ptr;
@@ -46,6 +49,8 @@ const BGRA8: u32 = vk::Format::B8G8R8A8_UNORM.as_raw() as u32;
 const RG16F: u32 = vk::Format::R16G16_SFLOAT.as_raw() as u32;
 const R32F: u32 = vk::Format::R32_SFLOAT.as_raw() as u32;
 const SRGB_NONLINEAR: u32 = vk::ColorSpaceKHR::SRGB_NONLINEAR.as_raw() as u32;
+const GENERAL: u32 = vk::ImageLayout::GENERAL.as_raw() as u32;
+const STORAGE: u32 = vk::ImageUsageFlags::STORAGE.as_raw();
 const SLOT_COUNT: usize = RSF_FGVK_FRAME_SLOTS as usize;
 
 type Handle = *mut c_void;
@@ -219,6 +224,20 @@ impl Default for Slot {
     }
 }
 
+/// What an owner without the SDK's swapchain keeps: the host presents, and one graphics queue does all
+/// of it. Both images are read and written in the order of that queue, so one of each is enough.
+#[derive(Default)]
+struct Interpolation {
+    /// A copy of the finished picture: the host's may have the other channel order and no sampled usage.
+    finished: PrivateImage,
+    generated: PrivateImage,
+    /// The recording that reads a slot's HUD-less copy, until the host reports its submission.
+    consumer: Option<(Handle, usize)>,
+    /// `generated` holds the picture of that recording.
+    made: bool,
+    last: u64,
+}
+
 // The shared primary owner in vulkan_fg.rs serializes every call. The SDK's
 // generation callback runs inside the native present call and takes a copy
 // of the configured source from the route without borrowing this owner.
@@ -243,10 +262,12 @@ pub(crate) struct Owner {
     timeline: RecordingTimeline,
     slots: [Slot; SLOT_COUNT],
     status: Status,
+    /// None: the SDK's swapchain presents.
+    direct: Option<Interpolation>,
 }
 
 impl Owner {
-    fn new(host: &'static Host, setup: &Setup, swapchain: Swapchain) -> Self {
+    fn new(host: &'static Host, setup: &Setup, swapchain: Swapchain, direct: bool) -> Self {
         Self {
             host,
             native: ptr::null_mut(),
@@ -272,6 +293,7 @@ impl Owner {
                 abi_version: RSF_FGVK_ABI_VERSION,
                 ..Default::default()
             },
+            direct: direct.then(Interpolation::default),
         }
     }
 
@@ -313,6 +335,11 @@ impl Owner {
         if self.native.is_null() || self.resources.is_null() {
             return INIT_FAILED;
         }
+        if self.direct.is_some() {
+            // The SDK's backend finds the device's entries over the route.
+            route().publish(self.id(), self.native.expose_provenance());
+            return self.initialize_effect();
+        }
         if unsafe { leaf::set_wsi(self.native, 1) } != OK {
             return INIT_FAILED;
         }
@@ -333,6 +360,10 @@ impl Owner {
         if queried != OK {
             return queried;
         }
+        self.initialize_effect()
+    }
+
+    fn initialize_effect(&mut self) -> i32 {
         let mut context = 0;
         let created = unsafe { leaf::create_effect(self.native, &mut context) };
         self.effect = context != 0;
@@ -525,6 +556,153 @@ impl Owner {
                 );
             }
         }
+        if let Some(direct) = &mut self.direct
+            && let Some((_, index)) = direct
+                .consumer
+                .take_if(|(recorded, _)| commands.contains(recorded))
+        {
+            direct.made = false;
+            let slot = &mut self.slots[index];
+            fence_submission(
+                leaf::resources(),
+                self.resources,
+                &mut slot.state,
+                &slot.fences,
+                true,
+            );
+        }
+    }
+
+    fn finished_valid(&self, image: &Image) -> bool {
+        image.device == self.device
+            && image.image != 0
+            && image.copy_source != 0
+            && matches!(image.format, RGBA8 | BGRA8)
+            && [image.width, image.height] == [self.width, self.height]
+            && image.layout != UNDEFINED
+    }
+
+    fn record_blit(&self, commands: Handle, source: u64, target: u64) {
+        let plan = ImageCopy::transfer(source, target, [self.width, self.height]);
+        unsafe { leaf::blit(self.native, commands, &plan) };
+    }
+
+    fn turn(&self, commands: Handle, image: u64, from: u32, to: u32) {
+        let plan = Barrier::same_queue(image, from, to);
+        unsafe { leaf::barrier(self.native, commands, &plan) };
+    }
+
+    /// The picture between the last interpolated source and this one. Everything that can say no does so
+    /// before the first command.
+    fn interpolate(&mut self, commands: Handle, source: &PresentSource, finished: &Image) -> i32 {
+        if !self.finished_valid(finished) {
+            return INVALID_ARGUMENT;
+        }
+        let frame = source.frame(0);
+        let index = slot_index(frame);
+        let state = &self.slots[index].state;
+        let candidate = self.timeline.present_candidate(
+            state,
+            frame,
+            source.matches(&state.record),
+            self.enabled && source.allows_fg(),
+        );
+        let record = state.record;
+        let size = [self.width, self.height];
+        let Some(direct) = &mut self.direct else {
+            return NOT_SUPPORTED;
+        };
+        let valid = candidate && direct.consumer.is_none();
+        self.status.enabled = u32::from(valid);
+        self.status.source_frame = if valid { frame } else { 0 };
+        if !valid {
+            return NOT_READY;
+        }
+        for (image, usage) in [
+            (&mut direct.finished, SAMPLED_TRANSFER),
+            (&mut direct.generated, SAMPLED_TRANSFER | STORAGE),
+        ] {
+            let there = ensure_image(
+                leaf::resources(),
+                self.resources,
+                image,
+                size,
+                RGBA8,
+                usage,
+                false,
+            );
+            if there.is_err() {
+                self.status.result = INIT_FAILED;
+                return INIT_FAILED;
+            }
+        }
+        // A source in between was shown without a picture of its own: nothing to go on from.
+        let reset = record.flags & RSF_FRAME_FLAG_RESET != 0
+            || direct.last.checked_add(1) != Some(frame);
+        direct.last = frame;
+        let (copy, generated) = (direct.finished, direct.generated);
+        direct.finished.initialized = 1;
+        direct.generated.initialized = 1;
+        let configured = self.configure(Some(index));
+        if configured != OK {
+            self.status.result = configured;
+            // Nothing is recorded: the private images are as they were.
+            if let Some(direct) = &mut self.direct {
+                direct.finished.initialized = copy.initialized;
+                direct.generated.initialized = generated.initialized;
+            }
+            return configured;
+        }
+        let was = |image: &PrivateImage, layout| {
+            if image.initialized != 0 {
+                layout
+            } else {
+                UNDEFINED
+            }
+        };
+        self.turn(commands, finished.image, finished.layout, TRANSFER_SRC);
+        self.turn(commands, copy.image, was(&copy, SHADER_READ), TRANSFER_DST);
+        self.record_blit(commands, finished.image, copy.image);
+        self.turn(commands, finished.image, TRANSFER_SRC, finished.layout);
+        self.turn(commands, copy.image, TRANSFER_DST, SHADER_READ);
+        self.turn(
+            commands,
+            generated.image,
+            was(&generated, TRANSFER_SRC),
+            GENERAL,
+        );
+        let images = [copy.image, generated.image];
+        let result = unsafe { leaf::interpolate(self.native, commands, images, &record, reset) };
+        self.turn(commands, generated.image, GENERAL, TRANSFER_SRC);
+        if let Some(direct) = &mut self.direct {
+            // A failed dispatch may have recorded work too, so its submission is waited for as well.
+            direct.consumer = Some((commands, index));
+            direct.made = result == OK;
+        }
+        let state = &self.slots[index].state;
+        self.timeline.presented(state, frame, true);
+        self.status.result = result;
+        if result == OK {
+            rsf_core_ffxgvk_note_generated(self.native);
+        }
+        result
+    }
+
+    fn copy_generated(&mut self, commands: Handle, target: &Image) -> i32 {
+        if !self.finished_valid(target) {
+            return INVALID_ARGUMENT;
+        }
+        let Some(direct) = &self.direct else {
+            return NOT_SUPPORTED;
+        };
+        if !direct.made || !direct.consumer.is_some_and(|(recorded, _)| recorded == commands) {
+            return NOT_READY;
+        }
+        let generated = direct.generated.image;
+        self.turn(commands, target.image, UNDEFINED, TRANSFER_DST);
+        self.record_blit(commands, generated, target.image);
+        self.turn(commands, target.image, TRANSFER_DST, target.layout);
+        OK
     }
 
     fn configure(&mut self, slot: Option<usize>) -> i32 {
@@ -619,6 +797,7 @@ impl Owner {
 
     fn unsubmitted(&self) -> bool {
         self.slots.iter().any(|slot| slot.state.unsubmitted())
+            || self.direct.as_ref().is_some_and(|d| d.consumer.is_some())
     }
 
     fn drain(&mut self) -> i32 {
@@ -656,7 +835,7 @@ impl Owner {
                 if self.effect && self.configure(None) != OK {
                     return FEATURE_FAILED;
                 }
-                if self.chain != 0 && self.drain() != OK {
+                if (self.chain != 0 || self.direct.is_some()) && self.drain() != OK {
                     return NOT_READY;
                 }
             }
@@ -710,6 +889,11 @@ impl Owner {
             release_image(leaf::resources(), self.resources, &mut slot.color);
             release_fences(leaf::resources(), self.resources, &mut slot.fences);
         }
+        if let Some(direct) = &mut self.direct {
+            for image in [&mut direct.finished, &mut direct.generated] {
+                release_image(leaf::resources(), self.resources, image);
+            }
+        }
         // Keep admission through module unload, after the WSI table no longer points at the host.
         unsafe { leaf::close(native) };
         self.native = ptr::null_mut();
@@ -743,7 +927,17 @@ pub(crate) unsafe extern "C" fn rsf_ffxgvk_create(
     chain: *mut u64,
 ) -> i32 {
     let host = cfg!(feature = "ffx-vk").then_some(&sdk::NATIVE_HOST);
-    unsafe { create(host, setup, output, chain) }
+    unsafe { create(host, setup, false, output, chain) }
+}
+
+/// The same owner for a host that presents by itself, on one queue.
+pub(crate) unsafe extern "C" fn rsf_ffxgvk_create_direct(
+    setup: *const Setup,
+    output: *mut *mut Owner,
+) -> i32 {
+    let host = cfg!(feature = "ffx-vk").then_some(&sdk::NATIVE_HOST);
+    let mut chain = 0;
+    unsafe { create(host, setup, true, output, &mut chain) }
 }
 
 /// Creates an owner over the SDK leaf with `host`, which outlives every owner (`sdk::NATIVE_HOST`,
@@ -752,6 +946,7 @@ pub(crate) unsafe extern "C" fn rsf_ffxgvk_create(
 unsafe fn create(
     host: Option<&'static Host>,
     setup: *const Setup,
+    direct: bool,
     output: *mut *mut Owner,
     chain: *mut u64,
 ) -> i32 {
@@ -792,8 +987,10 @@ unsafe fn create(
     {
         return INVALID_ARGUMENT;
     }
-    // Four distinct queues of one family: graphics, compute, present, acquire.
-    for (index, queue) in setup.queues.iter().enumerate() {
+    // Four distinct queues of one family: graphics, compute, present, acquire. A host that presents by
+    // itself gives the first alone.
+    let needed = if direct { 1 } else { setup.queues.len() };
+    for (index, queue) in setup.queues[..needed].iter().enumerate() {
         if queue.is_null() || setup.queues[..index].contains(queue) {
             return INVALID_ARGUMENT;
         }
@@ -806,7 +1003,7 @@ unsafe fn create(
     else {
         return NOT_SUPPORTED;
     };
-    let owner = allocate_handle(Owner::new(host, setup, swapchain));
+    let owner = allocate_handle(Owner::new(host, setup, swapchain, direct));
     if owner.is_null() {
         return INIT_FAILED;
     }
@@ -833,7 +1030,7 @@ pub(crate) unsafe extern "C" fn rsf_ffxgvk_images(
     images: *mut u64,
 ) -> i32 {
     match unsafe { live(owner) } {
-        Some(owner) if !count.is_null() => unsafe { owner.images(count, images) },
+        Some(owner) if !count.is_null() && owner.direct.is_none() => unsafe { owner.images(count, images) },
         _ => VK_INITIALIZATION_FAILED,
     }
 }
@@ -846,7 +1043,7 @@ pub(crate) unsafe extern "C" fn rsf_ffxgvk_acquire(
     index: *mut u32,
 ) -> i32 {
     match unsafe { live(owner) } {
-        Some(owner) if !index.is_null() => unsafe {
+        Some(owner) if !index.is_null() && owner.direct.is_none() => unsafe {
             leaf::acquire(
                 owner.native,
                 timeout,
@@ -951,8 +1148,38 @@ unsafe extern "C" fn rsf_core_ffxgvk_present(
         return VK_INITIALIZATION_FAILED;
     };
     match unsafe { live(owner) } {
-        Some(owner) if !info.is_null() => owner.present(info, chain, &source),
+        Some(owner) if !info.is_null() && owner.direct.is_none() => owner.present(info, chain, &source),
         _ => VK_INITIALIZATION_FAILED,
+    }
+}
+
+pub(crate) unsafe extern "C" fn rsf_ffxgvk_interpolate(
+    owner: *mut Owner,
+    commands: Handle,
+    source: *const Record,
+    finished: *const Image,
+) -> i32 {
+    let (Some(source), Some(finished)) =
+        (unsafe { (PresentSource::read(source, 1), finished.as_ref()) })
+    else {
+        return INVALID_ARGUMENT;
+    };
+    match unsafe { live(owner) } {
+        Some(owner) if !commands.is_null() => owner.interpolate(commands, &source, finished),
+        _ => INVALID_ARGUMENT,
+    }
+}
+
+pub(crate) unsafe extern "C" fn rsf_ffxgvk_copy_generated(
+    owner: *mut Owner,
+    commands: Handle,
+    target: *const Image,
+) -> i32 {
+    match unsafe { (live(owner), target.as_ref()) } {
+        (Some(owner), Some(target)) if !commands.is_null() => {
+            owner.copy_generated(commands, target)
+        }
+        _ => INVALID_ARGUMENT,
     }
 }
 

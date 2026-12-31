@@ -24,6 +24,9 @@ pub(super) struct State {
     pub(super) submits: u32,
     pub(super) waits: u32,
     pub(super) copies: u32,
+    pub(super) blits: u32,
+    /// The owner under test has no SDK swapchain.
+    pub(super) direct: bool,
     pub(super) sdk_records: u32,
     pub(super) generated: u32,
     pub(super) configurations: u32,
@@ -396,6 +399,29 @@ unsafe extern "system" fn copy(
 ) {
     unsafe { (*state()).copies += 1 };
 }
+unsafe extern "system" fn blit(
+    _: vk::CommandBuffer,
+    _: vk::Image,
+    source: vk::ImageLayout,
+    _: vk::Image,
+    target: vk::ImageLayout,
+    _: u32,
+    region: *const vk::ImageBlit,
+    _: vk::Filter,
+) {
+    let corner = unsafe { (*region).dst_offsets[1] };
+    assert_eq!(
+        (source, target, corner.x, corner.y, corner.z),
+        (
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            640,
+            360,
+            1
+        )
+    );
+    unsafe { (*state()).blits += 1 };
+}
 unsafe extern "system" fn idle(_: vk::Device) -> vk::Result {
     unsafe { (*state()).idles += 1 };
     vk::Result::SUCCESS
@@ -420,6 +446,7 @@ pub(super) unsafe extern "C" fn rsf_fixture_ffx_lookup(
         b"vkWaitForFences" => entry!(wait_fences, PFN_vkWaitForFences),
         b"vkCmdPipelineBarrier" => entry!(ignore_pipeline_barrier, PFN_vkCmdPipelineBarrier),
         b"vkCmdCopyImage" => entry!(copy, PFN_vkCmdCopyImage),
+        b"vkCmdBlitImage" => entry!(blit, PFN_vkCmdBlitImage),
         b"vkDeviceWaitIdle" => entry!(idle, PFN_vkDeviceWaitIdle),
         _ => None,
     }

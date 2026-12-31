@@ -204,6 +204,30 @@ pub(super) mod fakes {
             }
         }
     }
+    pub(crate) unsafe fn rsf_ffxgvk_create_direct(
+        setup: *const rsf_fgvk_setup,
+        out: *mut Handle,
+    ) -> i32 {
+        unsafe { rsf_ffxgvk_create(setup, out, &mut 0) }
+    }
+    pub(crate) unsafe fn rsf_ffxgvk_interpolate(
+        owner: *mut c_void,
+        commands: *mut c_void,
+        source: *const rsf_frame_record,
+        _: *const rsf_srvk_image,
+    ) -> i32 {
+        assert_eq!((owner as usize, commands as usize), (FFX, 1));
+        unsafe { f!(presented_source) = source };
+        FIXTURE_NOT_READY
+    }
+    pub(crate) unsafe fn rsf_ffxgvk_copy_generated(
+        owner: *mut c_void,
+        commands: *mut c_void,
+        _: *const rsf_srvk_image,
+    ) -> i32 {
+        assert_eq!((owner as usize, commands as usize), (FFX, 1));
+        FIXTURE_OK
+    }
     pub(crate) unsafe fn rsf_dlssgvk_create(
         setup: *const rsf_fgvk_setup,
         out: *mut Handle,
@@ -756,6 +780,12 @@ fn run(platform: &Platform, fsr4: bool, xess: bool) {
             "legacy enable preserves count1"
         );
         let command = ptr::without_provenance_mut(1);
+        let shown = rsf_srvk_image::default();
+        assert!(
+            rsf_fgvk_interpolate(owner, command, &identity, &shown) == FIXTURE_NOT_SUPPORTED
+                && rsf_fgvk_copy_generated(owner, command, &shown) == FIXTURE_NOT_SUPPORTED,
+            "an owner of the display makes no picture for the host"
+        );
         let frame = rsf_fgvk_frame::default();
         let info = ptr::from_ref(&frame).cast();
         assert!(
@@ -1281,6 +1311,23 @@ fn run(platform: &Platform, fsr4: bool, xess: bool) {
         assert!(
             rsf_fgvk_destroy(owner) == FIXTURE_OK,
             "provider retires after a failed drain"
+        );
+        let mut direct = ptr::null_mut();
+        for (backend, result) in [(1, FIXTURE_NOT_SUPPORTED), (3, FIXTURE_OK)] {
+            assert!(
+                create_direct(platform, &setup, backend, &mut direct) == result
+                    && direct.is_null() == (result != FIXTURE_OK),
+                "only FFX interpolates for a host that presents"
+            );
+        }
+        assert!(
+            rsf_fgvk_interpolate(direct, command, &identity, &shown) == FIXTURE_NOT_READY
+                && f!(presented_source) == ptr::from_ref(&identity)
+                && rsf_fgvk_copy_generated(direct, command, &shown) == FIXTURE_OK
+                && rsf_fgvk_interpolate(direct, ptr::null_mut(), &identity, &shown)
+                    == FIXTURE_INVALID_ARGUMENT
+                && rsf_fgvk_destroy(direct) == FIXTURE_OK,
+            "the direct calls reach the provider with their list and source"
         );
         assert!(
             rsf_fgvk_destroy(ptr::null_mut()) == FIXTURE_OK

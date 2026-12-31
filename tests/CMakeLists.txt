@@ -604,6 +604,7 @@ if(RSF_HAVE_VULKAN)
         add_test(NAME native_ffx_vulkan_reset_contract COMMAND rsf_native_ffx_vulkan_fixture 0)
         add_test(NAME native_ffx_vulkan_submission_contract COMMAND rsf_native_ffx_vulkan_fixture 1)
         add_test(NAME native_ffx_vulkan_wsi_route_contract COMMAND rsf_native_ffx_vulkan_fixture 2)
+        add_test(NAME native_ffx_vulkan_direct_contract COMMAND rsf_native_ffx_vulkan_fixture 3)
     endif()
 endif()
 rsf_add_fixture_test(rsf_render_links_test NAME render_links ENTRY rsf_test_render_links
