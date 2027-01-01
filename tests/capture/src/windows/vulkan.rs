@@ -193,7 +193,8 @@ impl Device {
                 self.image,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 &vk::ClearColorValue {
-                    float32: [0.25, 0.5, 1.0, 0.0],
+                    // Each is a whole step of 8 bits: between two steps a driver may round either way.
+                    float32: [64.0 / 255.0, 128.0 / 255.0, 1.0, 0.0],
                 },
                 &[range],
             );

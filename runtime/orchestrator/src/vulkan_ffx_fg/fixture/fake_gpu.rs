@@ -410,16 +410,9 @@ unsafe extern "system" fn blit(
     _: vk::Filter,
 ) {
     let corner = unsafe { (*region).dst_offsets[1] };
-    assert_eq!(
-        (source, target, corner.x, corner.y, corner.z),
-        (
-            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            640,
-            360,
-            1
-        )
-    );
+    assert!(source == vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+    assert!(target == vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+    assert_eq!((corner.x, corner.y, corner.z), (640, 360, 1));
     unsafe { (*state()).blits += 1 };
 }
 unsafe extern "system" fn idle(_: vk::Device) -> vk::Result {

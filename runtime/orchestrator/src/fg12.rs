@@ -1482,7 +1482,12 @@ pub(super) unsafe extern "C" fn rsf_core_fg12_selected(output: *mut rsf_fg12_sel
     unsafe {
         output.write(rsf_fg12_selection {
             struct_size: size_of::<rsf_fg12_selection>() as u32,
-            maker: offer::maker(native::present_backend()),
+            // Before there is a swapchain the bridge names its first choice, and nobody presents.
+            maker: if native::has_owner() != 0 {
+                offer::maker(native::present_backend())
+            } else {
+                0
+            },
             result: native::present_switch_result(),
             generation: native::present_generation(),
         });
